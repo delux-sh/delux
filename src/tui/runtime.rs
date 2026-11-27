@@ -204,6 +204,20 @@ fn execute_command(
     guard: &TerminalGuard,
 ) -> Result<(), String> {
     match command {
+        Command::Workspace { epoch, worker, action, cancel } => {
+            let sender = sender.clone();
+            std::thread::spawn(move || {
+                let result = crate::workspaces::execute(&cancel, &worker, &action);
+                let _ = sender.send(Message::Workspace { epoch, worker, action, result });
+            });
+        }
+        Command::OpenWorkspace { worker, identity, cancel } => {
+            let sender = sender.clone();
+            std::thread::spawn(move || {
+                let inventory = crate::app::probe(&cancel, &worker, false);
+                let _ = sender.send(Message::WorkspaceOpened { worker, identity, inventory });
+            });
+        }
         Command::ReportingSetup {
             epoch,
             cancel,

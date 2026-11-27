@@ -27,6 +27,7 @@ mod input;
 mod layout;
 mod reporting_setup;
 mod runtime;
+mod workspaces;
 
 pub use runtime::run_picker;
 
@@ -268,6 +269,17 @@ impl Drop for UserInput {
 }
 
 enum Message {
+    Workspace {
+        epoch: u64,
+        worker: Worker,
+        action: crate::workspaces::Action,
+        result: Result<crate::workspaces::Reply, String>,
+    },
+    WorkspaceOpened {
+        worker: Worker,
+        identity: crate::workspaces::Identity,
+        inventory: Inventory,
+    },
     LaunchersFound {
         epoch: u64,
         worker: Worker,
@@ -327,6 +339,17 @@ enum Message {
 }
 
 enum Command {
+    Workspace {
+        epoch: u64,
+        worker: Worker,
+        action: crate::workspaces::Action,
+        cancel: Cancel,
+    },
+    OpenWorkspace {
+        worker: Worker,
+        identity: crate::workspaces::Identity,
+        cancel: Cancel,
+    },
     InspectLaunchers {
         epoch: u64,
         worker: Worker,
@@ -409,6 +432,7 @@ struct Picker {
     setup_area: Rect,
     setup_epoch: u64,
     reporting_setup: Option<reporting_setup::Setup>,
+    workspace_ui: workspaces::WorkspaceUi,
     filtering: bool,
     input: Option<UserInput>,
     creation: Option<SessionForm>,
@@ -486,6 +510,7 @@ impl Picker {
             setup_area: Rect::default(),
             setup_epoch: 0,
             reporting_setup: None,
+            workspace_ui: workspaces::WorkspaceUi::default(),
             filtering: false,
             input: None,
             creation: None,
@@ -555,6 +580,12 @@ impl Picker {
 
     fn update(&mut self, message: Message) -> Option<Command> {
         match message {
+            Message::Workspace { epoch, worker, action, result } => {
+                return self.workspace_result(epoch, worker, action, result);
+            }
+            Message::WorkspaceOpened { worker, identity, inventory } => {
+                return self.workspace_opened(worker, identity, inventory);
+            }
             Message::LaunchersFound {
                 epoch,
                 worker,
@@ -1078,6 +1109,7 @@ impl Picker {
         let refreshed = *self.status_refreshed.get_or_insert(now);
         self.preview_tick(now)
             .or_else(|| self.launcher_lookup_tick())
+            .or_else(|| self.workspace_tick(now))
             .or_else(|| self.status_tick(now, refreshed))
     }
 

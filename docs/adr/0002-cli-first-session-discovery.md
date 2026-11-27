@@ -65,6 +65,10 @@ Persist only useful local preferences: worker-to-SSH mappings, ignored workers, 
 
 Observed inventories are disposable data from a fresh scan, never cached between runs, and every attachment re-checks the session's identity. tmux remains authoritative even when Delux is not running. No Delux account, background service, or remote Delux daemon is required.
 
+#### Experimental workspace exception (2026-11-26)
+
+The default-off **Remember workspaces** setting adds a separate durable recovery recipe, not an authoritative live inventory. It remembers tmux structure and explicitly reported OMP conversation identities, including externally started work. A successful fresh check is still required to classify a runtime as missing; attachment still validates its current lifetime. Explicit restart creates a new runtime and resumes saved application state, never process memory or arbitrary shell commands. There is no automatic restart or required daemon. Python 3 and a separately installed OMP recorder are optional requirements of this experiment only. See [experimental workspaces](../../README.md#experimental-workspaces) for setup, stopping, forgetting, and remote disable semantics. This exception supersedes the initial reboot-recovery non-goal only when the setting is enabled.
+
 ## Relationship to ADR-0001
 
 Retain worker-scoped identity, separation of configuration from observations, explicit host trust, bounded operations, safe target handling, agent independence, and the no-required-remote-Delux-service invariant.

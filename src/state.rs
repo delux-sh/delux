@@ -15,6 +15,13 @@ pub struct State {
     pub recent: Vec<Recent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launcher: Option<Launcher>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remember_workspaces: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<SavedWorkspace>,
+    /// Hosts where recording may still be enabled; retained until Disable succeeds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_recorders: Vec<WorkspaceHost>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,10 +40,59 @@ pub struct Recent {
     pub session: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceHost {
+    pub key: String,
+    pub name: String,
+    pub destination: Option<String>,
+}
+
+impl WorkspaceHost {
+    pub fn from_worker(worker: &crate::workers::Worker) -> Self {
+        Self {
+            key: worker.key.clone(),
+            name: worker.name.clone(),
+            destination: worker.destination.clone(),
+        }
+    }
+
+    pub fn matches(&self, worker: &crate::workers::Worker) -> bool {
+        self.key == worker.key && self.destination == worker.destination
+    }
+
+    pub fn worker(&self) -> crate::workers::Worker {
+        crate::workers::Worker {
+            key: self.key.clone(),
+            name: self.name.clone(),
+            destination: self.destination.clone(),
+            online: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedWorkspace {
+    pub host: WorkspaceHost,
+    pub record: crate::workspaces::Record,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum StateChange<'a> {
     TogglePin { worker: &'a str, session: &'a str },
     SetLauncher(&'a Launcher),
+    SetWorkspacesEnabled(bool),
+    RememberWorkspaceHost(&'a WorkspaceHost),
+    WorkspaceRecorderDisabled(&'a WorkspaceHost),
+    MergeWorkspaces {
+        host: &'a WorkspaceHost,
+        records: &'a [crate::workspaces::Record],
+    },
+    ForgetWorkspace {
+        host: &'a WorkspaceHost,
+        id: &'a str,
+    },
 }
 
 /// Uses XDG_STATE_HOME, falling back to ~/.local/state.
@@ -79,7 +135,26 @@ fn read_state(path: &str) -> Result<State, String> {
             .validate()
             .map_err(|error| format!("Invalid saved launcher: {error}"))?;
     }
+    validate_workspaces(&state)?;
     Ok(state)
+}
+
+fn validate_workspaces(state: &State) -> Result<(), String> {
+    if state.workspaces.len() > 1024 || state.workspace_recorders.len() > 256 {
+        return Err("Too many remembered workspaces or recording computers".into());
+    }
+    for host in state.workspace_recorders.iter().chain(state.workspaces.iter().map(|w| &w.host)) {
+        if host.key.is_empty() || host.key.len() > 1024 || host.name.len() > 1024 {
+            return Err("Invalid remembered workspace computer".into());
+        }
+        if let Some(destination) = &host.destination {
+            crate::workers::validate_destination(destination)?;
+        }
+    }
+    for saved in &state.workspaces {
+        saved.record.validate()?;
+    }
+    Ok(())
 }
 
 /// Applies one operation to fresh state under a stable, cross-process lock.
@@ -90,9 +165,13 @@ pub(crate) fn update_state(path: &str, change: StateChange<'_>) -> Result<State,
             launcher.validate()?;
         }
         state.apply(change);
+        validate_workspaces(&state)?;
         let mut raw = serde_json::to_vec_pretty(&state)
             .map_err(|error| format!("Serialize picker state: {error}"))?;
         raw.push(b'\n');
+        if raw.len() > FILE_LIMIT {
+            return Err("Picker state exceeds the size limit; forget unused workspaces".into());
+        }
         Ok((state, raw))
     })
 }
@@ -204,6 +283,36 @@ impl State {
             }
             StateChange::SetLauncher(launcher) => {
                 self.launcher = Some(launcher.normalized());
+            }
+            StateChange::SetWorkspacesEnabled(enabled) => self.remember_workspaces = enabled,
+            StateChange::RememberWorkspaceHost(host) => {
+                if !self.workspace_recorders.iter().any(|h| h.key == host.key && h.destination == host.destination) {
+                    self.workspace_recorders.push(host.clone());
+                }
+            }
+            StateChange::WorkspaceRecorderDisabled(host) => {
+                self.workspace_recorders.retain(|h| h.key != host.key || h.destination != host.destination);
+            }
+            StateChange::MergeWorkspaces { host, records } => {
+                for record in records {
+                    if let Some(saved) = self.workspaces.iter_mut().find(|saved| {
+                        saved.host.key == host.key
+                            && saved.host.destination == host.destination
+                            && saved.record.id == record.id
+                    }) {
+                        saved.record.clone_from(record);
+                        saved.host.clone_from(host);
+                    } else {
+                        self.workspaces.push(SavedWorkspace { host: host.clone(), record: record.clone() });
+                    }
+                }
+            }
+            StateChange::ForgetWorkspace { host, id } => {
+                self.workspaces.retain(|saved| {
+                    saved.host.key != host.key
+                        || saved.host.destination != host.destination
+                        || saved.record.id != id
+                });
             }
         }
     }
@@ -777,5 +886,25 @@ mod tests {
         assert!(!saved.is_pinned("old", "work"));
         assert!(saved.is_pinned("new", "main"));
         assert_eq!(load_state(path).unwrap(), saved);
+    }
+
+    #[test]
+    fn workspace_opt_in_and_pending_disable_survive_other_preference_updates() {
+        let dir = TempDir::new();
+        let path = dir.path().join("state.json");
+        let path = path.to_str().unwrap();
+        let host = WorkspaceHost { key: "box".into(), name: "Box".into(), destination: Some("alice@box".into()) };
+        update_state(path, StateChange::SetWorkspacesEnabled(true)).unwrap();
+        update_state(path, StateChange::RememberWorkspaceHost(&host)).unwrap();
+        update_state(path, StateChange::TogglePin { worker: "box", session: "work" }).unwrap();
+        let saved = load_state(path).unwrap();
+        assert!(saved.remember_workspaces && saved.is_pinned("box", "work"));
+        assert_eq!(saved.workspace_recorders, vec![host.clone()]);
+        update_state(path, StateChange::SetWorkspacesEnabled(false)).unwrap();
+        assert_eq!(load_state(path).unwrap().workspace_recorders, vec![host.clone()]);
+        update_state(path, StateChange::WorkspaceRecorderDisabled(&host)).unwrap();
+        let saved = load_state(path).unwrap();
+        assert!(!saved.remember_workspaces);
+        assert!(saved.workspace_recorders.is_empty() && saved.is_pinned("box", "work"));
     }
 }

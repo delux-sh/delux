@@ -82,6 +82,8 @@ Press `s` in Attention to **Set up reporting**. Delux checks native support and 
 | `enter` | Open a session, sign in, or create on an empty ready computer |
 | `tab` | Open the highlighted session, reusing its connection if already attached |
 | `shift-tab` | Return to the list without disconnecting |
+| `F2` | Settings, including experimental workspace recovery |
+| `w` | Saved workspaces, when Remember workspaces is enabled |
 | `1`–`9` | Open the numbered Needs input session (sidebar focus only) |
 | `v` | View all Attention / return to Browse |
 | `e` | Expand or collapse errors in Attention |
@@ -128,6 +130,27 @@ In Directory, **Tab completes paths on the selected computer**—including over 
 Long directory matches use their actual wrapped height. When the suggestions exceed the available rows, `… more results` marks the hidden results; type more of the directory name and press Tab to narrow them.
 
 **End session:** with the list focused, press `x`. Check the session and computer in the confirmation: ending a session closes all its windows and panes and can terminate running programs or agents, losing unsaved work. **Cancel** is selected initially; use Tab or an arrow key to select **End session**, then Enter. Esc cancels. Delux verifies the captured session identity before ending it; a replacement is never selected by name. If the connection fails, the operation may already have happened: Delux rescans without automatically retrying. Detach and quit still leave sessions running.
+
+### Experimental workspaces
+
+With the sidebar focused, press **F2 → Remember workspaces** to opt in. The setting is **off by default**. Press **w** for saved workspaces. Python 3.9+ and tmux 3.2+ are required on each computer using this experiment; it covers the default tmux server only. No daemon or remote Delux installation is required.
+
+While enabled, Delux periodically records discovered tmux sessions, including sessions started outside Delux: windows, pane layouts, directories, and exact OMP conversation identities where the optional recorder has reported them. Metadata is saved on the session's computer under `$XDG_STATE_HOME/delux/workspaces/` (normally `~/.local/state/delux/workspaces/`), with a local cache in picker state. Nothing is restarted automatically, and arbitrary shell commands are never replayed.
+
+The workspace list distinguishes **Running**, **Missing**, **Checking**, **Unavailable**, and **Unknown**. Missing means a successful recent check found that exact runtime absent; an SSH error or unreachable computer is not proof that a session stopped. Delux does not infer an OOM kill or reboot as the cause.
+
+- **Enter / Tab:** open a running workspace, or review a restart of one confirmed missing.
+- **x:** review stopping a running workspace. Delux records its structure before ending that exact tmux session. This frees process memory, but is not hibernation: unsaved data and in-flight work can be lost.
+- **f:** review forgetting a workspace record, without ending its processes or deleting OMP history.
+- **r:** refresh computers and recovery metadata. Restart, stop, forget, and installation require an explicit **y** confirmation; Enter does not approve them.
+
+Restart recreates the saved windows and panes. Ordinary panes open shells in their saved directories; arbitrary programs, shell variables, and unsaved process memory are not restored. Recorded OMP panes resume their exact saved conversations, not whichever conversation was most recent. Missing history or conflicting live sessions stop recovery. An interrupted request may already have changed the computer: refresh before trying again; Delux never automatically retries a restart.
+
+A partially interrupted restart retains a durable uncertainty marker and refuses replay, even if its SSH process died. Inspect the computer first; forgetting that recovery record is required before treating it as a new workspace. Successfully completed restarts retain the original workspace ID.
+
+For exact OMP recovery, open **F2**, choose **Computer** with Left/Right, then **Set up exact OMP recovery**. Enter the OMP profile (blank for default), review the installation and press **y**. This installs a separate `delux-workspaces.ts` extension in that profile; enabling the experiment alone installs nothing. Restart/resume an already-running OMP yourself at a safe point so it loads the extension. The recorder tracks the main conversation as it starts, switches or branches, including OMP launched manually inside tmux while Delux is closed. Subagents do not replace the main conversation. A conversation is only recoverable after OMP has actually persisted it.
+
+Disabling the experiment retains records and OMP history, hides the workspace browser, and queues recorder shutdowns for previously enabled computers in the current discovery scope. **An offline or out-of-scope computer can keep recording until Delux reaches it again**; Settings shows pending shutdowns. Merely quitting Delux does not disable a previously enabled worker recorder. Recovery is not backup: deleting a computer's OMP history or losing its disk cannot be repaired from the workspace metadata.
 
 ### Agent status
 

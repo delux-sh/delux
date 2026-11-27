@@ -38,6 +38,12 @@ impl Picker {
         self.list_area = Rect::default();
         self.view_area = Rect::default();
         self.setup_area = Rect::default();
+        if self.workspace_ui.panel.is_some() {
+            self.preview_visible = false;
+            self.list_height = 0;
+            self.render_workspaces(frame, area);
+            return;
+        }
         if let Some(setup) = &mut self.reporting_setup {
             self.preview_visible = false;
             self.list_height = 0;
@@ -553,6 +559,8 @@ impl Picker {
         // Digits only act in normal sidebar mode, so advertise them only there.
         let shortcut_hint = (browsing && self.rows.iter().any(|row| row.shortcut.is_some()))
             .then_some(("1–9", "needs input"));
+        let settings_hint = browsing.then_some(("f2", "settings"));
+        let workspace_hint = (browsing && self.state.remember_workspaces).then_some(("w", "workspaces"));
         // Hints are priority ordered. Never leave a partial key or description.
         // The open/connect action stays ahead of the digit shortcuts on narrow footers.
         let (primary, rest) = hints.split_at(usize::from(!hints.is_empty()));
@@ -561,6 +569,8 @@ impl Picker {
             .chain(focus.iter())
             .chain(primary.iter())
             .chain(shortcut_hint.iter())
+            .chain(workspace_hint.iter())
+            .chain(settings_hint.iter())
             .chain(rest.iter())
         {
             let gap = if spans.is_empty() { 1 } else { 2 };
