@@ -28,17 +28,25 @@ pub(crate) fn xdg_path(variable: &str, fallback: &str, filename: &str) -> Result
 
 /// Missing files are empty; existing files must be bounded UTF-8.
 pub(crate) fn read_utf8(path: &str, label: &str) -> Result<Option<String>, String> {
+    read_utf8_with_limit(path, label, FILE_LIMIT)
+}
+
+pub(crate) fn read_utf8_with_limit(
+    path: &str,
+    label: &str,
+    limit: usize,
+) -> Result<Option<String>, String> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("open {path}: {error}")),
     };
     let mut raw = Vec::new();
-    file.take((FILE_LIMIT + 1) as u64)
+    file.take((limit + 1) as u64)
         .read_to_end(&mut raw)
         .map_err(|error| format!("read {path}: {error}"))?;
-    if raw.len() > FILE_LIMIT {
-        return Err(format!("{label} exceeds 64 KiB"));
+    if raw.len() > limit {
+        return Err(format!("{label} exceeds {} KiB", limit / 1024));
     }
     String::from_utf8(raw)
         .map(Some)

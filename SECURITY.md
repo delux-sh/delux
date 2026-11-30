@@ -50,6 +50,14 @@ Installed hooks invoke Delux with a fixed argument list. Hook payload text is ne
 
 Agent definition files are the user's own configuration and choose which hooks file Delux edits. Delux writes only its fixed reporter command there; definitions cannot override the handler's command or type.
 
+### Experimental workspace recovery
+
+Workspace recording is disabled by default and requires the picker Settings opt-in. When enabled, bounded Python 3 helpers save tmux structure and application session references on computers in the current discovery scope. OMP recording requires separately confirmed extension installation on the selected computer/profile; neither enabling the setting nor discovery silently installs it. Records contain directories and conversation identifiers, not transcripts, credentials, or captured terminal output.
+
+Recovery metadata is untrusted. Restart requires explicit confirmation, fresh lifetime and conflict checks, and validation of OMP's persisted session identity. Ordinary pane commands are not replayed; only shells and exact OMP resumes are started. A transport error is an uncertain outcome, never permission to retry a mutation or treat a computer as empty. Stop can lose unsaved work; Forget removes recovery metadata, not processes or OMP history.
+
+Disabling queues remote recorder shutdowns; unreachable or excluded computers may keep recording until Delux reaches them again within the discovery scope. Saved worker destinations retain normal OpenSSH trust checks. Metadata remains on disk after disable; it is not a backup of the underlying OMP history.
+
 ## Discovery and local data
 
 ### Which computers are contacted

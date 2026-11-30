@@ -159,6 +159,9 @@ impl Harness {
             return;
         };
         let next = match command {
+            Command::Workspace { .. } | Command::OpenWorkspace { .. } => {
+                panic!("Workspace tests must deliver their completion explicitly")
+            }
             Command::ReportingSetup { .. } => {
                 panic!("Reporting setup tests must deliver their completion explicitly")
             }
@@ -5479,4 +5482,385 @@ fn pane_body_clicks_switch_between_browse_and_connected_terminal() {
             "focus must not open another session"
         );
     }
+}
+
+fn saved_workspace_fixture() -> crate::state::SavedWorkspace {
+    use crate::workspaces::{Identity, Pane, Record, Window};
+    crate::state::SavedWorkspace {
+        host: crate::state::WorkspaceHost::from_worker(&worker("box", "box")),
+        record: Record {
+            id: "a".repeat(64),
+            name: "work".into(),
+            session: Identity {
+                id: "$0".into(),
+                server_pid: 1,
+                server_start: 1,
+                socket_path: "/tmp/tmux-test".into(),
+                created: 1,
+            },
+            windows: vec![Window {
+                name: "shell".into(),
+                layout: "b25e,80x24,0,0,0".into(),
+                active: true,
+                panes: vec![Pane {
+                    id: "%0".into(),
+                    directory: "/tmp".into(),
+                    active: true,
+                    omp: None,
+                }],
+            }],
+            updated: NOW,
+        },
+    }
+}
+
+fn workspace_harness() -> Harness {
+    let computer = worker("box", "box");
+    Harness::with_state(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![])],
+        State {
+            remember_workspaces: true,
+            workspaces: vec![saved_workspace_fixture()],
+            ..State::default()
+        },
+    )
+}
+
+fn deliver_workspace_scan(harness: &mut Harness, live: bool) {
+    let Some(Command::Workspace {
+        epoch,
+        worker,
+        action,
+        ..
+    }) = harness.picker.workspace_tick(Instant::now())
+    else {
+        panic!("expected workspace scan");
+    };
+    assert!(matches!(action, crate::workspaces::Action::Scan));
+    let record = saved_workspace_fixture().record;
+    let result = crate::workspaces::Reply {
+        snapshot: crate::workspaces::Snapshot {
+            live: if live {
+                vec![record.session.clone()]
+            } else {
+                vec![]
+            },
+            records: vec![record],
+            recording: true,
+        },
+        restored: None,
+        detail: String::new(),
+    };
+    assert!(
+        harness
+            .picker
+            .update(Message::Workspace {
+                epoch,
+                worker,
+                action,
+                result: Ok(result),
+            })
+            .is_none()
+    );
+}
+
+#[test]
+fn workspace_settings_are_opt_in_and_do_not_install_extensions() {
+    let computer = worker("box", "box");
+    let mut harness = Harness::new(vec![computer.clone()], vec![ready(&computer, vec![])]);
+    assert!(harness.picker.workspace_tick(Instant::now()).is_none());
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+    harness.press(&["enter"]);
+    assert!(harness.picker.state.remember_workspaces);
+    let Some(Command::Workspace { action, .. }) = harness.picker.workspace_tick(Instant::now())
+    else {
+        panic!("enabling must remember existing sessions");
+    };
+    assert!(matches!(action, crate::workspaces::Action::Scan));
+    for size in [(100, 30), (55, 15), (20, 8)] {
+        let view = harness.rendered(size.0, size.1);
+        assert!(view.contains("Settings"), "{view}");
+    }
+}
+
+#[test]
+fn workspace_setting_save_failure_does_not_enable_remote_recording() {
+    let computer = worker("box", "box");
+    let mut harness = Harness::new(vec![computer.clone()], vec![ready(&computer, vec![])]);
+    harness.picker.services.update_state = Box::new(|_| Err("read only".into()));
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+    harness.press(&["enter"]);
+    assert!(!harness.picker.state.remember_workspaces);
+    assert!(harness.picker.workspace_tick(Instant::now()).is_none());
+    assert!(harness.rendered(100, 30).contains("Could not save"));
+}
+
+#[test]
+fn workspace_missing_requires_confirmation_and_unknown_never_restarts() {
+    let mut harness = workspace_harness();
+    harness.press(&["w", "enter"]);
+    assert!(harness.rendered(110, 25).contains("Cannot prove"));
+    deliver_workspace_scan(&mut harness, false);
+    let view = harness.rendered(110, 25);
+    assert!(
+        view.contains("Missing") && view.contains("terminal structure only"),
+        "{view}"
+    );
+    harness.press(&["enter", "enter"]);
+    assert!(harness.rendered(110, 25).contains("Cancel is default"));
+    let Some(Command::Workspace { action, .. }) = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+    else {
+        panic!("explicit confirmation should restart");
+    };
+    assert!(
+        matches!(action, crate::workspaces::Action::Restart(record) if record.id == "a".repeat(64))
+    );
+}
+
+#[test]
+fn workspace_live_open_rechecks_exact_identity_before_attach() {
+    let mut harness = workspace_harness();
+    deliver_workspace_scan(&mut harness, true);
+    harness.press(&["w"]);
+    let Some(Command::OpenWorkspace {
+        worker, identity, ..
+    }) = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    else {
+        panic!("live work must be rechecked, not recreated");
+    };
+    let mut replacement = session("$0", "work");
+    replacement.server_start += 1;
+    let inventory = ready(&worker, vec![replacement]);
+    assert!(
+        harness
+            .picker
+            .update(Message::WorkspaceOpened {
+                worker,
+                identity,
+                inventory
+            })
+            .is_none()
+    );
+    assert!(harness.launched().is_empty());
+    assert!(harness.rendered(110, 25).contains("unavailable or changed"));
+}
+
+#[test]
+fn workspace_disable_keeps_records_and_retries_remote_shutdown_after_restart() {
+    let mut harness = workspace_harness();
+    deliver_workspace_scan(&mut harness, false);
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+    harness.press(&["enter"]);
+    assert!(!harness.picker.state.remember_workspaces);
+    assert_eq!(harness.picker.state.workspaces.len(), 1);
+    let saved = harness.picker.state.clone();
+    assert_eq!(saved.workspace_recorders.len(), 1);
+    let computer = worker("box", "box");
+    let mut restarted = Harness::with_state(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![])],
+        saved,
+    );
+    let Some(Command::Workspace {
+        epoch,
+        worker,
+        action,
+        ..
+    }) = restarted.picker.workspace_tick(Instant::now())
+    else {
+        panic!("remote disable must survive restart");
+    };
+    assert!(matches!(action, crate::workspaces::Action::Disable));
+    restarted.picker.update(Message::Workspace {
+        epoch,
+        worker,
+        action,
+        result: Ok(crate::workspaces::Reply {
+            snapshot: crate::workspaces::Snapshot {
+                records: vec![],
+                live: vec![],
+                recording: false,
+            },
+            restored: None,
+            detail: String::new(),
+        }),
+    });
+    assert!(restarted.picker.state.workspace_recorders.is_empty());
+    assert_eq!(restarted.picker.state.workspaces.len(), 1);
+}
+
+#[test]
+fn workspace_setup_names_computer_and_requires_explicit_install_confirmation() {
+    let mut harness = workspace_harness();
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+    harness.press(&["down", "down", "down", "enter", "work", "enter"]);
+    let view = harness.rendered(100, 30);
+    assert!(
+        view.contains("delux-workspaces.ts") && view.contains("profile work"),
+        "{view}"
+    );
+    harness.press(&["enter"]);
+    let Some(Command::Workspace { action, worker, .. }) = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+    else {
+        panic!("explicit installation confirmation");
+    };
+    assert_eq!(worker.key, "box");
+    assert!(
+        matches!(action, crate::workspaces::Action::InstallOmp { profile } if profile == "work")
+    );
+}
+
+#[test]
+fn workspace_setup_keeps_the_selected_computer_after_cancel_and_install() {
+    let first = worker("first", "first");
+    let second = worker("second", "second");
+    let mut harness = Harness::with_state(
+        vec![first.clone(), second.clone()],
+        vec![ready(&first, vec![]), ready(&second, vec![])],
+        State {
+            remember_workspaces: true,
+            ..State::default()
+        },
+    );
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+    harness.press(&["down", "down", "right", "down", "enter", "esc"]);
+    let view = harness.rendered(110, 30);
+    assert!(view.contains("Computer: second"), "{view}");
+    harness.picker.entries.reverse();
+    assert!(harness.rendered(110, 30).contains("Computer: second"));
+    harness.press(&["down", "enter", "enter"]);
+    let Some(Command::Workspace { worker, action, .. }) = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+    else {
+        panic!("expected explicit install");
+    };
+    assert_eq!(worker.key, second.key);
+    assert!(matches!(
+        action,
+        crate::workspaces::Action::InstallOmp { .. }
+    ));
+    harness.picker.entries.reverse();
+    assert!(harness.rendered(110, 30).contains("Computer: second"));
+}
+
+#[test]
+fn workspace_unavailable_computer_can_remove_only_its_local_copy() {
+    let mut harness = workspace_harness();
+    harness.picker.entries.clear();
+    harness.press(&["w", "f", "enter"]);
+    let view = harness.rendered(110, 30);
+    assert!(
+        view.contains("local copy") && view.contains("reappear"),
+        "{view}"
+    );
+    assert_eq!(
+        harness.picker.state.workspaces,
+        vec![saved_workspace_fixture()]
+    );
+    assert!(
+        harness
+            .picker
+            .key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+            .is_none()
+    );
+    assert!(harness.picker.state.workspaces.is_empty());
+    assert!(harness.rendered(110, 30).contains("may return"));
+}
+
+#[test]
+fn workspace_failed_probe_never_becomes_missing_or_restarts() {
+    let mut harness = workspace_harness();
+    let Some(Command::Workspace {
+        epoch,
+        worker,
+        action,
+        ..
+    }) = harness.picker.workspace_tick(Instant::now())
+    else {
+        panic!("expected scan");
+    };
+    harness.picker.update(Message::Workspace {
+        epoch,
+        worker,
+        action,
+        result: Err("connection lost".into()),
+    });
+    harness.press(&["w", "enter"]);
+    let view = harness.rendered(110, 25);
+    assert!(
+        view.contains("Unknown") && view.contains("Cannot prove"),
+        "{view}"
+    );
+    assert!(!view.contains("Restart work"));
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn workspace_stop_is_explicit_and_cancel_preserves_the_record() {
+    let mut harness = workspace_harness();
+    deliver_workspace_scan(&mut harness, true);
+    harness.press(&["w", "x", "enter"]);
+    assert!(harness.rendered(110, 25).contains("unsaved data"));
+    harness.press(&["esc"]);
+    assert_eq!(
+        harness.picker.state.workspaces[0],
+        saved_workspace_fixture()
+    );
+    harness.press(&["x"]);
+    let Some(Command::Workspace { action, .. }) = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+    else {
+        panic!("explicit stop");
+    };
+    assert!(
+        matches!(action, crate::workspaces::Action::Stop(record) if record.id == "a".repeat(64))
+    );
+}
+
+#[test]
+fn workspace_closing_browser_does_not_attach_after_late_open_check() {
+    let mut harness = workspace_harness();
+    deliver_workspace_scan(&mut harness, true);
+    harness.press(&["w"]);
+    let Some(Command::OpenWorkspace {
+        worker, identity, ..
+    }) = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    else {
+        panic!("expected identity check");
+    };
+    harness.press(&["esc"]);
+    let inventory = ready(&worker, vec![session("$0", "work")]);
+    assert!(
+        harness
+            .picker
+            .update(Message::WorkspaceOpened {
+                worker,
+                identity,
+                inventory
+            })
+            .is_none()
+    );
+    assert!(harness.launched().is_empty());
+    assert!(!harness.picker.terminal_focused);
 }

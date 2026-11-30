@@ -24,6 +24,7 @@ mod tmux;
 mod tui;
 mod tui_backend;
 mod workers;
+mod workspaces;
 
 #[cfg(test)]
 mod test_support;

@@ -20,6 +20,9 @@ impl Picker {
             return None;
         }
         self.show_scroll_hint = false;
+        if self.workspace_ui.panel.is_some() {
+            return self.workspace_key(key);
+        }
         if self.reporting_setup.is_some() {
             return self.reporting_key(key);
         }
@@ -123,6 +126,8 @@ impl Picker {
             return None;
         }
         match key.code {
+            KeyCode::F(2) => self.open_workspace_settings(),
+            KeyCode::Char('w') if self.state.remember_workspaces => self.open_workspaces(),
             KeyCode::Char(ch @ '1'..='9') if key.modifiers.is_empty() => {
                 if let Some(index) = self
                     .rows
@@ -408,6 +413,10 @@ impl Picker {
 
     pub(super) fn mouse(&mut self, event: MouseEvent) -> Option<Command> {
         self.show_scroll_hint = false;
+        if self.workspace_ui.panel.is_some() {
+            self.workspace_mouse(event);
+            return None;
+        }
         if let Some(setup) = &mut self.reporting_setup {
             setup.mouse(event);
             return None;
@@ -529,6 +538,10 @@ impl Picker {
     }
 
     pub(super) fn paste(&mut self, text: &str) -> Option<Command> {
+        if self.workspace_ui.panel.is_some() {
+            self.workspace_paste(text);
+            return None;
+        }
         if self.reporting_setup.is_some() {
             return None;
         }
