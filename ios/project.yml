@@ -37,6 +37,8 @@ targets:
       - path: Delux
       - path: ../adapters/reporting_setup.py
         buildPhase: resources
+      - path: ../adapters/attention.py
+        buildPhase: resources
       - path: ../adapters/pi/delux-agent-status.ts
         buildPhase: resources
       - path: ../adapters/opencode/delux-agent-status.js

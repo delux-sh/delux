@@ -12,6 +12,10 @@
 // directory, where two different adapters would both load and disagree.
 
 import { spawn } from "node:child_process";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, unlinkSync, writeFileSync } from "node:fs";
+import { createServer, type Server, type Socket } from "node:net";
+import { join } from "node:path";
 
 type State = "working" | "waiting" | "done";
 
@@ -22,6 +26,9 @@ interface StatusEvent {
 }
 interface StatusContext {
 	agent?: { kind?: string };
+	sessionManager?: { getSessionId?(): string | undefined };
+	getAttentionInteractions?(): unknown[];
+	respondToAttentionInteraction?(answer: AttentionAnswer): Promise<AttentionReceipt>;
 }
 type Handler = (event: StatusEvent | undefined, ctx: StatusContext | undefined) => Promise<void> | void;
 // Structural on purpose: each tool types its events differently and adds
@@ -59,8 +66,267 @@ function report(state: State | null): Promise<void> {
 	return applied;
 }
 
+type AttentionAnswer = {
+	responseID: string;
+	id: string;
+	revision: string;
+	text?: string;
+	choiceID?: string;
+	formValues?: Record<string, string | number | string[]>;
+};
+type AttentionReceipt = {
+	responseID: string;
+	requestID: string;
+	revision: string;
+	status: "accepted" | "stale" | "rejected" | "uncertain";
+	detail: string;
+};
+const FRAME_LIMIT = 1024 * 1024;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function privateStat(path: string, kind: "directory" | "socket" | "file") {
+	const st = lstatSync(path);
+	if (st.uid !== process.getuid?.() || (st.mode & 0o777) !== (kind === "directory" ? 0o700 : 0o600) ||
+		!(kind === "directory" ? st.isDirectory() : kind === "socket" ? st.isSocket() : st.isFile())) {
+		throw new Error("Unsafe attention path");
+	}
+	return st;
+}
+
+function validAnswer(value: unknown): value is AttentionAnswer {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	const a = value as AttentionAnswer;
+	if (typeof a.responseID !== "string" || !UUID.test(a.responseID) ||
+		typeof a.id !== "string" || !a.id || a.id.length > 4096 ||
+		typeof a.revision !== "string" || !a.revision || a.revision.length > 4096) return false;
+	if ([a.text, a.choiceID, a.formValues].filter(v => v !== undefined).length !== 1) return false;
+	if (a.text !== undefined) return typeof a.text === "string" && a.text.length <= 65536;
+	if (a.choiceID !== undefined) return typeof a.choiceID === "string" && a.choiceID.length <= 4096;
+	if (!a.formValues || typeof a.formValues !== "object" || Array.isArray(a.formValues)) return false;
+	return Object.entries(a.formValues).length <= 128 && Object.entries(a.formValues).every(([key, v]) =>
+		key.length <= 4096 && (typeof v === "string" ? v.length <= 65536 :
+			typeof v === "number" ? Number.isFinite(v) :
+			Array.isArray(v) && v.length <= 128 && v.every(s => typeof s === "string" && s.length <= 65536)));
+}
+
+/** One main factory owns one private endpoint; old hosts still publish unsupported detail. */
+export class AttentionBridge {
+	private readonly instanceID = randomUUID();
+	private readonly token = randomBytes(32).toString("hex");
+	private readonly endpoint = `${this.instanceID}.sock`;
+	private readonly metadataName = `${this.instanceID}.json`;
+	private readonly clients = new Set<Socket>();
+	private readonly deliveries = new Map<string, { fingerprint: string; receipt: Promise<AttentionReceipt> }>();
+	private deliveryBytes = 0;
+	private inFlight = 0;
+	private context: StatusContext | undefined;
+	private server: Server | undefined;
+	private starting: Promise<void> | undefined;
+	private stopped = false;
+	private paneID = "";
+	private tmuxSocket = "";
+	private owned = new Map<string, { dev: number; ino: number }>();
+
+	constructor(private readonly root = `/tmp/delux-attention-${process.getuid?.()}`) {}
+
+	update(ctx: StatusContext | undefined): Promise<void> | undefined {
+		if (this.stopped || !ctx || ctx.agent?.kind === "sub") return;
+		this.context = ctx;
+		if (!this.server && !this.starting && process.env.TMUX && /^%\d+$/.test(process.env.TMUX_PANE ?? "")) {
+			this.starting = this.start().catch(() => {
+				// The status adapter must work even when IPC cannot be safely published.
+				this.close();
+			});
+		}
+		return this.starting;
+	}
+
+	private async start(): Promise<void> {
+		const tmux = process.env.TMUX!;
+		const match = /^(\/.+),(\d+),\d+$/.exec(tmux);
+		if (!match || typeof process.getuid !== "function") throw new Error("No tmux identity");
+		this.paneID = process.env.TMUX_PANE!;
+		this.tmuxSocket = match[1];
+		const path = join(this.root, this.endpoint);
+		if (Buffer.byteLength(path) > 100) throw new Error("Socket path is too long");
+		try { mkdirSync(this.root, { mode: 0o700 }); } catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		}
+		privateStat(this.root, "directory");
+		// Capture the server lifetime, not merely its reusable socket filename.
+		// Executor promises retain compatibility with older Pi/Node hosts.
+		const identity = await new Promise<string>((resolve, reject) => {
+			const child = spawn("tmux", ["-u", "-N", "-S", this.tmuxSocket, "display-message", "-p", "-t", this.paneID,
+				"#{pid}\t#{start_time}\t#{pane_pid}"], { stdio: ["ignore", "pipe", "ignore"], timeout: 2000 });
+			let data = "";
+			child.stdout.on("data", chunk => {
+				data += chunk.toString();
+				if (data.length > 1024) { child.kill(); reject(new Error("Oversize tmux identity")); }
+			});
+			child.on("error", reject);
+			child.on("close", code => code === 0 ? resolve(data.trim()) : reject(new Error("Unavailable tmux identity")));
+		});
+		const parts = identity.split("\t");
+		if (parts.length !== 3 || parts.some(v => !/^[1-9]\d*$/.test(v)) || parts[0] !== match[2]) {
+			throw new Error("Changed tmux server");
+		}
+		if (this.stopped) return;
+		privateStat(this.root, "directory");
+		const server = createServer(socket => this.connect(socket));
+		this.server = server;
+		await new Promise<void>((resolve, reject) => {
+			server.once("error", reject);
+			server.listen(path, () => {
+				server.removeListener("error", reject);
+				resolve();
+			});
+		});
+		server.on("error", () => this.close());
+		const st = lstatSync(path);
+		this.owned.set(path, { dev: st.dev, ino: st.ino });
+		chmodSync(path, 0o600);
+		privateStat(path, "socket");
+		server.unref();
+		if (this.stopped) { this.close(); return; }
+		const metadataPath = join(this.root, this.metadataName);
+		const fd = openSync(metadataPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+		try {
+			const metadataStat = fstatSync(fd);
+			this.owned.set(metadataPath, { dev: metadataStat.dev, ino: metadataStat.ino });
+			writeFileSync(fd, JSON.stringify({
+				version: 1, instanceID: this.instanceID, pid: process.pid, token: this.token,
+				endpoint: this.endpoint, paneID: this.paneID, tmuxSocket: this.tmuxSocket,
+				serverPID: Number(parts[0]), serverStarted: Number(parts[1]), panePID: Number(parts[2]),
+			}));
+		} finally { closeSync(fd); }
+		process.once("exit", this.onExit);
+	}
+
+	private readonly onExit = () => this.close();
+
+	close(): void {
+		this.stopped = true;
+		this.context = undefined;
+		process.removeListener("exit", this.onExit);
+		for (const client of this.clients) client.destroy();
+		this.clients.clear();
+		this.server?.close();
+		this.server = undefined;
+		for (const [path, identity] of this.owned) {
+			try {
+				privateStat(this.root, "directory");
+				const st = lstatSync(path);
+				if (st.uid === process.getuid?.() && st.dev === identity.dev && st.ino === identity.ino) unlinkSync(path);
+			} catch { /* Never remove a replacement or someone else's artifacts. */ }
+		}
+		this.owned.clear();
+	}
+
+	private connect(socket: Socket): void {
+		if (this.stopped || this.clients.size >= 16) { socket.destroy(); return; }
+		this.clients.add(socket);
+		socket.on("error", () => {});
+		socket.on("close", () => this.clients.delete(socket));
+		// Absolute, not idle, timeout: slow writers cannot keep a connection alive.
+		const deadline = setTimeout(() => socket.destroy(), 5000);
+		deadline.unref();
+		socket.on("close", () => clearTimeout(deadline));
+		let size = 0;
+		const chunks: Buffer[] = [];
+		let handled = false;
+		socket.on("data", (chunk: Buffer) => {
+			if (handled) { socket.destroy(); return; }
+			size += chunk.length;
+			if (size > FRAME_LIMIT) { socket.destroy(); return; }
+			chunks.push(chunk);
+			if (!chunk.includes(10)) return;
+			handled = true;
+			const bytes = Buffer.concat(chunks);
+			if (bytes.indexOf(10) !== bytes.length - 1) { socket.destroy(); return; }
+			let request: Record<string, unknown>;
+			try { request = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch { socket.destroy(); return; }
+			if (!request || typeof request !== "object" || Array.isArray(request) || request.version !== 1 ||
+				typeof request.token !== "string" || !/^[0-9a-f]{64}$/.test(request.token) ||
+				!timingSafeEqual(Buffer.from(request.token), Buffer.from(this.token))) { socket.destroy(); return; }
+			void this.dispatch(request).then(result => {
+				const data = JSON.stringify(result) + "\n";
+				if (Buffer.byteLength(data) > FRAME_LIMIT) socket.destroy();
+				else socket.end(data);
+			}).catch(() => socket.destroy());
+		});
+	}
+
+	private async dispatch(request: Record<string, unknown>): Promise<unknown> {
+		const ctx = this.context;
+		const session = ctx?.sessionManager?.getSessionId?.() ?? "";
+		const supported = !!session && typeof ctx?.getAttentionInteractions === "function" &&
+			typeof ctx.respondToAttentionInteraction === "function";
+		if (request.op === "snapshot") {
+			let interactions: unknown[] = [];
+			let detail = supported ? "" : "This host does not expose the native attention APIs and current session identity.";
+			if (supported) {
+				try {
+					const records = ctx!.getAttentionInteractions!();
+					if (!Array.isArray(records)) throw new Error("Invalid snapshot");
+					interactions = records.slice(0, 128);
+					if (records.length > 128) detail = "Native interaction limit reached; snapshot is incomplete.";
+					// Trim only with an explicit partial-result warning.
+					while (interactions.length && Buffer.byteLength(JSON.stringify(interactions)) > FRAME_LIMIT - 16384) {
+						interactions.pop();
+						detail = "Native interaction byte limit reached; snapshot is incomplete.";
+					}
+				} catch { detail = "Native attention snapshot failed."; }
+			}
+			return { version: 1, instanceID: this.instanceID, harnessSessionID: session,
+				paneID: this.paneID, tmuxSocket: this.tmuxSocket, interactions, detail };
+		}
+		if (request.op !== "respond" || !validAnswer(request.answer)) throw new Error("Invalid request");
+		const answer = request.answer;
+		const receipt = (status: AttentionReceipt["status"], detail: string): AttentionReceipt =>
+			({ responseID: answer.responseID, requestID: answer.id, revision: answer.revision, status, detail });
+		if (this.stopped || request.instanceID !== this.instanceID || request.harnessSessionID !== session || !session) {
+			return { version: 1, ...receipt("stale", "The captured harness session is no longer current.") };
+		}
+		if (!supported) return { version: 1, ...receipt("rejected", "This host does not support native attention responses.") };
+		// Do not evict IDs: doing so could deliver an old uncertain response twice.
+		const fingerprint = createHash("sha256")
+			.update(JSON.stringify([session, answer.id, answer.revision, answer.text, answer.choiceID, answer.formValues])).digest("hex");
+		const previous = this.deliveries.get(answer.responseID);
+		if (previous) return { version: 1, ...await (previous.fingerprint === fingerprint ? previous.receipt :
+			Promise.resolve(receipt("rejected", "Response ID was already used for another answer."))) };
+		if (this.deliveries.size >= 4096 || this.deliveryBytes >= 8 * FRAME_LIMIT || this.inFlight >= 16) {
+			return { version: 1, ...receipt("rejected", "Response deduplication or admission capacity reached; answer locally.") };
+		}
+		this.inFlight++;
+		// Store before calling native code, including synchronous re-entrancy.
+		const pending = Promise.resolve().then(async () => {
+			if (this.stopped || this.context !== ctx || ctx!.sessionManager?.getSessionId?.() !== session) {
+				return receipt("stale", "The harness session changed before delivery.");
+			}
+			try {
+				const result = await ctx!.respondToAttentionInteraction!(answer);
+				if (!result || result.responseID !== answer.responseID || result.requestID !== answer.id ||
+					result.revision !== answer.revision || !["accepted", "stale", "rejected", "uncertain"].includes(result.status) ||
+					typeof result.detail !== "string") {
+					return receipt("uncertain", "Native delivery returned an invalid receipt; do not retry automatically.");
+				}
+				const detailBytes = Buffer.from(result.detail.slice(0, 4096), "utf8");
+				let detailEnd = Math.min(detailBytes.length, 4096);
+				while (detailEnd > 0 && detailEnd < detailBytes.length && (detailBytes[detailEnd] & 0xc0) === 0x80) detailEnd--;
+				return receipt(result.status, detailBytes.subarray(0, detailEnd).toString("utf8"));
+			} catch { return receipt("uncertain", "Native delivery failed after dispatch; do not retry automatically."); }
+		}).then(result => {
+			this.deliveryBytes += Buffer.byteLength(JSON.stringify(result));
+			return result;
+		}).finally(() => { this.inFlight--; });
+		this.deliveries.set(answer.responseID, { fingerprint, receipt: pending });
+		return { version: 1, ...await pending };
+	}
+}
+
 export default function deluxAgentStatus(pi: Host) {
 	const on = pi.on.bind(pi);
+	const attention = new AttentionBridge();
 
 	let running = false;
 	// Open requests that need the user: approvals, plan reviews, questions.
@@ -75,6 +341,8 @@ export default function deluxAgentStatus(pi: Host) {
 	function onMain(event: string, change: (event: StatusEvent | undefined) => State | null | undefined): void {
 		on(event, (payload, ctx) => {
 			if (ctx?.agent?.kind === "sub") return;
+			if (event === "session_shutdown") attention.close();
+			else attention.update(ctx);
 			const state = change(payload);
 			// Returned so a shutdown waits for the status to be cleared.
 			if (state !== undefined) return report(state);

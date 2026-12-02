@@ -127,6 +127,7 @@ final class AppModel {
     }
     private(set) var attention = AttentionInbox()
     let reportingSetup = ReportingSetupModel()
+    let attentionCards = AttentionCardsModel()
     private(set) var terminal: TerminalSessionController?
     /// Set when the saved configuration is unreadable; every mutation is refused until it clears.
     private(set) var storageError: StorageError?
@@ -184,6 +185,13 @@ final class AppModel {
 
     private func updateAttention() {
         attention.update(computers: computers, states: states, isOnline: isOnline)
+        if let prompt = endingSession {
+            var cardStates = states
+            cardStates[prompt.computer.id]?.phase = .idle
+            attentionCards.update(computers: computers, states: cardStates, isOnline: isOnline)
+        } else {
+            attentionCards.update(computers: computers, states: states, isOnline: isOnline)
+        }
     }
 
     // MARK: - Computers
@@ -209,6 +217,7 @@ final class AppModel {
         guard renamed != computer || credentialsChanged else { return }
         computerRevisions[computer.id] = UUID()
         reportingSetup.invalidate(computer.id, reason: "The computer configuration changed.")
+        attentionCards.invalidate(computer.id)
         interruptEndingSession(on: computer.id, reason: "The computer configuration changed during the request.")
         invalidate(computer.id)
         states[computer.id] = ComputerState()
@@ -224,6 +233,7 @@ final class AppModel {
         try persist(computers.filter { $0.id != id })
         computerRevisions[id] = nil
         reportingSetup.invalidate(id, reason: "The computer was removed.")
+        attentionCards.invalidate(id)
         interruptEndingSession(on: id, reason: "The computer was removed during the request.")
         if terminal?.route.computerID == id {
             path.removeAll()
@@ -406,6 +416,7 @@ final class AppModel {
         endSessionError = nil
         invalidate(prompt.computer.id)
         endingSession = prompt
+        updateAttention()
     }
 
     func confirmEndSession(_ prompt: EndSessionPrompt) {
@@ -498,11 +509,13 @@ final class AppModel {
         case .active:
             guard !isForeground else { return }
             isForeground = true
+            attentionCards.setActive(true)
             terminal?.resume()
             refreshAll()
             startPolling()
         case .background:
             isForeground = false
+            attentionCards.setActive(false)
             reportingSetup.stop(reason: "The app went into the background.")
             interruptEndingSession(reason: "The app went into the background before confirmation arrived.")
             stopPolling()

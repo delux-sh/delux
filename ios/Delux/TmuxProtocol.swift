@@ -232,6 +232,19 @@ enum TmuxProtocol {
         return session
     }
 
+    /// Capture context without attaching a client or sending terminal input.
+    static func preview(_ session: RemoteSession, paneID: String? = nil) throws -> String {
+        let stale = "display-message -p 'DELUX_STALE'"
+        var action = "capture-pane -p -J -S -80 -t " + quote(session.id + ":")
+        if let paneID {
+            guard paneID.first == "%", digits(String(paneID.dropFirst())) else { throw malformed() }
+            let capture = "capture-pane -p -J -S -80 -t " + quote(paneID)
+            action = ["if-shell", "-F", "-t", paneID, "#{==:#{session_id},\(session.id)}", capture, stale]
+                .map(quote).joined(separator: " ")
+        }
+        return try guardedCommand(session, action: action, stale: stale)
+    }
+
     static func attach(_ session: RemoteSession) throws -> String {
         return try guardedCommand(session, action: "attach-session -t " + quote(session.id),
                                   stale: "display-message -p 'DELUX_STALE: selected session changed' ; run-shell 'exit 74'")

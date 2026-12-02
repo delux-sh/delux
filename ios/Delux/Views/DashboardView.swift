@@ -4,6 +4,12 @@ private enum DashboardMode: String {
     case attention, browse
 }
 
+private struct DashboardAttentionReview: Identifiable {
+    let request: AttentionReviewRequest
+    let source: AttentionCardSource
+    var id: String { request.id }
+}
+
 /// A cross-computer inbox alongside the complete computer inventory.
 struct DashboardView: View {
     @Environment(AppModel.self) private var model
@@ -11,7 +17,8 @@ struct DashboardView: View {
     @State private var setAsideError: String?
     @State private var newSessionComputer: Computer?
     @AppStorage("dashboard.mode.v1") private var mode = DashboardMode.attention
-    @State private var errorsExpanded = false
+    @State private var attentionReview: DashboardAttentionReview?
+    @State private var attentionOpenError: String?
     @State private var showingReportingSetup = false
 
     var body: some View {
@@ -39,9 +46,6 @@ struct DashboardView: View {
                     }
                 }
         }
-        .onChange(of: model.attention.showsErrorsByDefault, initial: true) { _, showErrors in
-            if showErrors { errorsExpanded = true }
-        }
         .sheet(item: $form) { target in
             ComputerFormView(target: target)
         }
@@ -50,6 +54,17 @@ struct DashboardView: View {
         }
         .sheet(isPresented: $showingReportingSetup) {
             ReportingSetupView()
+        }
+        .sheet(item: $attentionReview) { review in
+            reviewSheet(review)
+        }
+        .alert("Session changed", isPresented: Binding(
+            get: { attentionOpenError != nil },
+            set: { if !$0 { attentionOpenError = nil } }
+        )) {
+            Button("OK", role: .cancel) { attentionOpenError = nil }
+        } message: {
+            Text(attentionOpenError ?? "")
         }
         .sheet(item: $model.hostKeyPrompt) { prompt in
             HostKeyPromptView(prompt: prompt)
@@ -132,18 +147,14 @@ struct DashboardView: View {
                     .accessibilityIdentifier(AccessibilityID.emptyDashboard)
             }
             .accessibilityIdentifier(AccessibilityID.dashboard)
+        } else if mode == .attention {
+            attentionFeed
+                .accessibilityIdentifier(AccessibilityID.dashboard)
         } else {
             List {
                 Section {
-                    Picker("Dashboard view", selection: $mode) {
-                        Text("Attention · \(model.waitingCount)").tag(DashboardMode.attention)
-                            .accessibilityIdentifier(AccessibilityID.attentionMode)
-                        Text("Browse").tag(DashboardMode.browse)
-                            .accessibilityIdentifier(AccessibilityID.browseMode)
-                    }
-                    .pickerStyle(.segmented)
-                    .accessibilityIdentifier(AccessibilityID.dashboardMode)
-                    .listRowBackground(Color.clear)
+                    modePicker
+                        .listRowBackground(Color.clear)
                 }
                 if !model.isOnline {
                     Section {
@@ -152,109 +163,161 @@ struct DashboardView: View {
                             .accessibilityIdentifier(AccessibilityID.offlineBanner)
                     }
                 }
-                if mode == .attention {
-                    attentionSections
-                } else {
-                    ForEach(model.computers) { computer in
-                        ComputerSection(
-                            computer: computer,
-                            state: model.state(computer.id),
-                            isOnline: model.isOnline,
-                            onEdit: { form = .edit(computer) },
-                            onNewSession: { newSessionComputer = computer }
-                        )
-                    }
+                ForEach(model.computers) { computer in
+                    ComputerSection(
+                        computer: computer,
+                        state: model.state(computer.id),
+                        isOnline: model.isOnline,
+                        onEdit: { form = .edit(computer) },
+                        onNewSession: { newSessionComputer = computer }
+                    )
                 }
             }
             .listStyle(.insetGrouped)
-            .refreshable {
-                await withTaskGroup(of: Void.self) { group in
-                    for computer in model.computers {
-                        group.addTask { await model.refreshAndWait(computer.id) }
-                    }
-                }
-            }
+            .refreshable { await refreshDashboard() }
             .accessibilityIdentifier(AccessibilityID.dashboard)
         }
     }
 
-    @ViewBuilder
-    private var attentionSections: some View {
-        Section {
-            if model.attention.waiting.isEmpty {
-                VStack(alignment: .leading, spacing: Spacing.xs) {
-                    Text("No reported waiting sessions")
-                    if !model.attention.isComplete {
-                        Text("Coverage is incomplete. Check the computers and unreported sessions below.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            } else {
-                ForEach(model.attention.waiting) { entry in
-                    InboxSessionRow(entry: entry)
-                }
-            }
-        } header: {
-            Text("Needs input · \(model.waitingCount)")
-                .font(.subheadline)
-                .fontWeight(.regular)
-                .foregroundStyle(.secondary)
-                .textCase(nil)
-                .accessibilityIdentifier(AccessibilityID.attentionCount)
+    private var modePicker: some View {
+        Picker("Dashboard view", selection: $mode) {
+            Text("Attention · \(model.waitingCount)").tag(DashboardMode.attention)
+                .accessibilityIdentifier(AccessibilityID.attentionMode)
+            Text("Browse").tag(DashboardMode.browse)
+                .accessibilityIdentifier(AccessibilityID.browseMode)
         }
-        if !model.attention.errors.isEmpty {
-            Section {
-                DisclosureGroup(isExpanded: $errorsExpanded) {
-                    ForEach(model.attention.errors) { entry in
-                        InboxSessionRow(entry: entry)
-                    }
-                } label: {
-                    Text("Errors · \(model.attention.errors.count)")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier(AccessibilityID.attentionErrors)
-                }
-            }
+        .pickerStyle(.segmented)
+        .accessibilityIdentifier(AccessibilityID.dashboardMode)
+    }
+
+    private var cardsAvailability: AttentionCardsAvailability {
+        if !model.isOnline { return .offline }
+        if model.attentionCards.isLoading || model.attention.coverage.contains(where: { $0.availability == .checking }) {
+            return .loading
         }
-        Section {
-            DisclosureGroup {
+        if !model.attention.coverage.contains(where: { $0.availability == .checked }) {
+            return .unavailable("No computers could be checked. Browse computers to reconnect.")
+        }
+        return .ready
+    }
+
+    private var attentionFeed: some View {
+        AttentionCardsView(
+            active: model.attentionCards.activeCards,
+            later: model.attentionCards.laterCards,
+            availability: cardsAvailability,
+            onOpen: { card in
+                if let source = model.attentionCards.source(card.id) { openAttention(source) }
+            },
+            onSnooze: { model.attentionCards.snooze($0) },
+            onRestore: { model.attentionCards.restore($0) },
+            onReview: { card, choice in
+                guard let source = model.attentionCards.source(card.id) else { return }
+                attentionReview = DashboardAttentionReview(request: AttentionReviewRequest(card: card, choiceID: choice), source: source)
+            },
+            onVisible: { model.attentionCards.loadPreview($0) },
+            onHidden: { model.attentionCards.hidePreview($0) },
+            onRefresh: { await refreshDashboard() }
+        ) {
+            modePicker
+            coverageHeader
+        }
+    }
+
+    private var coverageHeader: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: Spacing.md) {
                 ForEach(model.attention.coverage) { coverage in
-                    if coverage.availability != .checked || coverage.unreportedCount > 0 {
-                        VStack(alignment: .leading, spacing: Spacing.xs) {
-                            Text(coverage.computer.name)
-                            Text(coverageDetail(coverage))
+                    VStack(alignment: .leading, spacing: Spacing.xs) {
+                        Text(coverage.computer.name)
+                        Text(coverageDetail(coverage))
+                            .foregroundStyle(.secondary)
+                        if let detail = model.attentionCards.details[coverage.id], !detail.isEmpty {
+                            Text(detail)
                                 .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
                         }
-                        .font(.caption)
-                        .accessibilityIdentifier(AccessibilityID.attentionCoverage + "." + coverage.id.uuidString)
                     }
+                    .accessibilityIdentifier(AccessibilityID.attentionCoverage + "." + coverage.id.uuidString)
                 }
+                Button("Set up reporting") { showingReportingSetup = true }
+                    .accessibilityIdentifier(AccessibilityID.reportingSetup)
                 Button("Browse all computers and sessions") { mode = .browse }
                     .accessibilityIdentifier(AccessibilityID.attentionCoverage + ".browse")
-            } label: {
-                VStack(alignment: .leading, spacing: Spacing.xs) {
-                    let coverage = model.attention.coverage
-                    Text("\(coverage.filter { $0.availability == .checked }.count) checked · \(coverage.filter { $0.availability == .checking }.count) checking · \(coverage.filter { $0.availability == .unavailable }.count) unavailable")
-                    if model.attention.unreportedCount > 0 {
-                        Text("\(model.attention.unreportedCount) sessions without reported status")
-                    }
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier(AccessibilityID.attentionCoverage + ".details")
             }
-            Button("Set up reporting") { showingReportingSetup = true }
-                .font(.caption)
-                .accessibilityIdentifier(AccessibilityID.reportingSetup)
-        } header: {
-            Text("Coverage")
-                .font(.subheadline)
-                .fontWeight(.regular)
-                .foregroundStyle(.secondary)
-                .textCase(nil)
+            .padding(.top, Spacing.sm)
+        } label: {
+            VStack(alignment: .leading, spacing: Spacing.xs) {
+                Text("Coverage · \(model.attention.coverage.filter { $0.availability == .checked }.count)/\(model.computers.count) computers checked")
+                if model.attention.unreportedCount > 0 {
+                    Text("\(model.attention.unreportedCount) sessions without reported status")
+                }
+            }
+            .foregroundStyle(.secondary)
+            .accessibilityIdentifier(AccessibilityID.attentionCoverage + ".details")
         }
+        .font(.caption)
+        .padding(.horizontal, Spacing.xs)
+    }
+
+    private func reviewSheet(_ review: DashboardAttentionReview) -> some View {
+        AttentionReviewSheet(
+            request: review.request,
+            staleReason: model.attentionCards.staleReason(for: review.request.card.id),
+            send: { answer in try await sendAttention(answer, review: review) },
+            onOpenSession: { openAttention(review.source) }
+        ) { answer in
+            if let html = review.source.interaction?.formHTML {
+                AttentionFormEditor(html: html, requestKey: review.request.card.id, answer: answer)
+                    .frame(height: 360)
+            }
+        }
+    }
+
+    private func sendAttention(_ answer: AttentionReviewAnswer, review: DashboardAttentionReview) async throws -> AttentionReviewDelivery {
+        let receipt: AttentionReceipt
+        do {
+            switch answer {
+            case .text(let text):
+                receipt = try await model.attentionCards.send(review.request.card.id, text: text)
+            case .choice(let choice):
+                receipt = try await model.attentionCards.send(review.request.card.id, choiceID: choice.id)
+            case .form(let form):
+                receipt = try await model.attentionCards.send(review.request.card.id, formJSON: form.formJSON)
+            }
+        } catch AttentionSendError.uncertain(let detail) {
+            return .uncertain(detail)
+        }
+        switch receipt.status {
+        case "accepted":
+            model.refresh(review.source.computer.id)
+            return .delivered
+        case "uncertain": return .uncertain(receipt.detail)
+        default: throw AttentionSendError.notSent(receipt.detail)
+        }
+    }
+
+    private func openAttention(_ source: AttentionCardSource) {
+        guard var computer = model.computer(source.computer.id) else {
+            attentionOpenError = "This computer was removed. No session was opened."
+            return
+        }
+        computer.name = source.computer.name
+        guard computer == source.computer,
+              model.state(computer.id).sessions.contains(where: { $0.hasSameLifetime(as: source.session) }) else {
+            attentionOpenError = "The computer or session changed. Refresh and open its current entry in Browse."
+            return
+        }
+        model.open(source.session, on: computer)
+    }
+
+    private func refreshDashboard() async {
+        await withTaskGroup(of: Void.self) { group in
+            for computer in model.computers {
+                group.addTask { await model.refreshAndWait(computer.id) }
+            }
+        }
+        await model.attentionCards.refreshAll()
     }
 
     private func coverageDetail(_ coverage: ComputerCoverage) -> String {
@@ -278,50 +341,6 @@ enum ComputerFormTarget: Identifiable {
     }
 }
 
-private struct InboxSessionRow: View {
-    @Environment(AppModel.self) private var model
-    let entry: InboxSession
-
-    var body: some View {
-        Button {
-            model.open(entry.session, on: entry.computer)
-        } label: {
-            HStack(spacing: Spacing.md) {
-                Image(systemName: StatusStyle.symbol(entry.session.status))
-                    .font(.caption)
-                    .foregroundStyle(StatusStyle.color(entry.session.status))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: Spacing.xs) {
-                    Text(entry.session.name)
-                        .font(.body.monospaced())
-                        .lineLimit(1)
-                    Text("\(entry.computer.name) · \(entry.computer.hostname)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .accessibilityHidden(true)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(entry.session.name), \(StatusStyle.label(entry.session.status)), \(entry.computer.name), \(entry.computer.hostname)")
-        .accessibilityIdentifier(AccessibilityID.attentionRow(entry.id))
-        .contextMenu {
-            Button(role: .destructive) {
-                model.requestEndSession(entry.session, on: entry.computer)
-            } label: {
-                Label("End Session…", systemImage: "stop.circle")
-            }
-            .disabled(!model.isOnline || model.endingSession != nil)
-        }
-    }
-}
 
 private struct ComputerSection: View {
     @Environment(AppModel.self) private var model

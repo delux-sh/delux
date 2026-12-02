@@ -50,6 +50,12 @@ enum Spacing {
     static let xl: CGFloat = 24
 }
 
+/// Corner radii: `sm` for inset blocks inside a surface, `md` for the surface itself.
+enum Radius {
+    static let sm: CGFloat = 8
+    static let md: CGFloat = 12
+}
+
 /// Stable accessibility identifiers for XCUITest fixtures. Dynamic rows take a suffix.
 enum AccessibilityID {
     static let dashboard = "dashboard"
