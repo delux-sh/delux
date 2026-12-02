@@ -152,6 +152,8 @@ For exact OMP recovery, open **F2**, choose **Computer** with Left/Right, then *
 
 Disabling the experiment retains records and OMP history, hides the workspace browser, and queues recorder shutdowns for previously enabled computers in the current discovery scope. **An offline or out-of-scope computer can keep recording until Delux reaches it again**; Settings shows pending shutdowns. Merely quitting Delux does not disable a previously enabled worker recorder. Recovery is not backup: deleting a computer's OMP history or losing its disk cannot be repaired from the workspace metadata.
 
+**Before enabling recovery, back up your Delux state file.** Enabling it writes fields that Delux 0.3.0 and older reject. For a downgrade, first disable recovery and let reachable computers acknowledge recorder shutdown, then preserve a copy of the current state and workspace catalog and restore your pre-experiment state backup. Offline computers can keep recording until reached; downgrading does not stop them. Do not delete OMP history to reset Delux settings.
+
 ### Agent status
 
 On tmux versions that support OSC 7501 program status (newer than 3.8), tools that emit it show their status with no setup. For older tmux versions or tools that do not emit it, run this on each computer where agents run inside tmux:

@@ -1,5 +1,12 @@
 # Verification record
 
+## 0.4.0 release preparation
+
+- Prepared from merged main `4cd2833f82447acb938cd46feb048acc74dbbe18`, whose hosted CI passed. Includes the session-creation/activation improvements in PR #21 and experimental recovery in PR #22; excludes the separate open iOS Attention PR #23 and shared working-tree changes.
+- Package and lockfile versions are 0.4.0. Version-specific release notes and the README document default-off recovery, exact OMP setup, stop/restart limitations and the state-backup requirement before enabling the experiment.
+- Publication still requires the nonpublishing Release workflow's four native Homebrew install/test/audit and picker gates, artifact/license/checksum review, immutable release-tag protection, and explicit approval of the exact version and commit. No 0.4.0 artifact or publication result is claimed by this preparation record.
+- The existing real-OMP/loopback-SSH proof remains bounded: a controlled local model endpoint, private profiles and private tmux servers. Separate-computer SSH recovery and physical reboot remain unverified; recovery stays experimental.
+
 ## Experimental remembered workspaces
 
 Default-off Settings (F2) enables durable workspace records; w opens recovery. The picker distinguishes fresh live/missing observations from unavailable/unknown computers. Stop, restart, forget and per-profile OMP recorder installation require explicit confirmation. Ordinary shell commands are not replayed. Remote disable requests survive a client restart and remain pending for unreachable/out-of-scope computers.
@@ -34,7 +41,7 @@ Default-off Settings (F2) enables durable workspace records; w opens recovery. T
 - Product review fixes: interrupted-restart guidance no longer promises that Forget retries recovery, and forgetting removes the obsolete intent while deliberately abandoning the record. Unavailable hosts offer explicitly confirmed local-only removal, with a warning that the remote record may return. Setup preserves the computer's identity, not its row index, across cancellation, installation and background inventory reordering. Background scans no longer erase operation feedback.
 - A private native-TUI smoke caught the remaining row-index selection bug after an asynchronous SSH failure; the identity-based correction and reordered-entry regression passed. The final real terminal run retained the second computer through cancel and failed installation, required `y` for local-only removal, updated the separate catalog and sent no SSH request to the unavailable saved host. Only reserved `.invalid` hosts and isolated state/tmux resources were used; the fixture was removed.
 - Remaining experimental limits: default tmux socket only; explicit retention budgets; no automatic replay/rollback after an uncertain restart; remote noninteractive PATH/authentication requirements; and conservative freshness across serialized slow-host probes. Physical reboot and separate-computer SSH recovery still need a reachable authenticated target. These are not covered by the loopback SSH proof above.
-- Not release-ready: the package remains at already-released version 0.3.0. A new version, matching lockfile and release notes, native packaging/install checks and maintainer approval are still required. Document downgrade incompatibility: older binaries reject the new persisted state fields. Keep recovery default-off and explicitly experimental.
+- At the recovery merge, the package was still at already-released version 0.3.0. Versioning, release notes, downgrade documentation, native packaging/install checks and maintainer approval remained release prerequisites; the preparation record above tracks the next release.
 
 ## Click to attach from the startup preview
 
