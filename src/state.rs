@@ -1,4 +1,4 @@
-use crate::files::{FILE_LIMIT, read_utf8, xdg_path};
+use crate::files::{FILE_LIMIT, read_utf8, read_utf8_with_limit, xdg_path};
 use crate::launcher::Launcher;
 use serde::{Deserialize, Serialize};
 use std::fs::{DirBuilder, OpenOptions};
@@ -6,6 +6,9 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+// Recovery metadata has its own budget and cannot crowd out picker preferences.
+const WORKSPACE_LIMIT: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,6 +18,14 @@ pub struct State {
     pub recent: Vec<Recent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launcher: Option<Launcher>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remember_workspaces: bool,
+    // Accept legacy embedded records, but migrate them out on the next update.
+    #[serde(default, skip_serializing)]
+    pub workspaces: Vec<SavedWorkspace>,
+    /// Hosts where recording may still be enabled; retained until Disable succeeds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_recorders: Vec<WorkspaceHost>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,10 +44,62 @@ pub struct Recent {
     pub session: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceHost {
+    pub key: String,
+    pub name: String,
+    pub destination: Option<String>,
+}
+
+impl WorkspaceHost {
+    pub fn from_worker(worker: &crate::workers::Worker) -> Self {
+        Self {
+            key: worker.key.clone(),
+            name: worker.name.clone(),
+            destination: worker.destination.clone(),
+        }
+    }
+
+    pub fn matches(&self, worker: &crate::workers::Worker) -> bool {
+        self.key == worker.key && self.destination == worker.destination
+    }
+
+    pub fn worker(&self) -> crate::workers::Worker {
+        crate::workers::Worker {
+            key: self.key.clone(),
+            name: self.name.clone(),
+            destination: self.destination.clone(),
+            online: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedWorkspace {
+    pub host: WorkspaceHost,
+    pub record: crate::workspaces::Record,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum StateChange<'a> {
-    TogglePin { worker: &'a str, session: &'a str },
+    TogglePin {
+        worker: &'a str,
+        session: &'a str,
+    },
     SetLauncher(&'a Launcher),
+    SetWorkspacesEnabled(bool),
+    RememberWorkspaceHost(&'a WorkspaceHost),
+    WorkspaceRecorderDisabled(&'a WorkspaceHost),
+    MergeWorkspaces {
+        host: &'a WorkspaceHost,
+        records: &'a [crate::workspaces::Record],
+    },
+    ForgetWorkspace {
+        host: &'a WorkspaceHost,
+        id: &'a str,
+    },
 }
 
 /// Uses XDG_STATE_HOME, falling back to ~/.local/state.
@@ -47,11 +110,26 @@ pub fn default_state_path() -> Result<String, String> {
 /// Missing state is empty; malformed or oversized state is never silently discarded.
 pub fn load_state(path: &str) -> Result<State, String> {
     read_state(path).map_err(|error| {
-        format!("{path}: unreadable picker state ({error}); move it aside to reset pins and launcher defaults")
+        format!("{path}: unreadable picker state ({error}); preserve a backup before resetting the named file")
     })
 }
 
 fn read_state(path: &str) -> Result<State, String> {
+    let target = write_target(Path::new(path))?;
+    let path = target
+        .to_str()
+        .ok_or_else(|| "State path is not valid UTF-8".to_owned())?;
+    let mut state = read_preferences(path)?;
+    let catalog = format!("{path}.workspaces.json");
+    if let Some(raw) = read_utf8_with_limit(&catalog, &catalog, WORKSPACE_LIMIT)? {
+        state.workspaces = serde_json::from_str(&raw)
+            .map_err(|error| format!("{catalog}: invalid workspace catalog: {error}"))?;
+    }
+    validate_workspaces(&state)?;
+    Ok(state)
+}
+
+fn read_preferences(path: &str) -> Result<State, String> {
     let Some(raw) = read_utf8(path, "Picker state")? else {
         return Ok(State::default());
     };
@@ -82,6 +160,28 @@ fn read_state(path: &str) -> Result<State, String> {
     Ok(state)
 }
 
+fn validate_workspaces(state: &State) -> Result<(), String> {
+    if state.workspaces.len() > 1024 || state.workspace_recorders.len() > 256 {
+        return Err("Too many remembered workspaces or recording computers".into());
+    }
+    for host in state
+        .workspace_recorders
+        .iter()
+        .chain(state.workspaces.iter().map(|w| &w.host))
+    {
+        if host.key.is_empty() || host.key.len() > 1024 || host.name.len() > 1024 {
+            return Err("Invalid remembered workspace computer".into());
+        }
+        if let Some(destination) = &host.destination {
+            crate::workers::validate_destination(destination)?;
+        }
+    }
+    for saved in &state.workspaces {
+        saved.record.validate()?;
+    }
+    Ok(())
+}
+
 /// Applies one operation to fresh state under a stable, cross-process lock.
 pub(crate) fn update_state(path: &str, change: StateChange<'_>) -> Result<State, String> {
     locked_update(path, |target| {
@@ -90,9 +190,26 @@ pub(crate) fn update_state(path: &str, change: StateChange<'_>) -> Result<State,
             launcher.validate()?;
         }
         state.apply(change);
+        validate_workspaces(&state)?;
         let mut raw = serde_json::to_vec_pretty(&state)
             .map_err(|error| format!("Serialize picker state: {error}"))?;
         raw.push(b'\n');
+        if raw.len() > FILE_LIMIT {
+            return Err("Picker preferences exceed 64 KiB; nothing was written".into());
+        }
+        let catalog = format!("{target}.workspaces.json");
+        if matches!(
+            change,
+            StateChange::MergeWorkspaces { .. } | StateChange::ForgetWorkspace { .. }
+        ) || (!state.workspaces.is_empty() && !Path::new(&catalog).exists())
+        {
+            let records = serde_json::to_vec(&state.workspaces)
+                .map_err(|error| format!("Serialize workspace catalog: {error}"))?;
+            let catalog = write_target(Path::new(&catalog))?;
+            // Commit the catalog first: an interrupted legacy migration can then
+            // safely reload it even if preferences still contain the old records.
+            atomic_write_target(&catalog, &records, WORKSPACE_LIMIT)?;
+        }
         Ok((state, raw))
     })
 }
@@ -131,7 +248,7 @@ pub(crate) fn locked_update<T>(
         }
     }
     let (value, raw) = update(target_path)?;
-    atomic_write_target(&target, &raw)?;
+    atomic_write_target(&target, &raw, FILE_LIMIT)?;
     Ok(value)
 }
 
@@ -159,12 +276,13 @@ fn create_parent(target: &Path) -> Result<&Path, String> {
     Ok(parent)
 }
 
-fn atomic_write_target(target: &Path, raw: &[u8]) -> Result<(), String> {
+fn atomic_write_target(target: &Path, raw: &[u8], limit: usize) -> Result<(), String> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    if raw.len() > FILE_LIMIT {
+    if raw.len() > limit {
         return Err(format!(
-            "{} would exceed 64 KiB; nothing was written",
-            target.display()
+            "{} would exceed {} KiB; nothing was written",
+            target.display(),
+            limit / 1024
         ));
     }
     let parent = create_parent(target)?;
@@ -204,6 +322,51 @@ impl State {
             }
             StateChange::SetLauncher(launcher) => {
                 self.launcher = Some(launcher.normalized());
+            }
+            StateChange::SetWorkspacesEnabled(enabled) => self.remember_workspaces = enabled,
+            StateChange::RememberWorkspaceHost(host) => {
+                if !self
+                    .workspace_recorders
+                    .iter()
+                    .any(|h| h.key == host.key && h.destination == host.destination)
+                {
+                    self.workspace_recorders.push(host.clone());
+                }
+            }
+            StateChange::WorkspaceRecorderDisabled(host) => {
+                self.workspace_recorders
+                    .retain(|h| h.key != host.key || h.destination != host.destination);
+            }
+            StateChange::MergeWorkspaces { host, records } => {
+                // A successful remote snapshot is authoritative for this host,
+                // including records forgotten by another Delux client.
+                self.workspaces.retain(|saved| {
+                    saved.host.key != host.key
+                        || saved.host.destination != host.destination
+                        || records.iter().any(|record| record.id == saved.record.id)
+                });
+                for record in records {
+                    if let Some(saved) = self.workspaces.iter_mut().find(|saved| {
+                        saved.host.key == host.key
+                            && saved.host.destination == host.destination
+                            && saved.record.id == record.id
+                    }) {
+                        saved.record.clone_from(record);
+                        saved.host.clone_from(host);
+                    } else {
+                        self.workspaces.push(SavedWorkspace {
+                            host: host.clone(),
+                            record: record.clone(),
+                        });
+                    }
+                }
+            }
+            StateChange::ForgetWorkspace { host, id } => {
+                self.workspaces.retain(|saved| {
+                    saved.host.key != host.key
+                        || saved.host.destination != host.destination
+                        || saved.record.id != id
+                });
             }
         }
     }
@@ -503,7 +666,7 @@ mod tests {
         let dir = TempDir::new();
         let target = dir.path().join("directory");
         std::fs::create_dir(&target).unwrap();
-        assert!(atomic_write_target(&target, b"unused").is_err());
+        assert!(atomic_write_target(&target, b"unused", FILE_LIMIT).is_err());
         assert!(target.is_dir());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
@@ -777,5 +940,207 @@ mod tests {
         assert!(!saved.is_pinned("old", "work"));
         assert!(saved.is_pinned("new", "main"));
         assert_eq!(load_state(path).unwrap(), saved);
+    }
+
+    fn workspace_record(index: usize) -> crate::workspaces::Record {
+        use crate::workspaces::{Identity, Pane, Record, Window};
+        Record {
+            id: format!("{index:064x}"),
+            name: format!("work-{index}"),
+            session: Identity {
+                id: format!("${index}"),
+                server_pid: 12,
+                server_start: 34,
+                socket_path: "/tmp/tmux-test/default".into(),
+                created: 56,
+            },
+            windows: vec![Window {
+                name: "shell".into(),
+                layout: "b25e,80x24,0,0,0".into(),
+                active: true,
+                panes: vec![Pane {
+                    id: "%0".into(),
+                    directory: "/tmp".into(),
+                    active: true,
+                    omp: None,
+                }],
+            }],
+            updated: 78,
+        }
+    }
+
+    #[test]
+    fn workspace_catalog_exceeding_preferences_budget_preserves_pin_updates() {
+        let dir = TempDir::new();
+        let path = dir.path().join("state.json");
+        let path = path.to_str().unwrap();
+        let host = WorkspaceHost {
+            key: "box".into(),
+            name: "Box".into(),
+            destination: None,
+        };
+        let records: Vec<_> = (0..64)
+            .map(|index| {
+                let mut record = workspace_record(index);
+                record.windows[0].panes[0].directory = format!("/tmp/{}", "x".repeat(2048));
+                record
+            })
+            .collect();
+        update_state(
+            path,
+            StateChange::MergeWorkspaces {
+                host: &host,
+                records: &records,
+            },
+        )
+        .unwrap();
+        let catalog = format!("{path}.workspaces.json");
+        let metadata = std::fs::metadata(&catalog).unwrap();
+        assert!(metadata.len() > FILE_LIMIT as u64);
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        update_state(
+            path,
+            StateChange::TogglePin {
+                worker: "box",
+                session: "important",
+            },
+        )
+        .unwrap();
+        let saved = load_state(path).unwrap();
+        assert!(saved.is_pinned("box", "important"));
+        assert_eq!(
+            saved
+                .workspaces
+                .iter()
+                .map(|saved| &saved.record)
+                .collect::<Vec<_>>(),
+            records.iter().collect::<Vec<_>>()
+        );
+        assert!(std::fs::metadata(path).unwrap().len() < FILE_LIMIT as u64);
+    }
+
+    #[test]
+    fn workspace_catalog_migrates_legacy_records_through_state_symlinks() {
+        let dir = TempDir::new();
+        let path = dir.path().join("state.json");
+        let alias = dir.path().join("alias.json");
+        let saved = SavedWorkspace {
+            host: WorkspaceHost {
+                key: "box".into(),
+                name: "Box".into(),
+                destination: None,
+            },
+            record: workspace_record(1),
+        };
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "pins": [], "recent": [], "workspaces": [&saved],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        symlink(&path, &alias).unwrap();
+        update_state(
+            alias.to_str().unwrap(),
+            StateChange::SetWorkspacesEnabled(true),
+        )
+        .unwrap();
+        let loaded = load_state(path.to_str().unwrap()).unwrap();
+        assert!(loaded.remember_workspaces);
+        assert_eq!(loaded.workspaces, vec![saved]);
+        assert_eq!(load_state(alias.to_str().unwrap()).unwrap(), loaded);
+        let preferences: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(preferences.get("workspaces").is_none());
+    }
+
+    #[test]
+    fn workspace_snapshot_removes_only_records_forgotten_on_that_host() {
+        let dir = TempDir::new();
+        let path = dir.path().join("state.json");
+        let path = path.to_str().unwrap();
+        let first = WorkspaceHost {
+            key: "first".into(),
+            name: "First".into(),
+            destination: None,
+        };
+        let other = WorkspaceHost {
+            key: "other".into(),
+            name: "Other".into(),
+            destination: Some("other".into()),
+        };
+        let records = [workspace_record(1), workspace_record(2)];
+        update_state(
+            path,
+            StateChange::MergeWorkspaces {
+                host: &first,
+                records: &records,
+            },
+        )
+        .unwrap();
+        update_state(
+            path,
+            StateChange::MergeWorkspaces {
+                host: &other,
+                records: &records[..1],
+            },
+        )
+        .unwrap();
+        update_state(
+            path,
+            StateChange::MergeWorkspaces {
+                host: &first,
+                records: &records[1..],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            load_state(path).unwrap().workspaces,
+            vec![
+                SavedWorkspace {
+                    host: first,
+                    record: records[1].clone()
+                },
+                SavedWorkspace {
+                    host: other,
+                    record: records[0].clone()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn workspace_opt_in_and_pending_disable_survive_other_preference_updates() {
+        let dir = TempDir::new();
+        let path = dir.path().join("state.json");
+        let path = path.to_str().unwrap();
+        let host = WorkspaceHost {
+            key: "box".into(),
+            name: "Box".into(),
+            destination: Some("alice@box".into()),
+        };
+        update_state(path, StateChange::SetWorkspacesEnabled(true)).unwrap();
+        update_state(path, StateChange::RememberWorkspaceHost(&host)).unwrap();
+        update_state(
+            path,
+            StateChange::TogglePin {
+                worker: "box",
+                session: "work",
+            },
+        )
+        .unwrap();
+        let saved = load_state(path).unwrap();
+        assert!(saved.remember_workspaces && saved.is_pinned("box", "work"));
+        assert_eq!(saved.workspace_recorders, vec![host.clone()]);
+        update_state(path, StateChange::SetWorkspacesEnabled(false)).unwrap();
+        assert_eq!(
+            load_state(path).unwrap().workspace_recorders,
+            vec![host.clone()]
+        );
+        update_state(path, StateChange::WorkspaceRecorderDisabled(&host)).unwrap();
+        let saved = load_state(path).unwrap();
+        assert!(!saved.remember_workspaces);
+        assert!(saved.workspace_recorders.is_empty() && saved.is_pinned("box", "work"));
     }
 }

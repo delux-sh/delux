@@ -85,6 +85,24 @@ pub fn run_command(
     )
 }
 
+/// Streams request data without putting it in argv or blocking output collection.
+pub(crate) fn run_command_with_input(
+    cancel: &Cancel,
+    args: &[String],
+    timeout: Duration,
+    input: &[u8],
+) -> Result<CommandResult, CommandError> {
+    run_command_io(
+        cancel,
+        args,
+        timeout,
+        false,
+        &[],
+        COMMAND_OUTPUT_LIMIT,
+        Some(input),
+    )
+}
+
 /// Captures a bounded combined output without blocking on descendants' inherited pipes.
 /// Interactive children retain the controlling terminal; background probes run
 /// in a new session so cancellation can terminate their whole process group.
@@ -95,6 +113,26 @@ pub fn run_command_with_env(
     interactive: bool,
     extra_env: &[(&str, &str)],
     output_limit: usize,
+) -> Result<CommandResult, CommandError> {
+    run_command_io(
+        cancel,
+        args,
+        timeout,
+        interactive,
+        extra_env,
+        output_limit,
+        None,
+    )
+}
+
+fn run_command_io(
+    cancel: &Cancel,
+    args: &[String],
+    timeout: Duration,
+    interactive: bool,
+    extra_env: &[(&str, &str)],
+    output_limit: usize,
+    input: Option<&[u8]>,
 ) -> Result<CommandResult, CommandError> {
     if cancel.is_cancelled() {
         return Err(CommandError::Cancelled);
@@ -113,7 +151,13 @@ pub fn run_command_with_env(
     if interactive {
         command.stdin(Stdio::inherit()).stderr(Stdio::inherit());
     } else {
-        command.stdin(Stdio::null()).stderr(Stdio::piped());
+        command
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stderr(Stdio::piped());
         command
             .env_remove("SSH_ASKPASS")
             .env("SSH_ASKPASS_REQUIRE", "never");
@@ -137,6 +181,7 @@ pub fn run_command_with_env(
         started,
         timeout,
         output_limit,
+        input.unwrap_or_default(),
     );
     if result.is_err() {
         guard.terminate();
@@ -163,11 +208,16 @@ fn collect_output(
     started: Instant,
     timeout: Duration,
     output_limit: usize,
+    mut input: &[u8],
 ) -> Result<CommandResult, CommandError> {
-    let mut pipes: [Option<OwnedFd>; 2] = [
+    let mut pipes: [Option<OwnedFd>; 3] = [
         child.stdout.take().map(OwnedFd::from),
         child.stderr.take().map(OwnedFd::from),
+        child.stdin.take().map(OwnedFd::from),
     ];
+    if input.is_empty() {
+        pipes[2] = None;
+    }
     for pipe in pipes.iter().flatten() {
         nonblocking(pipe).map_err(|error| CommandError::Io(error.to_string()))?;
     }
@@ -189,6 +239,7 @@ fn collect_output(
                 .map_err(|error| CommandError::Io(format!("Waiting for probe: {error}")))?;
             if status.is_some() {
                 drain_started = Some(Instant::now());
+                pipes[2] = None;
             }
         }
         if status.is_some()
@@ -208,26 +259,32 @@ fn collect_output(
             tv_nsec: (delay.as_millis().max(1) * 1_000_000) as _,
         };
         // Borrow descriptors only during poll so EOF can close each pipe below.
-        // Compact the two entries on the stack: rustix requires live borrowed
-        // descriptors, rather than libc's -1 sentinel for closed streams.
-        let mut events = [PollFlags::empty(); 2];
-        let ready = match (&pipes[0], &pipes[1]) {
-            (Some(stdout), Some(stderr)) => {
-                let mut descriptors = [
-                    PollFd::new(stdout, PollFlags::IN),
-                    PollFd::new(stderr, PollFlags::IN),
-                ];
-                let result = poll(&mut descriptors, Some(&delay));
-                events = descriptors.map(|descriptor| descriptor.revents());
-                result
+        // Compact live descriptors on the stack; never allocate a poll list.
+        let mut events = [PollFlags::empty(); 3];
+        let ready = if let Some(first) = pipes.iter().flatten().next() {
+            let mut descriptors =
+                std::array::from_fn::<_, 3, _>(|_| PollFd::new(first, PollFlags::empty()));
+            let mut indexes = [0; 3];
+            let mut count = 0;
+            for (index, pipe) in pipes.iter().enumerate() {
+                if let Some(pipe) = pipe {
+                    let flags = if index == 2 {
+                        PollFlags::OUT
+                    } else {
+                        PollFlags::IN
+                    };
+                    descriptors[count] = PollFd::new(pipe, flags);
+                    indexes[count] = index;
+                    count += 1;
+                }
             }
-            (Some(pipe), None) | (None, Some(pipe)) => {
-                let mut descriptors = [PollFd::new(pipe, PollFlags::IN)];
-                let result = poll(&mut descriptors, Some(&delay));
-                events[usize::from(pipes[0].is_none())] = descriptors[0].revents();
-                result
+            let result = poll(&mut descriptors[..count], Some(&delay));
+            for (position, descriptor) in descriptors[..count].iter().enumerate() {
+                events[indexes[position]] = descriptor.revents();
             }
-            (None, None) => poll(&mut [], Some(&delay)),
+            result
+        } else {
+            poll(&mut [], Some(&delay))
         };
         if let Err(error) = ready {
             if error == rustix::io::Errno::INTR {
@@ -235,7 +292,28 @@ fn collect_output(
             }
             return Err(CommandError::Io(error.to_string()));
         }
-        for index in 0..pipes.len() {
+        if !events[2].is_empty() {
+            if events[2].contains(PollFlags::NVAL) {
+                return Err(CommandError::Io(rustix::io::Errno::BADF.to_string()));
+            }
+            match rustix::io::write(
+                pipes[2].as_ref().expect("ready input pipe"),
+                &input[..input.len().min(buffer.len())],
+            ) {
+                Ok(0) => return Err(CommandError::Io(io::ErrorKind::WriteZero.to_string())),
+                Ok(count) => {
+                    input = &input[count..];
+                    if input.is_empty() {
+                        pipes[2] = None;
+                    }
+                }
+                Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => {}
+                // Preserve the child's diagnostic and exit status when it rejects input.
+                Err(rustix::io::Errno::PIPE) => pipes[2] = None,
+                Err(error) => return Err(CommandError::Io(error.to_string())),
+            }
+        }
+        for index in 0..output.len() {
             if events[index].is_empty() {
                 continue;
             }
@@ -312,6 +390,57 @@ mod tests {
                 stderr: "warning\n".into(),
             }
         );
+    }
+
+    #[test]
+    fn request_input_drains_output_backpressure_and_closes_at_eof() {
+        let _environment = env_read();
+        let input = vec![b'x'; 256 * 1024];
+        let result = run_command_with_input(
+            &Cancel::new(),
+            &shell(
+                "/bin/dd if=/dev/zero bs=1024 count=128 >&2 2>/dev/null; \
+                 bytes=$(/usr/bin/wc -c); [ \"$bytes\" -eq 262144 ] || exit 91; \
+                 printf 'complete request accepted\\n'",
+            ),
+            Duration::from_secs(3),
+            &input,
+        )
+        .unwrap();
+        assert_eq!(result.code, 0);
+        assert_eq!(result.stdout, "complete request accepted\n");
+        assert_eq!(result.stderr.as_bytes(), vec![0; 128 * 1024]);
+    }
+
+    #[test]
+    fn request_input_backpressure_obeys_deadline() {
+        let _environment = env_read();
+        let timeout = Duration::from_millis(100);
+        let started = Instant::now();
+        assert_eq!(
+            run_command_with_input(
+                &Cancel::new(),
+                &shell("exec /bin/sleep 30"),
+                timeout,
+                &vec![b'x'; 256 * 1024],
+            ),
+            Err(CommandError::Timeout(timeout)),
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn rejected_request_input_preserves_child_diagnostics() {
+        let _environment = env_read();
+        let result = run_command_with_input(
+            &Cancel::new(),
+            &shell("exec 0<&-; printf 'request rejected\\n' >&2; exit 7"),
+            Duration::from_secs(3),
+            &vec![b'x'; 256 * 1024],
+        )
+        .unwrap();
+        assert_eq!(result.code, 7);
+        assert_eq!(result.stderr, "request rejected\n");
     }
 
     #[test]
