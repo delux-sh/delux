@@ -50,11 +50,7 @@ final class SSHTransport {
         try AttentionProtocol.snapshot(await execute(assets.command("snapshot")))
     }
 
-    func answerAttention(_ answer: AttentionAnswer, assets: AttentionProtocol.Assets) async throws -> AttentionReceipt {
-        let input = try JSONEncoder().encode(answer)
-        guard input.count <= 131_072 else {
-            throw SSHTransportError.message("The response is too large. Nothing was sent.")
-        }
+    func answerAttention(_ answer: AttentionAnswer, input: Data, assets: AttentionProtocol.Assets) async throws -> AttentionReceipt {
         do {
             return try AttentionProtocol.receipt(
                 await execute(assets.command("respond"), input: input), for: answer)

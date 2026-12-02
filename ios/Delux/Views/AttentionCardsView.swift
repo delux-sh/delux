@@ -196,7 +196,6 @@ struct AttentionCardsView<Header: View>: View {
             .padding(.vertical, Spacing.md)
         }
         .background(Color(.systemGroupedBackground))
-        .accessibilityIdentifier(AccessibilityID.attentionCards)
 
         if let onRefresh {
             scroll.refreshable { await onRefresh() }
@@ -673,6 +672,7 @@ private struct LaterRow: View {
                 .accessibilityHint("Moves this card back to the active list")
         }
         .padding(Spacing.lg)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier(AccessibilityID.card(card.id))
     }
 }
@@ -730,7 +730,6 @@ struct AttentionTerminalPreview: View {
 // MARK: - Accessibility identifiers
 
 extension AccessibilityID {
-    static let attentionCards = "attention.cards"
     static let cardsNeedsAnswer = "attention.cards.needsAnswer"
     static let cardsErrors = "attention.cards.errors"
     static let cardsSuggestions = "attention.cards.suggestions"

@@ -257,6 +257,10 @@ class Store:
         require(current == metadata, 'Attention endpoint metadata changed.')
         frame = encode(dict(request, version=VERSION, token=metadata['token'])) + b'\n'
         require(len(frame) <= MAX_BYTES, 'Attention request exceeds the byte limit.')
+        # A delivery started on a starved deadline would turn a deliverable answer
+        # into an uncertain one; refuse it while nothing has been sent.
+        require(not delivery or deadline - time.monotonic() >= TIMEOUT,
+                'Attention deadline reached before delivery; nothing was sent.')
         sent = False
         end = min(deadline, time.monotonic() + TIMEOUT)
         try:

@@ -86,10 +86,23 @@ struct AttentionReviewSheet<FormEditor: View>: View {
         _text = State(initialValue: card.suggestedReply ?? "")
     }
 
-    private enum AnswerMode: Hashable {
+    enum AnswerMode: Hashable {
         case choice(String)
         case text
         case form
+    }
+
+    /// Every selectable row of “Your answer”, independent of the current selection:
+    /// each explicit choice, then a typed-reply row and a form row whenever more
+    /// than one kind of answer exists. A row never disappears after it is chosen,
+    /// so the user can always switch back.
+    static func answerRows(for card: AttentionCardItem, hasFormEditor: Bool) -> [AnswerMode] {
+        let offersText = card.acceptsFreeText || card.suggestedReply != nil
+        let kinds = [!card.options.isEmpty, offersText, hasFormEditor].filter { $0 }.count
+        var rows = card.options.map { AnswerMode.choice($0.id) }
+        if offersText, kinds > 1 { rows.append(.text) }
+        if hasFormEditor, kinds > 1 { rows.append(.form) }
+        return rows
     }
 
     private enum Phase: Equatable {
@@ -118,10 +131,7 @@ struct AttentionReviewSheet<FormEditor: View>: View {
     private var card: AttentionCardItem { request.card }
     private var hasFormEditor: Bool { card.hasForm && FormEditor.self != EmptyView.self }
     private var offersText: Bool { card.acceptsFreeText || card.suggestedReply != nil }
-    /// More than one way to answer, so each gets a selectable row.
-    private var offersModeChoice: Bool {
-        (!card.options.isEmpty && (!hasFormEditor || mode != .form)) || (offersText && hasFormEditor)
-    }
+    private var rows: [AnswerMode] { Self.answerRows(for: card, hasFormEditor: hasFormEditor) }
 
     private var answer: AttentionReviewAnswer? {
         switch mode {
@@ -154,7 +164,7 @@ struct AttentionReviewSheet<FormEditor: View>: View {
                 if let staleReason, !phase.isSettled {
                     Section {
                         Label {
-                            Text("This card is out of date: \(staleReason) Open the session to see its current state.")
+                            Text(staleReason)
                         } icon: {
                             Image(systemName: "exclamationmark.triangle")
                         }
@@ -178,6 +188,7 @@ struct AttentionReviewSheet<FormEditor: View>: View {
                 }
             }
             .safeAreaInset(edge: .bottom) { footer }
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier(AccessibilityID.reviewSheet)
         }
         .interactiveDismissDisabled(phase == .sending)
@@ -235,27 +246,25 @@ struct AttentionReviewSheet<FormEditor: View>: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             } else {
-                if !hasFormEditor || mode != .form {
-                    ForEach(card.options) { option in
-                        modeRow(.choice(option.id), identifier: AccessibilityID.reviewChoice(option.id)) {
-                            VStack(alignment: .leading, spacing: Spacing.xs) {
-                                Text(option.label)
-                                if let detail = option.detail, !detail.isEmpty {
-                                    Text(detail)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                if option.value != option.label {
-                                    Text("Sends “\(option.value)”")
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                }
+                ForEach(card.options) { option in
+                    modeRow(.choice(option.id), identifier: AccessibilityID.reviewChoice(option.id)) {
+                        VStack(alignment: .leading, spacing: Spacing.xs) {
+                            Text(option.label)
+                            if let detail = option.detail, !detail.isEmpty {
+                                Text(detail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if option.value != option.label {
+                                Text("Sends “\(option.value)”")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
                             }
                         }
                     }
                 }
                 if offersText {
-                    if offersModeChoice {
+                    if rows.contains(.text) {
                         modeRow(.text, identifier: AccessibilityID.reviewTextMode) {
                             Text(card.suggestedReply != nil ? "Suggested reply" : "Typed reply")
                         }
@@ -265,7 +274,7 @@ struct AttentionReviewSheet<FormEditor: View>: View {
                     }
                 }
                 if hasFormEditor {
-                    if offersModeChoice {
+                    if rows.contains(.form) {
                         modeRow(.form, identifier: AccessibilityID.reviewFormMode) {
                             Text("Form")
                         }

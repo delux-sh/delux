@@ -18,6 +18,19 @@ The interaction tests used Xcode 27.2 and the iOS 26.4 simulator. At that point 
 
 **Verification isolation incident:** the first fork test invocation retained the real HOME and its prediction client automatically re-executed the shared OMP daemon into the source build. The installed executable was unchanged. Subsequent runs used private homes; fixture services, keys and sessions were cleaned up, but the shared daemon was deliberately not restarted. The user chose to defer restoration to a controlled maintenance window. Its private Bun runtime and source checkout must remain intact until then; no forced downgrade was attempted.
 
+### Pull-request review follow-up
+
+The Attention commit was applied to a clean branch from current `main`, leaving the shared checkout's unrelated companion-shell changes untouched. Review fixed four user-visible issues:
+
+- Answers now encode only captured identity fields plus the chosen answer, not the entire displayed form/context/options. The exact encoded bytes are size-checked before connecting and reused for delivery; an oversized answer is a definite non-send.
+- A response is rejected before delivery if the remaining operation deadline cannot provide the full receipt budget. Regression coverage verifies that only the read-only snapshot reached the endpoint.
+- Questions with both choice shortcuts and a form keep both answer modes reachable. Switching to a choice no longer traps the user away from the form or vice versa.
+- Review footer and Later/Restore accessibility identifiers survive their containing views. Dead identifiers were removed, and stale warnings no longer repeat the same instruction.
+
+Final checks passed: 28 Python Attention tests, 10 Bun bridge tests, workflow Actionlint, and 38 focused iOS tests covering protocol, review rows, accessibility, card state, forms, AppModel and SSH routes. The iOS build compiled and linked the Metal shaders normally. CI now includes the Attention bridge regressions with a private HOME/daemon directory, and bundled adapter changes trigger iOS CI.
+
+A temporary hosted-view harness displayed the real SwiftUI/WebKit components on the dedicated simulator and activated the actual choice/form and Later controls. Captured renders and accessibility trees verified mode switching, stale-send disabling, Open Session and Restore identifiers. This follow-up used synthetic card data to verify the changed UI surfaces; it does not replace the earlier real SSH/native-harness end-to-end evidence. The throwaway test was removed, and focused tests passed again on the final sources.
+
 ## Experimental remembered workspaces
 
 Default-off Settings (F2) enables durable workspace records; w opens recovery. The picker distinguishes fresh live/missing observations from unavailable/unknown computers. Stop, restart, forget and per-profile OMP recorder installation require explicit confirmation. Ordinary shell commands are not replayed. Remote disable requests survive a client restart and remain pending for unreachable/out-of-scope computers.

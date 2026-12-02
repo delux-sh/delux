@@ -234,6 +234,25 @@ class AttentionTests(unittest.TestCase):
         self.assertEqual(first['revision'], request['interaction']['revision'])
         self.assertEqual(self.endpoint.delivered, 1)
 
+    def test_identity_only_captured_interaction_is_answerable(self):
+        interaction = {key: value for key, value in self.captured().items() if key in
+                       ('id', 'revision', 'instanceID', 'harnessSessionID', 'paneID', 'sessionID',
+                        'serverPID', 'serverStarted', 'sessionCreated')}
+        request = self.request(interaction=interaction)
+        result = attention.respond(request, self.root)
+        self.assertEqual(result['status'], 'accepted')
+        self.assertEqual((result['responseID'], result['requestID'], result['revision']),
+                         (request['responseID'], 'question-1', 'revision-1'))
+        self.assertEqual(self.endpoint.delivered, 1)
+
+    def test_delivery_never_starts_without_a_full_receipt_budget(self):
+        with mock.patch.object(attention, 'TOTAL_TIMEOUT', attention.TIMEOUT - 0.5):
+            result = attention.respond(self.request(), self.root)
+        self.assertEqual(result['status'], 'rejected')
+        self.assertIn('nothing was sent', result['detail'])
+        self.assertEqual([request['op'] for request in self.endpoint.requests], ['snapshot'])
+        self.assertEqual(self.endpoint.delivered, 0)
+
     def test_native_stale_revision_is_not_overridden(self):
         request = self.request()
         self.endpoint.record['revision'] = 'new-revision'

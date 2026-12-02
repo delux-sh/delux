@@ -234,6 +234,10 @@ final class AttentionCardsModel {
         catch { throw AttentionSendError.notSent(error.localizedDescription) }
         let answer = AttentionAnswer(responseID: UUID(), interaction: interaction,
                                      text: text, choiceID: choiceID, formJSON: formJSON)
+        // Size is decided here, before any connection, so an oversized answer is a definite non-send.
+        let input: Data
+        do { input = try AttentionProtocol.encode(answer) }
+        catch { throw AttentionSendError.notSent(error.localizedDescription) }
         // An inventory response started before this mutation may not resurrect an old card.
         tasks[source.computer.id]?.cancel()
         tasks[source.computer.id] = nil
@@ -243,7 +247,7 @@ final class AttentionCardsModel {
         responses[id] = transport
         rebuild()
         do {
-            let receipt = try await transport.answerAttention(answer, assets: assets)
+            let receipt = try await transport.answerAttention(answer, input: input, assets: assets)
             await transport.disconnect()
             guard responses[id] === transport else {
                 throw SSHTransportError.message("The app or connection changed before delivery was confirmed. Check the session.")

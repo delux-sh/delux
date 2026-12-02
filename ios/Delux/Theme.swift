@@ -67,12 +67,7 @@ enum AccessibilityID {
     static let dashboardMode = "dashboard.mode"
     static let attentionMode = "dashboard.mode.attention"
     static let browseMode = "dashboard.mode.browse"
-    static let attentionCount = "dashboard.attention.count"
-    static let attentionErrors = "dashboard.attention.errors"
     static let attentionCoverage = "dashboard.attention.coverage"
-    static func attentionRow(_ id: InboxSession.ID) -> String {
-        "attention.\(id.computerID.uuidString).\(id.lifetime.id).\(id.lifetime.serverPID).\(id.lifetime.serverStarted).\(id.lifetime.created)"
-    }
     static func computerSection(_ id: UUID) -> String { "computer.\(id.uuidString)" }
     static func computerStatus(_ id: UUID) -> String { "computer.\(id.uuidString).status" }
     static func computerEdit(_ id: UUID) -> String { "computer.\(id.uuidString).edit" }

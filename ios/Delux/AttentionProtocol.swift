@@ -43,6 +43,10 @@ struct AttentionSnapshot: Decodable, Equatable {
     let detail: String
 }
 
+/// The wire envelope for `respond`. Only the captured identity of `interaction`
+/// travels (the bridge's `captured_identity` keys); its display content — context,
+/// form markup, options, suggested reply — stays local, so a large but valid card
+/// never pushes a small answer over the transport's size limit.
 struct AttentionAnswer: Encodable {
     let responseID: UUID
     let interaction: AttentionInteraction
@@ -50,6 +54,32 @@ struct AttentionAnswer: Encodable {
     let choiceID: String?
     /// JSON form values are validated against the live form by the harness.
     let formJSON: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case responseID, interaction, text, choiceID, formJSON
+    }
+
+    private enum IdentityKeys: String, CodingKey {
+        case id, revision, instanceID, harnessSessionID, paneID, sessionID, serverPID, serverStarted, sessionCreated
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(responseID, forKey: .responseID)
+        try container.encodeIfPresent(text, forKey: .text)
+        try container.encodeIfPresent(choiceID, forKey: .choiceID)
+        try container.encodeIfPresent(formJSON, forKey: .formJSON)
+        var identity = container.nestedContainer(keyedBy: IdentityKeys.self, forKey: .interaction)
+        try identity.encode(interaction.id, forKey: .id)
+        try identity.encode(interaction.revision, forKey: .revision)
+        try identity.encode(interaction.instanceID, forKey: .instanceID)
+        try identity.encode(interaction.harnessSessionID, forKey: .harnessSessionID)
+        try identity.encode(interaction.paneID, forKey: .paneID)
+        try identity.encode(interaction.sessionID, forKey: .sessionID)
+        try identity.encode(interaction.serverPID, forKey: .serverPID)
+        try identity.encode(interaction.serverStarted, forKey: .serverStarted)
+        try identity.encode(interaction.sessionCreated, forKey: .sessionCreated)
+    }
 }
 
 struct AttentionReceipt: Decodable {
@@ -75,6 +105,18 @@ enum AttentionProtocol {
         func command(_ operation: String) -> String {
             ["python3", "-c", script, operation].map(TmuxProtocol.quote).joined(separator: " ")
         }
+    }
+
+    /// Largest `respond` envelope the bridge is handed; checked before anything connects.
+    static let maxAnswerBytes = 131_072
+
+    /// The exact bytes `respond` reads on stdin, or a definite error when the answer is too large to send.
+    static func encode(_ answer: AttentionAnswer) throws -> Data {
+        let data = try JSONEncoder().encode(answer)
+        guard data.count <= maxAnswerBytes else {
+            throw SSHTransportError.message("The answer is too large to send. Shorten it; nothing was sent.")
+        }
+        return data
     }
 
     static func snapshot(_ data: Data) throws -> AttentionSnapshot {
