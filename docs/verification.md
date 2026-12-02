@@ -31,6 +31,18 @@ Final checks passed: 28 Python Attention tests, 10 Bun bridge tests, workflow Ac
 
 A temporary hosted-view harness displayed the real SwiftUI/WebKit components on the dedicated simulator and activated the actual choice/form and Later controls. Captured renders and accessibility trees verified mode switching, stale-send disabling, Open Session and Restore identifiers. This follow-up used synthetic card data to verify the changed UI surfaces; it does not replace the earlier real SSH/native-harness end-to-end evidence. The throwaway test was removed, and focused tests passed again on the final sources.
 
+### CI environment follow-up
+
+The Linux workspace failure was a fixture race: `respawn-pane` returned before the child completed its `chdir`, so the pre-restore reference captured the tmux server's inherited directory. The fixture now signals a private-server `wait-for` channel from the spawned shell before reading directory positions. The restore comparison and directory assertions are unchanged.
+
+The hosted accessibility tests require the simulator's application accessibility runtime. The earlier dedicated simulator already had it enabled; a fresh CI simulator did not, so all twelve identifier assertions failed. CI now explicitly enables it before launching the test host. No tests are skipped or assertions removed. For local runs on a fresh simulator, perform this setup before `xcodebuild test` (set `IOS_DEVICE` to the test simulator's UDID):
+
+```sh
+xcrun simctl bootstatus "$IOS_DEVICE" -b
+xcrun simctl spawn "$IOS_DEVICE" defaults write com.apple.Accessibility AccessibilityEnabled -bool true
+xcrun simctl spawn "$IOS_DEVICE" defaults write com.apple.Accessibility ApplicationAccessibilityEnabled -bool true
+```
+
 ## Experimental remembered workspaces
 
 Default-off Settings (F2) enables durable workspace records; w opens recovery. The picker distinguishes fresh live/missing observations from unavailable/unknown computers. Stop, restart, forget and per-profile OMP recorder installation require explicit confirmation. Ordinary shell commands are not replayed. Remote disable requests survive a client restart and remain pending for unreachable/out-of-scope computers.
