@@ -783,7 +783,10 @@ def restore(store, tmux, requested):
                 args = ['respawn-pane', '-k', '-t', mapping[pane['id']], '-c', value['cwd'].replace('#', '##'), '--', executable]
                 args += ['--profile', profile(value['profile']) or 'default', '--resume', value['session_file']]
                 tmux.guarded(session, args)
-                process = process_identity(int(tmux.field(mapping[pane['id']], 'pane_pid')))
+                # A fast failed launch can leave a retained pane without a PID.
+                # Read death and PID together; only a known-dead pane skips the process guard.
+                pid = tmux.field(mapping[pane['id']], '?pane_dead,dead,#{pane_pid}')
+                process = None if pid == 'dead' else process_identity(int(pid))
                 sidecar = {'version': 1, 'session': session, 'pane_id': mapping[pane['id']], 'omp': value,
                            'process': process, 'updated': int(time.time())}
                 store.save_sidecar(sidecar)
