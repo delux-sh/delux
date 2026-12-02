@@ -6,6 +6,7 @@
 - Package and lockfile versions are 0.4.0. Version-specific release notes and the README document default-off recovery, exact OMP setup, stop/restart limitations and the state-backup requirement before enabling the experiment.
 - Publication still requires the nonpublishing Release workflow's four native Homebrew install/test/audit and picker gates, artifact/license/checksum review, immutable release-tag protection, and explicit approval of the exact version and commit. No 0.4.0 artifact or publication result is claimed by this preparation record.
 - The existing real-OMP/loopback-SSH proof remains bounded: a controlled local model endpoint, private profiles and private tmux servers. Separate-computer SSH recovery and physical reboot remain unverified; recovery stays experimental.
+- The first nonpublishing Release run exposed a Linux fixture-startup race in the three-pane layout regression: the baseline sampled the runner's inherited directory before the last shell entered its requested directory. The fixture now signals readiness from each new shell via the private tmux server before taking the baseline; exact directory/position and attached-client resize assertions remain unchanged.
 
 ## Experimental remembered workspaces
 

@@ -261,7 +261,13 @@ class TmuxWorkspaceTests(WorkspaceTests):
         for name, pane in zip(('a', 'b', 'c'), panes):
             directory = self.home / name
             directory.mkdir()
-            self.tmux.call('respawn-pane', '-k', '-t', pane, '-c', str(directory), '--', '/bin/sh')
+            # respawn-pane can return before its child has entered the requested cwd.
+            # Signal from the new shell before sampling the baseline directory.
+            channel = 'directory-ready-' + name
+            self.tmux.call('respawn-pane', '-k', '-t', pane, '-c', str(directory), '--',
+                           '/bin/sh', '-c', 'tmux -S "$1" wait-for -S "$2"; exec /bin/sh',
+                           'directory-fixture', self.socket, channel)
+            self.tmux.call('wait-for', channel)
 
         def positions(target):
             return self.tmux.call('list-panes', '-t', target, '-F',
