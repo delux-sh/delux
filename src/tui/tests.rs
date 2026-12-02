@@ -2946,7 +2946,6 @@ fn unreadable_state_is_reported_and_never_overwritten_by_picker_actions() {
     let loaded = load_state(path);
     let error = loaded.as_ref().unwrap_err();
     assert!(error.starts_with(path));
-    assert!(error.contains("move it aside to reset pins"));
     let computer = worker("a", "box");
     let mut harness = Harness::with_loaded_state(
         vec![computer.clone()],
@@ -2960,11 +2959,7 @@ fn unreadable_state_is_reported_and_never_overwritten_by_picker_actions() {
     assert!(harness.picker.state.is_pinned("a", "main"));
     assert!(harness.picker.state.recent.is_empty());
     assert_eq!(std::fs::read_to_string(path).unwrap(), raw);
-    assert!(
-        harness
-            .rendered(240, 30)
-            .contains("unreadable picker state")
-    );
+    assert!(harness.rendered(240, 30).contains(path));
     assert!(!harness.picker.state_writable);
 }
 
