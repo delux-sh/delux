@@ -77,6 +77,13 @@ OMP_PROFILE=work delux agents install omp
 
 Guided setup also reads the running OMP process's `--profile` argument. The standalone installer uses its own environment, not another process's arguments. If Pi and OMP resolve to the same extension directory, Delux installs one identical adapter; uninstalling either removes it for both. Restart/resume an already-running agent at a safe point after installation. Events for questions already open before the adapter loaded are not replayed, so installation alone does not make an existing ask appear in Attention.
 
+### Interactive iPhone cards
+
+Status reporting and remote responses are separate capabilities. The bundled Pi/OMP adapter exposes native interaction snapshots and correlated responses only when the harness implements `getAttentionInteractions` and `respondToAttentionInteraction`. Installed OMP 19.2.1 has neither API; its existing status and plan-review APIs do not substitute for them. Full interactive cards currently require the separate, unreleased OMP source changes. Installing this adapter alone does not upgrade the harness or enable suggestions/forms on unsupported versions.
+
+The bridge runs inside the main agent process, with a private authenticated local endpoint. Delux queries it over SSH and sends an answer for the exact process, harness session, request and revision. Native validation remains authoritative. Unsupported hosts publish no interactive requests and reject responses; ordinary status reporting remains available. No agent output is converted into shell commands or blind Enter keystrokes, and uncertain responses are never retried automatically.
+
+
 ## OpenCode
 
 `opencode/delux-agent-status.js` is an OpenCode plugin:

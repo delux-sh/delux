@@ -206,9 +206,15 @@ To always include or ignore computers, create `~/.config/delux/cli.json`:
 
 `ios/` contains a native SwiftUI dashboard and SwiftTerm terminal over Apple's SwiftNIO SSH. Add a computer by hostname/IP, SSH port and username; see its tmux sessions and agent status, open a terminal, or create a session with a directory and optional command. It connects directly: no Delux daemon or wallet is required on the server.
 
-The dashboard starts in **Attention** and remembers your Attention/Browse choice. It uses the same waiting-only inbox and separate error section described above. Tap a session to respond in its terminal; expand **Coverage** for unavailable computers and unreported sessions, or switch to **Browse** for the full computer/session list.
+The dashboard starts in **Attention** and remembers your Attention/Browse choice. Cards show waiting sessions, errors and, when the harness supports them, native questions and suggested replies. Expand a card for terminal context, choose **Open session** to use the terminal, or choose **Later** to snooze that request for 15 minutes. Restore it from Later at any time; a changed request appears independently. **Coverage** identifies unavailable computers and unreported sessions; **Browse** retains the full computer/session list.
+
+For status-only reporters, Later applies to that session's reported state, not terminal text; clock ticks and redraws do not undo the snooze. Only compatible native interaction APIs identify individual requests.
 
 Tap **Set up reporting** below Coverage to inspect saved computers over SSH and review an installation. Running terminals stay connected; Delux never restarts agents. Pi, OMP and OpenCode reporting can be installed without a Delux binary on the server.
+
+Interactive cards require both the bundled reporter and a harness implementing `getAttentionInteractions` and `respondToAttentionInteraction`. **Installed OMP 19.2.1 does not expose these APIs.** Its status cards still support terminal access and Later, but installing a reporter does not enable remote forms or suggested replies. Full OMP integration currently depends on the separate, unreleased OMP source changes; Delux does not upgrade OMP or restart running agents.
+
+On a compatible harness, review the exact reply, choice or form values before explicitly sending. Answers target the captured native request and revision over a separate SSH channel, not simulated terminal keystrokes. Stale requests cannot be answered, and an unconfirmed delivery is not retried automatically. Remote form scripts and network requests are blocked; the harness validates submitted values. If delivery is uncertain, inspect the session before answering again.
 
 Long-press a session row and choose **End Session…**, or use the terminal's session-actions menu. The confirmation names the session and SSH destination and defaults to **Cancel**. Ending closes every window and pane in that session; leaving the terminal or backgrounding the app does not.
 
@@ -228,7 +234,7 @@ open Delux.xcodeproj
 
 Choose the **Delux** scheme and an iPhone simulator; **Product → Test** runs its tests. Xcode 26.4.1 is the locally tested toolchain. For a physical iPhone, select your signing team in Xcode and enable Developer Mode on the phone. SwiftTerm's pinned build-information plugin needs Xcode approval; command-line builds use `-skipPackagePluginValidation`. Simulator builds still need ad-hoc signing (`CODE_SIGN_IDENTITY=-`), not `CODE_SIGNING_ALLOWED=NO`, because Keychain requires application entitlements. `project.yml` is the project source; regenerate the project after changing it. Package versions are locked in the shared `Package.resolved`.
 
-LAN connections do not require Tailscale. Connect through the separate Tailscale iOS app when the primary address needs it. Desktop SSH aliases, ProxyJump, imported private keys, keyboard-interactive/MFA and automatic tailnet discovery are not supported. The app closes SSH connections in the background and reconnects to the saved session lifetime when reopened; remote tmux sessions keep running. There are no background notifications or universal agent-approval buttons: respond inside the actual terminal. No App Store or TestFlight release is published.
+LAN connections do not require Tailscale. Connect through the separate Tailscale iOS app when the primary address needs it. Desktop SSH aliases, ProxyJump, imported private keys, keyboard-interactive/MFA and automatic tailnet discovery are not supported. The app closes SSH connections in the background and reconnects to the saved session lifetime when reopened; remote tmux sessions keep running. There are no background notifications or universal agent-approval buttons: unsupported requests must be answered inside the actual terminal. No App Store or TestFlight release is published.
 
 ## Contributing
 
