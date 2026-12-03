@@ -686,7 +686,8 @@ impl Picker {
                     None
                 };
                 if (destination != input.destination || !input.connect)
-                    && let Err(error) = (self.services.save_mapping)(&input.key, &destination)
+                    && let Err(error) =
+                        (self.services.save_mapping)(&input.key, &input.name, &destination)
                 {
                     self.notice = format!("Could not save cli.json: {}", display(&error, 400));
                     return None;

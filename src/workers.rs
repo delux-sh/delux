@@ -7,13 +7,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 const DISCOVERY_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
-const INVALID_CONFIG_SHAPE: &str =
-    "Use a hosts object of name: SSH-destination pairs and an ignore array of names";
+const INVALID_CONFIG_SHAPE: &str = "Use a hosts object of key: SSH-destination pairs, a names object of nonempty key: display-name pairs, and an ignore array of names";
 const INVALID_INVENTORY: &str = "Tailscale returned a malformed peer inventory";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Config {
     pub hosts: BTreeMap<String, String>,
+    pub names: BTreeMap<String, String>,
     pub ignore: Vec<String>,
     pub lan: BTreeMap<String, crate::lan::Address>,
 }
@@ -78,9 +78,9 @@ pub fn load_config(path: &str) -> Result<Config, String> {
     };
     if fields
         .keys()
-        .any(|name| name != "hosts" && name != "ignore" && name != "lan")
+        .any(|name| name != "hosts" && name != "names" && name != "ignore" && name != "lan")
     {
-        return Err("CLI configuration accepts only 'hosts', 'ignore', and 'lan'".into());
+        return Err("CLI configuration accepts only 'hosts', 'names', 'ignore', and 'lan'".into());
     }
     let mut config = Config::default();
     if let Some(hosts) = fields.get("hosts") {
@@ -88,6 +88,16 @@ pub fn load_config(path: &str) -> Result<Config, String> {
         for (name, target) in hosts {
             let target = target.as_str().ok_or(INVALID_CONFIG_SHAPE)?;
             config.hosts.insert(name.clone(), target.into());
+        }
+    }
+    if let Some(names) = fields.get("names") {
+        let names = names.as_object().ok_or(INVALID_CONFIG_SHAPE)?;
+        for (key, name) in names {
+            let name = name.as_str().ok_or(INVALID_CONFIG_SHAPE)?;
+            if key.is_empty() || name.is_empty() {
+                return Err(INVALID_CONFIG_SHAPE.into());
+            }
+            config.names.insert(key.clone(), name.into());
         }
     }
     if let Some(ignored) = fields.get("ignore") {
@@ -118,19 +128,25 @@ pub fn load_config(path: &str) -> Result<Config, String> {
 }
 
 /// Atomically saves a host mapping under the configuration's persistent lock, merging
-/// with the current file so concurrent savers keep each other's hosts and ignored names.
+/// with the current file so concurrent savers keep each other's routes and display names.
 /// Refuses invalid existing configuration and uses private directory/file modes.
-pub fn save_host_mapping(path: &str, name: &str, destination: &str) -> Result<(), String> {
-    write_host_mapping(path, name, destination, false)
+pub fn save_host_mapping(
+    path: &str,
+    key: &str,
+    name: &str,
+    destination: &str,
+) -> Result<(), String> {
+    write_host_mapping(path, key, name, destination, false)
 }
 
 /// Inserts a new computer, checking the latest configuration under its lock.
 pub(crate) fn add_host_mapping(path: &str, name: &str, destination: &str) -> Result<(), String> {
-    write_host_mapping(path, name, destination, true)
+    write_host_mapping(path, name, name, destination, true)
 }
 
 fn write_host_mapping(
     path: &str,
+    key: &str,
     name: &str,
     destination: &str,
     create_only: bool,
@@ -138,27 +154,35 @@ fn write_host_mapping(
     #[derive(Serialize)]
     struct SavedConfig<'a> {
         hosts: &'a BTreeMap<String, String>,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        names: &'a BTreeMap<String, String>,
         ignore: &'a [String],
         lan: &'a BTreeMap<String, crate::lan::Address>,
     }
-    if name.is_empty() {
-        return Err("Host mapping name must not be empty".into());
+    if key.is_empty() || name.is_empty() {
+        return Err("Host mapping key and name must not be empty".into());
     }
     validate_destination(destination)?;
     crate::state::locked_update(path, |target| {
         let mut config = load_config(target)?;
         if create_only
-            && (name == "local"
-                || config.hosts.contains_key(name)
+            && (key == "local"
+                || config.hosts.contains_key(key)
                 || config.hosts.values().any(|value| value == destination))
         {
             return Err(
                 "That computer name or SSH destination already exists; choose another.".into(),
             );
         }
-        config.hosts.insert(name.into(), destination.into());
+        config.hosts.insert(key.into(), destination.into());
+        if name == key {
+            config.names.remove(key);
+        } else {
+            config.names.insert(key.into(), name.into());
+        }
         let mut raw = serde_json::to_vec_pretty(&SavedConfig {
             hosts: &config.hosts,
+            names: &config.names,
             ignore: &config.ignore,
             lan: &config.lan,
         })
@@ -188,7 +212,12 @@ pub fn explicit_worker(name: &str, config: &Config) -> Result<Worker, String> {
     validate_destination(target)?;
     Ok(Worker {
         key: name.into(),
-        name: name.into(),
+        name: config
+            .names
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or(name)
+            .into(),
         destination: Some(target.into()),
         online: None,
     })
@@ -258,7 +287,7 @@ pub fn configured_workers(config: &Config, matched: &HashSet<String>) -> Vec<Wor
         })
         .map(|(name, target)| Worker {
             key: name.clone(),
-            name: name.clone(),
+            name: config.names.get(name).unwrap_or(name).clone(),
             destination: Some(target.clone()),
             online: None,
         })
@@ -313,6 +342,7 @@ pub fn peer_workers(raw: &str, config: &Config) -> Result<Vec<Worker>, String> {
         let short = dns.split_once('.').map(|(short, _)| short).unwrap_or(dns);
         let aliases = [id, dns, short, host_name];
         let mut mapping = "";
+        let mut mapping_name = None;
         let mut ignored = false;
         // Restricted peers cannot claim local aliases through their names.
         let aliases = if restricted {
@@ -328,6 +358,7 @@ pub fn peer_workers(raw: &str, config: &Config) -> Result<Vec<Worker>, String> {
                 matched.insert(alias.to_owned());
                 if mapping.is_empty() {
                     mapping = target;
+                    mapping_name = config.names.get(alias).map(String::as_str);
                 }
             }
             if ignored_worker(alias, config) {
@@ -355,7 +386,14 @@ pub fn peer_workers(raw: &str, config: &Config) -> Result<Vec<Worker>, String> {
         } else {
             target
         };
-        let name = if !short.is_empty() {
+        let name = if let Some(name) = config
+            .names
+            .get(identity)
+            .map(String::as_str)
+            .or(mapping_name)
+        {
+            name
+        } else if !short.is_empty() {
             short
         } else if !host_name.is_empty() {
             host_name
@@ -476,7 +514,7 @@ mod tests {
             r#"{"hosts":{"dev":"alice@dev"},"lan":{"alice@dev":{"hostname":"192.0.2.8"}}}"#,
         )
         .unwrap();
-        save_host_mapping(path, "other", "bob@other").unwrap();
+        save_host_mapping(path, "other", "other", "bob@other").unwrap();
         let config = load_config(path).unwrap();
         assert_eq!(config.lan["alice@dev"].port, 22);
         for opts in [
@@ -524,6 +562,7 @@ mod tests {
                 .iter()
                 .map(|(name, target)| ((*name).into(), (*target).into()))
                 .collect(),
+            names: BTreeMap::new(),
             ignore: ignore.iter().map(|name| (*name).into()).collect(),
             lan: BTreeMap::new(),
         }
@@ -594,7 +633,7 @@ mod tests {
         let parent = dir.path().join("nested/delux");
         let path = parent.join("cli.json");
         let path = path.to_str().unwrap();
-        save_host_mapping(path, "dev", "alice@[fe80::1%en0]").unwrap();
+        save_host_mapping(path, "dev", "dev", "alice@[fe80::1%en0]").unwrap();
         assert_eq!(
             load_config(path).unwrap(),
             config(&[("dev", "alice@[fe80::1%en0]")], &[])
@@ -614,8 +653,8 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        save_host_mapping(path, "dev", "new@dev").unwrap();
-        save_host_mapping(path, "third", "third-alias").unwrap();
+        save_host_mapping(path, "dev", "dev", "new@dev").unwrap();
+        save_host_mapping(path, "third", "third", "third-alias").unwrap();
         assert_eq!(
             load_config(path).unwrap(),
             config(
@@ -634,6 +673,103 @@ mod tests {
     }
 
     #[test]
+    fn route_only_saves_preserve_the_legacy_configuration_format() {
+        let dir = TempDir::new();
+        let path = dir.path().join("cli.json");
+        let path = path.to_str().unwrap();
+        add_host_mapping(path, "dev", "alice@dev").unwrap();
+        for (name, destination) in [
+            ("dev", "alice@dev"),
+            ("Development", "bob@dev"),
+            ("dev", "carol@dev"),
+        ] {
+            save_host_mapping(path, "dev", name, destination).unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(saved["hosts"]["dev"], destination);
+            if name == "dev" {
+                // Released CLI readers reject any field outside this wire schema.
+                let legacy_fields = saved
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "hosts" | "ignore" | "lan"));
+                assert!(
+                    legacy_fields,
+                    "route-only saves must remain readable by older CLIs"
+                );
+            } else {
+                assert_eq!(saved["names"]["dev"], name);
+            }
+        }
+    }
+
+    #[test]
+    fn saved_display_names_survive_offline_explicit_and_rediscovered_workers() {
+        let dir = TempDir::new();
+        let path = dir.path().join("cli.json");
+        let path = path.to_str().unwrap();
+        add_host_mapping(path, "alias", "bob@alias").unwrap();
+        save_host_mapping(path, "node-123", "Build computer", "alice@build").unwrap();
+        save_host_mapping(path, "later", "Later computer", "carol@later").unwrap();
+        let config = load_config(path).unwrap();
+        assert_eq!(config.hosts["node-123"], "alice@build");
+        assert_eq!(config.names["node-123"], "Build computer");
+        assert_eq!(config.names["later"], "Later computer");
+        assert!(!config.names.contains_key("alias"));
+
+        let expected = Worker {
+            key: "node-123".into(),
+            name: "Build computer".into(),
+            destination: Some("alice@build".into()),
+            online: None,
+        };
+        let fallback = configured_workers(&config, &HashSet::new());
+        assert!(fallback.contains(&expected));
+        assert_eq!(explicit_worker("node-123", &config).unwrap(), expected);
+        let alias = explicit_worker("alias", &config).unwrap();
+        assert_eq!(alias.key, "alias");
+        assert_eq!(alias.name, "alias");
+        assert_eq!(alias.destination.as_deref(), Some("bob@alias"));
+        assert!(fallback.contains(&alias));
+
+        let status = r#"{"BackendState":"Running","Self":{"UserID":1},"Peer":{
+            "peer":{"ID":"node-123","UserID":1,"DNSName":"renamed.example.",
+            "HostName":"new hostname","OS":"linux","Online":true}}}"#;
+        let rediscovered = peer_workers(status, &config).unwrap();
+        assert!(rediscovered.contains(&Worker {
+            online: Some(true),
+            ..expected
+        }));
+        assert!(rediscovered.contains(&alias));
+
+        // A full-DNS mapping can predate the stable node identity.
+        let mut dns_config = config.clone();
+        dns_config.hosts.remove("node-123");
+        let name = dns_config.names.remove("node-123").unwrap();
+        dns_config
+            .hosts
+            .insert("renamed.example".into(), "alice@build".into());
+        dns_config.names.insert("renamed.example".into(), name);
+        let rediscovered = peer_workers(status, &dns_config).unwrap();
+        let named = rediscovered
+            .iter()
+            .find(|worker| worker.key == "node-123")
+            .unwrap();
+        assert_eq!(named.name, "Build computer");
+        assert_eq!(named.destination.as_deref(), Some("alice@build"));
+
+        save_host_mapping(path, "node-123", "node-123", "alice@build").unwrap();
+        let config = load_config(path).unwrap();
+        assert!(!config.names.contains_key("node-123"));
+        assert_eq!(config.names["later"], "Later computer");
+        assert_eq!(
+            explicit_worker("node-123", &config).unwrap().name,
+            "node-123"
+        );
+    }
+
+    #[test]
     fn host_mapping_refuses_invalid_existing_config_and_invalid_mapping() {
         let dir = TempDir::new();
         let path = dir.path().join("cli.json");
@@ -643,20 +779,25 @@ mod tests {
             r#"{"unknown":true}"#,
             r#"{"hosts":{"bad":"-invalid"}}"#,
             r#"{"ignore":[""]}"#,
+            r#"{"names":[]}"#,
+            r#"{"names":{"node":false}}"#,
+            r#"{"names":{"":"Computer"}}"#,
+            r#"{"names":{"node":""}}"#,
         ] {
             std::fs::write(path, raw).unwrap();
-            assert!(save_host_mapping(path, "dev", "alice@dev").is_err());
+            assert!(save_host_mapping(path, "dev", "dev", "alice@dev").is_err());
             assert_eq!(std::fs::read_to_string(path).unwrap(), raw);
         }
         let raw = r#"{"hosts":{"dev":"alice@dev"},"ignore":[]}"#;
         std::fs::write(path, raw).unwrap();
-        for (name, target) in [
-            ("", "host"),
-            ("dev", ""),
-            ("dev", "-host"),
-            ("dev", "host;id"),
+        for (key, name, target) in [
+            ("", "Computer", "host"),
+            ("dev", "", "host"),
+            ("dev", "Computer", ""),
+            ("dev", "Computer", "-host"),
+            ("dev", "Computer", "host;id"),
         ] {
-            assert!(save_host_mapping(path, name, target).is_err());
+            assert!(save_host_mapping(path, key, name, target).is_err());
             assert_eq!(std::fs::read_to_string(path).unwrap(), raw);
         }
     }
@@ -702,7 +843,7 @@ mod tests {
             .map(|(name, destination)| {
                 let path = path.clone();
                 std::thread::spawn(move || {
-                    save_host_mapping(path.to_str().unwrap(), name, destination)
+                    save_host_mapping(path.to_str().unwrap(), name, name, destination)
                 })
             })
             .collect();

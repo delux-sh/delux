@@ -124,11 +124,11 @@ impl Harness {
             }),
             resolve_user: Arc::new(|_, _| Err("SSH settings unavailable".into())),
             sharing_active: Box::new(|_| true),
-            save_mapping: Box::new(move |name, destination| {
+            save_mapping: Box::new(move |key, _, destination| {
                 mappings
                     .borrow_mut()
                     .mappings
-                    .push((name.into(), destination.into()));
+                    .push((key.into(), destination.into()));
                 Ok(())
             }),
             add_mapping: Box::new(move |name, destination| {
@@ -1189,8 +1189,9 @@ fn resolved_ssh_user_preserves_alias_and_settings_until_explicitly_changed() {
                 .key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
             harness.press(&["different-user"]);
         } else {
-            harness.picker.services.save_mapping =
-                Box::new(|_, _| panic!("confirming SSH settings must not rewrite configuration"));
+            harness.picker.services.save_mapping = Box::new(|_, _, _| {
+                panic!("confirming SSH settings must not rewrite configuration")
+            });
         }
         harness.press(&["enter"]);
         let launched = harness.launched();
@@ -1300,7 +1301,7 @@ fn sign_in_confirms_an_explicit_user_without_requiring_a_config_write() {
         vec![worker.clone()],
         vec![failed(&worker, Status::HostTrust, "Unknown host key")],
     );
-    harness.picker.services.save_mapping = Box::new(|_, _| Err("read-only config".into()));
+    harness.picker.services.save_mapping = Box::new(|_, _, _| Err("read-only config".into()));
     harness.press(&["enter"]);
     assert_eq!(harness.picker.input.as_ref().unwrap().text, "remote-user");
     harness.press(&["enter"]);
@@ -1327,7 +1328,7 @@ fn sign_in_changes_an_explicit_user_and_blocks_unsaved_or_stale_overrides() {
     harness.press(&["right"]);
     let save = std::mem::replace(
         &mut harness.picker.services.save_mapping,
-        Box::new(|_, _| Err("read-only config".into())),
+        Box::new(|_, _, _| Err("read-only config".into())),
     );
     harness.press(&["enter"]);
     assert!(harness.launched().is_empty());
@@ -2713,15 +2714,23 @@ fn setting_the_ssh_user_saves_a_mapping_and_rescans() {
 
 #[test]
 fn ssh_user_edits_override_discovery_mappings_by_stable_key() {
-    for (id, shared, mapping) in [
-        ("node-1", false, "node-1"),
-        ("", false, "box.example.test"),
-        ("shared-node", true, "box.example.test"),
+    for (id, shared, mapping, connect) in [
+        ("node-1", false, "node-1", false),
+        ("", false, "box.example.test", false),
+        ("shared-node", true, "box.example.test", false),
+        ("node-1", false, "node-1", true),
+        ("", false, "box.example.test", true),
+        ("shared-node", true, "box.example.test", true),
     ] {
         let root = crate::test_support::TempDir::new();
         let path = root.path().join("cli.json");
         let path = path.to_str().unwrap();
-        save_host_mapping(path, mapping, "old-host").unwrap();
+        // Start with a legacy route-only mapping so the picker must persist the discovered name.
+        std::fs::write(
+            path,
+            serde_json::json!({"hosts": {mapping: "old-host"}}).to_string(),
+        )
+        .unwrap();
         let raw = serde_json::json!({
             "BackendState": "Running",
             "Self": {"UserID": 42},
@@ -2742,17 +2751,43 @@ fn ssh_user_edits_override_discovery_mappings_by_stable_key() {
         let inventory = failed(&worker, Status::AuthRequired, "Permission denied");
         let mut harness = Harness::new(vec![worker], vec![inventory]);
         let saved_path = path.to_owned();
-        harness.picker.services.save_mapping =
-            Box::new(move |key, destination| save_host_mapping(&saved_path, key, destination));
-        harness.press(&["u", "alice", "enter"]);
+        harness.picker.services.save_mapping = Box::new(move |key, name, destination| {
+            save_host_mapping(&saved_path, key, name, destination)
+        });
+        harness.press(&[if connect { "enter" } else { "u" }, "alice", "enter"]);
 
         let config = load_config(path).unwrap();
         assert_eq!(config.hosts[&key], "alice@old-host");
+        assert_eq!(config.names[&key], "box");
         assert!(!config.hosts.contains_key("box"));
         let discovered = crate::workers::peer_workers(&raw, &config).unwrap();
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].key, key);
+        assert_eq!(discovered[0].name, "box");
         assert_eq!(discovered[0].destination.as_deref(), Some("alice@old-host"));
+
+        // With no Tailscale inventory, configured routes must retain their friendly labels.
+        let fallback = crate::workers::configured_workers(&config, &HashSet::new());
+        let configured = fallback.iter().find(|worker| worker.key == key).unwrap();
+        assert_eq!(configured.name, "box");
+        assert_eq!(configured.destination.as_deref(), Some("alice@old-host"));
+        assert_eq!(
+            crate::workers::explicit_worker(&key, &config).unwrap(),
+            *configured
+        );
+        let inventories = fallback
+            .iter()
+            .map(|worker| failed(worker, Status::Unreachable, "Connection refused"))
+            .collect();
+        let mut fallback_picker = Harness::new(fallback, inventories);
+        fallback_picker.picker.selection = Selection::Computer(key.clone());
+        let view = fallback_picker.rendered(100, 20);
+        let (_, other_computers) = view
+            .split_once("Other computers")
+            .expect("configured fallback appears in Other computers");
+        assert!(other_computers.contains("box"), "{view}");
+        assert!(!other_computers.contains(&key), "{view}");
+        assert_eq!(fallback_picker.picker.selection, Selection::Computer(key));
     }
 }
 

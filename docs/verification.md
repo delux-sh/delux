@@ -1,5 +1,17 @@
 # Verification record
 
+## Persistent CLI computer display names (December 3, 2026)
+
+SSH-user edits now save the friendly name separately from the stable routing key in the optional `names` configuration map. Configured fallback, explicit host selection, and matching Tailscale discovery retain that label without changing destinations, pin identities, or peer trust rules. Existing identity-only mappings can be given a label under the same key once the updated CLI is installed.
+
+- Worker, picker, inventory and configuration-lock caller regressions: 189 passed in the development checkout. After isolating the fix onto current `main`, 173 passed with none failed, and `cargo fmt --all -- --check` passed. The clean branch excludes unrelated companion-shell work. Coverage includes both SSH-user flows, stable-ID/DNS/shared peers, configuration reload, offline rendering, explicit routes, rediscovery, and atomic metadata preservation.
+- The initial development checkout also passed `cargo build --release --locked`.
+- That local optimized CLI ran in a private PTY with a synthetic node-ID mapping and a real SSH client forced through a failing private ProxyCommand, preventing network connections. It displayed the friendly name under Other computers, never rendered the opaque ID, and quit cleanly. No real SSH or tmux sessions were used.
+
+The user deferred local installation and configuration migration until a Homebrew update. The running 0.3.0 binary and active configuration were left unchanged; this source fix is not a published release. Existing ID-only entries need their friendly names added after upgrading.
+
+Review follow-up: route-only saves now omit an empty `names` map, preserving the configuration schema accepted by released CLI versions. The compatibility regression covers ordinary saves, adding a friendly label, and removing the last label. Formatting passed; the focused rerun had 173 passes and one failure in the unchanged `focused_terminal_wheel_reaches_the_child_at_the_translated_cell` PTY test at its `poll_terminal` assertion. All display-name, persistence, and SSH-user regression cases passed. The unrelated terminal test was neither changed nor retried to obtain a green result.
+
 ## iPhone Attention cards (November 30, 2026)
 
 Attention presents native questions, suggested replies, status-only waiting/error cards, terminal context, explicit review-before-send, and a 15-minute Later queue. Status-only snoozes use session lifetime and reported state, not changing terminal text. Native replies address the exact harness instance, request and revision; stale or unconfirmed deliveries are not automatically retried.
