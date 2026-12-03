@@ -546,8 +546,8 @@ pub fn run_picker(cancel: &Cancel, opts: &Options) -> Result<i32, String> {
         reporting_setup: Arc::new(crate::app::reporting_setup),
         resolve_user: Arc::new(crate::app::resolve_ssh_user),
         sharing_active: Box::new(crate::ssh_mux::sharing_active),
-        save_mapping: Box::new(move |name, destination| {
-            save_host_mapping(&config_path, name, destination)
+        save_mapping: Box::new(move |key, name, destination| {
+            save_host_mapping(&config_path, key, name, destination)
         }),
         add_mapping: Box::new(move |name, destination| {
             crate::workers::add_host_mapping(&add_config_path, name, destination)
