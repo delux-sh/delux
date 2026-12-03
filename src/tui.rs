@@ -55,7 +55,8 @@ type Preview = Arc<
 >;
 type AgentStatuses =
     Arc<dyn Fn(&Cancel, &Worker) -> Result<Vec<AgentStatusRow>, String> + Send + Sync>;
-type SaveMapping = Box<dyn FnMut(&str, &str) -> Result<(), String>>;
+type SaveMapping = Box<dyn FnMut(&str, &str, &str) -> Result<(), String>>;
+type AddMapping = Box<dyn FnMut(&str, &str) -> Result<(), String>>;
 type UpdateState = Box<dyn FnMut(StateChange<'_>) -> Result<State, String>>;
 
 type ResolveUser = Arc<dyn Fn(&Cancel, &str) -> Result<String, String> + Send + Sync>;
@@ -75,7 +76,7 @@ struct Services {
     resolve_user: ResolveUser,
     sharing_active: Box<dyn Fn(&str) -> bool>,
     save_mapping: SaveMapping,
-    add_mapping: SaveMapping,
+    add_mapping: AddMapping,
     add_computer_unavailable: Option<&'static str>,
     update_state: UpdateState,
     /// Unix seconds, for activity ages.

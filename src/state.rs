@@ -634,7 +634,7 @@ mod tests {
             let mut original = std::fs::File::open(&target).unwrap();
             let path = link.to_str().unwrap();
             if filename == "cli.json" {
-                crate::workers::save_host_mapping(path, "node", "alice@host").unwrap();
+                crate::workers::save_host_mapping(path, "node", "node", "alice@host").unwrap();
                 let config = crate::workers::load_config(target.to_str().unwrap()).unwrap();
                 assert_eq!(config.hosts["node"], "alice@host");
             } else {

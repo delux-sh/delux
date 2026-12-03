@@ -198,6 +198,8 @@ To always include or ignore computers, create `~/.config/delux/cli.json`:
 }
 ```
 
+`names` optionally maps a `hosts` key to a friendly display name, for example `"names": {"dev-linux": "Development Linux"}`. Saving an SSH username preserves the discovered name separately from the stable routing key, so a discovery failure does not replace it with a Tailscale node ID. For an existing ID-keyed entry, add its friendly name under the same key in `names`; do not rename the routing key or change its destination. Use the updated CLI before adding this field: older versions reject it.
+
 `lan` supplies preferred addresses for computers that do not advertise SSH or whose LAN name differs. Keys are the complete SSH **destination**, including any `user@` prefix—not the display name in `hosts`. The port defaults to 22. Explicit `--host` requests also honor these mappings. Both addresses must present the same trusted host identity. ProxyJump, ProxyCommand, hostname canonicalization and route-dependent SSH settings conservatively retain the normal destination.
 
 `--config PATH` selects another file. Configuration and state also respect `XDG_CONFIG_HOME` and `XDG_STATE_HOME`. [Discovery rules and local storage](SECURITY.md#discovery-and-local-data) cover shared computers, matching, and saved preferences.
