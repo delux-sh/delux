@@ -1,13 +1,5 @@
 # Verification record
 
-## 0.4.0 release preparation
-
-- Prepared from merged main `4cd2833f82447acb938cd46feb048acc74dbbe18`, whose hosted CI passed. Includes the session-creation/activation improvements in PR #21 and experimental recovery in PR #22; excludes the separate open iOS Attention PR #23 and shared working-tree changes.
-- Package and lockfile versions are 0.4.0. Version-specific release notes and the README document default-off recovery, exact OMP setup, stop/restart limitations and the state-backup requirement before enabling the experiment.
-- Publication still requires the nonpublishing Release workflow's four native Homebrew install/test/audit and picker gates, artifact/license/checksum review, immutable release-tag protection, and explicit approval of the exact version and commit. No 0.4.0 artifact or publication result is claimed by this preparation record.
-- The existing real-OMP/loopback-SSH proof remains bounded: a controlled local model endpoint, private profiles and private tmux servers. Separate-computer SSH recovery and physical reboot remain unverified; recovery stays experimental.
-- The first nonpublishing Release run exposed a Linux fixture-startup race in the three-pane layout regression: the baseline sampled the runner's inherited directory before the last shell entered its requested directory. The fixture now signals readiness from each new shell via the private tmux server before taking the baseline; exact directory/position and attached-client resize assertions remain unchanged.
-
 ## Experimental remembered workspaces
 
 Default-off Settings (F2) enables durable workspace records; w opens recovery. The picker distinguishes fresh live/missing observations from unavailable/unknown computers. Stop, restart, forget and per-profile OMP recorder installation require explicit confirmation. Ordinary shell commands are not replayed. Remote disable requests survive a client restart and remain pending for unreachable/out-of-scope computers.
@@ -42,7 +34,7 @@ Default-off Settings (F2) enables durable workspace records; w opens recovery. T
 - Product review fixes: interrupted-restart guidance no longer promises that Forget retries recovery, and forgetting removes the obsolete intent while deliberately abandoning the record. Unavailable hosts offer explicitly confirmed local-only removal, with a warning that the remote record may return. Setup preserves the computer's identity, not its row index, across cancellation, installation and background inventory reordering. Background scans no longer erase operation feedback.
 - A private native-TUI smoke caught the remaining row-index selection bug after an asynchronous SSH failure; the identity-based correction and reordered-entry regression passed. The final real terminal run retained the second computer through cancel and failed installation, required `y` for local-only removal, updated the separate catalog and sent no SSH request to the unavailable saved host. Only reserved `.invalid` hosts and isolated state/tmux resources were used; the fixture was removed.
 - Remaining experimental limits: default tmux socket only; explicit retention budgets; no automatic replay/rollback after an uncertain restart; remote noninteractive PATH/authentication requirements; and conservative freshness across serialized slow-host probes. Physical reboot and separate-computer SSH recovery still need a reachable authenticated target. These are not covered by the loopback SSH proof above.
-- At the recovery merge, the package was still at already-released version 0.3.0. Versioning, release notes, downgrade documentation, native packaging/install checks and maintainer approval remained release prerequisites; the preparation record above tracks the next release.
+- At the recovery merge, the package was still at already-released version 0.3.0. Versioning, release notes, downgrade documentation, native packaging/install checks and maintainer approval remained release prerequisites; the 0.4.0 preparation record tracks the next release.
 
 ## Click to attach from the startup preview
 
@@ -451,3 +443,14 @@ Temporary installations, taps, servers, keys, and interactive fixtures were remo
 - Delux's copyright is held personally by William Chen. Keep the old private history and unreviewed app/LAN work out of the public repository.
 
 Known UI limitation: showing or hiding a filter, notice, or warning can still resize the terminal vertically because those status lines occupy full-width rows. List-content changes alone no longer resize a connected terminal in the stacked layout.
+
+## 0.4.0 release preparation
+
+- The maintainer approved release source `d474c0d8f9ee3202dd5285348f340f1bdaf2508a`, prepared from merged main `4cd2833f82447acb938cd46feb048acc74dbbe18`. It includes PR #21 session creation/activation and PR #22 experimental recovery, but excludes PR #23 iOS Attention changes and shared working-tree edits. PR #23 subsequently merged into main; reconciling PR #24 preserves those main-branch changes without retargeting the approved release commit.
+- Package and lockfile versions are 0.4.0. Version-specific release notes and the README explain default-off recovery, exact OMP setup, stop/restart limitations and state backup before enabling the experiment. Local `cargo check --all-targets --locked` and native 0.4.0 version output passed.
+- [Nonpublishing Release run 46992092236](https://github.com/delux-sh/delux/actions/runs/46992092236) passed CI and native Homebrew install, test, strict audit and installed-picker smoke on macOS ARM64/Intel and Linux ARM64/x86_64. A macOS runner-allocation cancellation required retrying the unassigned job, not skipping platform coverage.
+- All four downloaded dry-run archive checksums passed. Review confirmed executable architectures, root ownership, the approved README, GPL/dependency/Rust/musl notices, and matching staged release notes. Dry-run hashes are not substitutes for the published release's hashes when updating the tap.
+- The first dry run exposed a Linux fixture-startup race in the three-pane regression. A private tmux readiness signal now precedes baseline sampling; exact directory/position and attached-client resize assertions remain intact. Integration adopts main's equivalent synchronization rather than overwriting its concurrent fix.
+- GitHub's new public-repository `pull_request_target` default blocked DCO before startup. The maintainer approved policy 21616, scoped only to `.github/workflows/dco.yml`. The trusted default-branch validator has only pull-request read permission, uses no additional secrets, and never checks out or executes PR code. [The fresh required sign-off check passed](https://github.com/delux-sh/delux/actions/runs/47166802011).
+- Publication still requires immutable release-tag protection, a tag from protected main's history at the approved commit, the tag-triggered package gates and protected-environment approval. Homebrew publication has separate maintainer approval and must use verified published assets. This record does not claim that either publication has completed.
+- Existing real-OMP/loopback-SSH proof used a controlled local model endpoint, private profiles and private tmux servers. Separate-computer SSH recovery and physical reboot remain unverified; recovery stays experimental.
