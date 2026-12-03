@@ -33,6 +33,34 @@ final class SSHTransport {
         try TmuxProtocol.parseInventory(await execute(TmuxProtocol.shell(TmuxProtocol.inventory)))
     }
 
+    func sessionPreview(_ session: RemoteSession, paneID: String? = nil) async throws -> String {
+        let data = try await execute(TmuxProtocol.preview(session, paneID: paneID))
+        guard data != Data("DELUX_STALE\n".utf8) else {
+            throw SSHTransportError.message("The session changed. Refresh before opening it.")
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw SSHTransportError.message("The session preview could not be decoded.")
+        }
+        return String(String.UnicodeScalarView(text.unicodeScalars.suffix(32_768).filter {
+            $0 == "\n" || $0 == "\t" || !CharacterSet.controlCharacters.contains($0)
+        }))
+    }
+
+    func attentionSnapshot(assets: AttentionProtocol.Assets) async throws -> AttentionSnapshot {
+        try AttentionProtocol.snapshot(await execute(assets.command("snapshot")))
+    }
+
+    func answerAttention(_ answer: AttentionAnswer, input: Data, assets: AttentionProtocol.Assets) async throws -> AttentionReceipt {
+        do {
+            return try AttentionProtocol.receipt(
+                await execute(assets.command("respond"), input: input), for: answer)
+        } catch let error as HostKeyError {
+            throw error
+        } catch {
+            throw SSHTransportError.message("Delivery was not confirmed. \(error.localizedDescription) Check the session before sending again; Delux will not retry automatically.")
+        }
+    }
+
     func createSession(name: String, directory: String, command: String) async throws -> RemoteSession {
         let script = try TmuxProtocol.creation(name: name, directory: directory, command: command)
         do {
@@ -205,12 +233,19 @@ final class SSHTransport {
         }
     }
 
-    private func execute(_ command: String) async throws -> Data {
+    private func execute(_ command: String, input: Data? = nil) async throws -> Data {
         let connection = try await connected()
         do {
             return try await withTaskCancellationHandler {
                 try Task.checkCancellation()
                 let execution = try await connection.open(command: command, size: nil, events: nil).get()
+                if let input {
+                    var buffer = execution.channel.allocator.buffer(capacity: input.count)
+                    buffer.writeBytes(input)
+                    try await connection.bounded(execution.channel.writeAndFlush(
+                        SSHChannelData(type: .channel, data: .byteBuffer(buffer))), seconds: 10).get()
+                    try await connection.bounded(execution.channel.close(mode: .output), seconds: 10).get()
+                }
                 return try await connection.bounded(execution.result, seconds: 20).get()
             } onCancel: { connection.closeWithoutWaiting() }
         } catch {

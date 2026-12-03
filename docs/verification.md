@@ -1,5 +1,48 @@
 # Verification record
 
+## iPhone Attention cards (November 30, 2026)
+
+Attention presents native questions, suggested replies, status-only waiting/error cards, terminal context, explicit review-before-send, and a 15-minute Later queue. Status-only snoozes use session lifetime and reported state, not changing terminal text. Native replies address the exact harness instance, request and revision; stale or unconfirmed deliveries are not automatically retried.
+
+- `python3 -m unittest discover -s adapters -p test_attention.py`: 26 passed. `bun test adapters/pi/delux-agent-status.test.ts`: 10 passed.
+- Targeted simulator tests covered AppModel, AttentionCardsModel, AttentionProtocol, SSHRoute and TmuxProtocol: 38 tests passed in each of three iterations. After the final form-test correction, `xcodebuild test -only-testing:DeluxTests/AttentionFormTests -test-iterations 3` passed all six executions. The form regressions cover exact radio/select/checkbox/Other values, numeric values and blocked remote scripts.
+- The original form test had two fixture defects: its window lacked a scene, and its SwiftUI `onChange` observer dropped callbacks under the per-frame update limit. Instrumentation showed that the binding and rendered view retained the correct final values. `task(id:)` had the same observer limit. The final test observes an `ObservableObject` binding directly and asserts the actual final state; no producer delay, polling workaround or weaker assertion remains.
+- The collector now handles native select-plus-Other controls, including scalar/array semantics and required choices. This was a production defect separate from the test observer.
+- Real loopback OpenSSH, private tmux sessions, generated fixture credentials and actual OMP processes exercised the app in Simulator. Installed OMP 19.2.1 produced status-only cards from a real ask. Later remained set through approximately 70 seconds and two explicit refreshes; Restore and Open reached the still-connected terminal.
+- The separate OMP source fork produced genuine question, form and composer-prediction interactions using a deterministic local model endpoint. Phone-reviewed answers arrived in the original native request without replacing its pane process. The final form proof changed earlier selections and text before sending and confirmed the exact latest values in the harness result. An out-of-range number disabled Send. Editing the form locally changed its revision; the phone's old answer was rejected, with retry disabled and the native form still open.
+- Native runtime checks also exercised identical-response receipt replay, changed-payload rejection, unknown/required form fields, and retirement of a suggestion after local composer edits. Five targeted OMP suites were exercised; four passed initially, and the composer prediction suite passed 24/24 after correcting an incomplete usage-accounting test fixture. The coding-agent type check passed after that correction.
+
+Full interactive cards depend on unreleased OMP source APIs (`getAttentionInteractions` and `respondToAttentionInteraction`), including fork commits `fe3b249ab3` and `4ebfc4f832`. Installed OMP 19.2.1 does not implement them; reporter installation alone does not enable remote answers. Delux and the remaining fork test/documentation changes are not published.
+
+The interaction tests used Xcode 27.2 and the iOS 26.4 simulator. At that point the matching Metal toolchain was missing, so those test builds excluded `Shaders.metal` and used SwiftTerm's non-Metal renderer. Follow-up verification installed Metal Toolchain 27B47 with `xcodebuild -downloadComponent MetalToolchain`, then successfully ran `xcodebuild build -project ios/Delux.xcodeproj -scheme Delux -configuration Debug -destination 'generic/platform=iOS Simulator' -skipPackagePluginValidation` without shader exclusion. The build compiled `Shaders.metal` and linked `SwiftTerm_SwiftTerm.bundle/default.metallib`. Package-plugin validation was skipped for the pinned build-information plugin. This establishes the normal Metal-enabled simulator build, not a rerun of interaction tests with Metal, physical-device behavior or TestFlight distribution.
+
+**Verification isolation incident:** the first fork test invocation retained the real HOME and its prediction client automatically re-executed the shared OMP daemon into the source build. The installed executable was unchanged. Subsequent runs used private homes; fixture services, keys and sessions were cleaned up, but the shared daemon was deliberately not restarted. The user chose to defer restoration to a controlled maintenance window. Its private Bun runtime and source checkout must remain intact until then; no forced downgrade was attempted.
+
+### Pull-request review follow-up
+
+The Attention commit was applied to a clean branch from current `main`, leaving the shared checkout's unrelated companion-shell changes untouched. Review fixed four user-visible issues:
+
+- Answers now encode only captured identity fields plus the chosen answer, not the entire displayed form/context/options. The exact encoded bytes are size-checked before connecting and reused for delivery; an oversized answer is a definite non-send.
+- A response is rejected before delivery if the remaining operation deadline cannot provide the full receipt budget. Regression coverage verifies that only the read-only snapshot reached the endpoint.
+- Questions with both choice shortcuts and a form keep both answer modes reachable. Switching to a choice no longer traps the user away from the form or vice versa.
+- Review footer and Later/Restore accessibility identifiers survive their containing views. Dead identifiers were removed, and stale warnings no longer repeat the same instruction.
+
+Final checks passed: 28 Python Attention tests, 10 Bun bridge tests, workflow Actionlint, and 38 focused iOS tests covering protocol, review rows, accessibility, card state, forms, AppModel and SSH routes. The iOS build compiled and linked the Metal shaders normally. CI now includes the Attention bridge regressions with a private HOME/daemon directory, and bundled adapter changes trigger iOS CI.
+
+A temporary hosted-view harness displayed the real SwiftUI/WebKit components on the dedicated simulator and activated the actual choice/form and Later controls. Captured renders and accessibility trees verified mode switching, stale-send disabling, Open Session and Restore identifiers. This follow-up used synthetic card data to verify the changed UI surfaces; it does not replace the earlier real SSH/native-harness end-to-end evidence. The throwaway test was removed, and focused tests passed again on the final sources.
+
+### CI environment follow-up
+
+The Linux workspace failure was a fixture race: `respawn-pane` returned before the child completed its `chdir`, so the pre-restore reference captured the tmux server's inherited directory. The fixture now signals a private-server `wait-for` channel from the spawned shell before reading directory positions. The restore comparison and directory assertions are unchanged.
+
+The hosted accessibility tests require the simulator's application accessibility runtime. The earlier dedicated simulator already had it enabled; a fresh CI simulator did not, so all twelve identifier assertions failed. CI now explicitly enables it before launching the test host. No tests are skipped or assertions removed. For local runs on a fresh simulator, perform this setup before `xcodebuild test` (set `IOS_DEVICE` to the test simulator's UDID):
+
+```sh
+xcrun simctl bootstatus "$IOS_DEVICE" -b
+xcrun simctl spawn "$IOS_DEVICE" defaults write com.apple.Accessibility AccessibilityEnabled -bool true
+xcrun simctl spawn "$IOS_DEVICE" defaults write com.apple.Accessibility ApplicationAccessibilityEnabled -bool true
+```
+
 ## Experimental remembered workspaces
 
 Default-off Settings (F2) enables durable workspace records; w opens recovery. The picker distinguishes fresh live/missing observations from unavailable/unknown computers. Stop, restart, forget and per-profile OMP recorder installation require explicit confirmation. Ordinary shell commands are not replayed. Remote disable requests survive a client restart and remain pending for unreachable/out-of-scope computers.
