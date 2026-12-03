@@ -2,10 +2,10 @@ name: iOS
 
 on:
   pull_request:
-    paths: ['ios/**', '.github/workflows/ios.yml']
+    paths: ['ios/**', 'adapters/attention.py', 'adapters/pi/delux-agent-status.ts', '.github/workflows/ios.yml']
   push:
     branches: [main]
-    paths: ['ios/**', '.github/workflows/ios.yml']
+    paths: ['ios/**', 'adapters/attention.py', 'adapters/pi/delux-agent-status.ts', '.github/workflows/ios.yml']
 
 permissions:
   contents: read
@@ -28,6 +28,12 @@ jobs:
         run: |
           device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; devices=json.load(sys.stdin)["devices"]; print(next(d["udid"] for ds in devices.values() for d in ds if d["name"].startswith("iPhone")))')
           echo "IOS_DEVICE=$device" >> "$GITHUB_ENV"
+      - name: Enable simulator accessibility for hosted-view tests
+        run: |
+          xcrun simctl bootstatus "$IOS_DEVICE" -b
+          # Plain XCTest does not activate AX like an XCUITest runner does.
+          xcrun simctl spawn "$IOS_DEVICE" defaults write com.apple.Accessibility AccessibilityEnabled -bool true
+          xcrun simctl spawn "$IOS_DEVICE" defaults write com.apple.Accessibility ApplicationAccessibilityEnabled -bool true
       - name: Build and test
         run: |
           xcodebuild test -quiet -project ios/Delux.xcodeproj -scheme Delux \
