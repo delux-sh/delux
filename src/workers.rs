@@ -7,8 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 const DISCOVERY_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
-const INVALID_CONFIG_SHAPE: &str =
-    "Use a hosts object of key: SSH-destination pairs, a names object of nonempty key: display-name pairs, and an ignore array of names";
+const INVALID_CONFIG_SHAPE: &str = "Use a hosts object of key: SSH-destination pairs, a names object of nonempty key: display-name pairs, and an ignore array of names";
 const INVALID_INVENTORY: &str = "Tailscale returned a malformed peer inventory";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -212,7 +211,12 @@ pub fn explicit_worker(name: &str, config: &Config) -> Result<Worker, String> {
     validate_destination(target)?;
     Ok(Worker {
         key: name.into(),
-        name: config.names.get(name).map(String::as_str).unwrap_or(name).into(),
+        name: config
+            .names
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or(name)
+            .into(),
         destination: Some(target.into()),
         online: None,
     })
@@ -726,7 +730,10 @@ mod tests {
         let config = load_config(path).unwrap();
         assert!(!config.names.contains_key("node-123"));
         assert_eq!(config.names["later"], "Later computer");
-        assert_eq!(explicit_worker("node-123", &config).unwrap().name, "node-123");
+        assert_eq!(
+            explicit_worker("node-123", &config).unwrap().name,
+            "node-123"
+        );
     }
 
     #[test]

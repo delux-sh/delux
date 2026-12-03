@@ -1189,8 +1189,9 @@ fn resolved_ssh_user_preserves_alias_and_settings_until_explicitly_changed() {
                 .key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
             harness.press(&["different-user"]);
         } else {
-            harness.picker.services.save_mapping =
-                Box::new(|_, _, _| panic!("confirming SSH settings must not rewrite configuration"));
+            harness.picker.services.save_mapping = Box::new(|_, _, _| {
+                panic!("confirming SSH settings must not rewrite configuration")
+            });
         }
         harness.press(&["enter"]);
         let launched = harness.launched();
