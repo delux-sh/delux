@@ -10,6 +10,8 @@ SSH-user edits now save the friendly name separately from the stable routing key
 
 The user deferred local installation and configuration migration until a Homebrew update. The running 0.3.0 binary and active configuration were left unchanged; this source fix is not a published release. Existing ID-only entries need their friendly names added after upgrading.
 
+Review follow-up: route-only saves now omit an empty `names` map, preserving the configuration schema accepted by released CLI versions. The compatibility regression covers ordinary saves, adding a friendly label, and removing the last label. Formatting passed; the focused rerun had 173 passes and one failure in the unchanged `focused_terminal_wheel_reaches_the_child_at_the_translated_cell` PTY test at its `poll_terminal` assertion. All display-name, persistence, and SSH-user regression cases passed. The unrelated terminal test was neither changed nor retried to obtain a green result.
+
 ## iPhone Attention cards (November 30, 2026)
 
 Attention presents native questions, suggested replies, status-only waiting/error cards, terminal context, explicit review-before-send, and a 15-minute Later queue. Status-only snoozes use session lifetime and reported state, not changing terminal text. Native replies address the exact harness instance, request and revision; stale or unconfirmed deliveries are not automatically retried.

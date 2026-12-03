@@ -154,6 +154,7 @@ fn write_host_mapping(
     #[derive(Serialize)]
     struct SavedConfig<'a> {
         hosts: &'a BTreeMap<String, String>,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
         names: &'a BTreeMap<String, String>,
         ignore: &'a [String],
         lan: &'a BTreeMap<String, crate::lan::Address>,
@@ -669,6 +670,38 @@ mod tests {
             std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn route_only_saves_preserve_the_legacy_configuration_format() {
+        let dir = TempDir::new();
+        let path = dir.path().join("cli.json");
+        let path = path.to_str().unwrap();
+        add_host_mapping(path, "dev", "alice@dev").unwrap();
+        for (name, destination) in [
+            ("dev", "alice@dev"),
+            ("Development", "bob@dev"),
+            ("dev", "carol@dev"),
+        ] {
+            save_host_mapping(path, "dev", name, destination).unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(saved["hosts"]["dev"], destination);
+            if name == "dev" {
+                // Released CLI readers reject any field outside this wire schema.
+                let legacy_fields = saved
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "hosts" | "ignore" | "lan"));
+                assert!(
+                    legacy_fields,
+                    "route-only saves must remain readable by older CLIs"
+                );
+            } else {
+                assert_eq!(saved["names"]["dev"], name);
+            }
+        }
     }
 
     #[test]
