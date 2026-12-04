@@ -18,6 +18,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 
 type State = "working" | "waiting" | "done";
+type Activity = "idle" | State;
 
 /** The only event and context fields this adapter reads. */
 interface StatusEvent {
@@ -120,6 +121,7 @@ export class AttentionBridge {
 	private deliveryBytes = 0;
 	private inFlight = 0;
 	private context: StatusContext | undefined;
+	private activity: Activity = "idle";
 	private server: Server | undefined;
 	private starting: Promise<void> | undefined;
 	private stopped = false;
@@ -129,8 +131,10 @@ export class AttentionBridge {
 
 	constructor(private readonly root = `/tmp/delux-attention-${process.getuid?.()}`) {}
 
-	update(ctx: StatusContext | undefined): Promise<void> | undefined {
-		if (this.stopped || !ctx || ctx.agent?.kind === "sub") return;
+	update(ctx: StatusContext | undefined, activity?: Activity): Promise<void> | undefined {
+		if (this.stopped || ctx?.agent?.kind === "sub") return;
+		if (activity !== undefined) this.activity = activity;
+		if (!ctx) return;
 		this.context = ctx;
 		if (!this.server && !this.starting && process.env.TMUX && /^%\d+$/.test(process.env.TMUX_PANE ?? "")) {
 			this.starting = this.start().catch(() => {
@@ -278,7 +282,7 @@ export class AttentionBridge {
 				} catch { detail = "Native attention snapshot failed."; }
 			}
 			return { version: 1, instanceID: this.instanceID, harnessSessionID: session,
-				paneID: this.paneID, tmuxSocket: this.tmuxSocket, interactions, detail };
+				paneID: this.paneID, tmuxSocket: this.tmuxSocket, activity: this.activity, interactions, detail };
 		}
 		if (request.op !== "respond" || !validAnswer(request.answer)) throw new Error("Invalid request");
 		const answer = request.answer;
@@ -329,6 +333,8 @@ export default function deluxAgentStatus(pi: Host) {
 	const attention = new AttentionBridge();
 
 	let running = false;
+	// Clearing tmux status is distinct from a verified reporter's idle activity.
+	let resting: "idle" | "done" = "idle";
 	// Open requests that need the user: approvals, plan reviews, questions.
 	const requests = new Set<string>();
 	// Blocking prompts shown by the tool or by another extension.
@@ -341,9 +347,9 @@ export default function deluxAgentStatus(pi: Host) {
 	function onMain(event: string, change: (event: StatusEvent | undefined) => State | null | undefined): void {
 		on(event, (payload, ctx) => {
 			if (ctx?.agent?.kind === "sub") return;
-			if (event === "session_shutdown") attention.close();
-			else attention.update(ctx);
 			const state = change(payload);
+			if (event === "session_shutdown") attention.close();
+			else attention.update(ctx, state === null ? "idle" : state === "done" ? resting : state);
 			// Returned so a shutdown waits for the status to be cleared.
 			if (state !== undefined) return report(state);
 		});
@@ -352,6 +358,7 @@ export default function deluxAgentStatus(pi: Host) {
 
 	onMain("session_start", () => {
 		running = false;
+		resting = "idle";
 		requests.clear();
 		prompts = 0;
 		return null;
@@ -368,6 +375,7 @@ export default function deluxAgentStatus(pi: Host) {
 	for (const event of ["agent_end", "agent_settled"]) {
 		onMain(event, () => {
 			running = false;
+			resting = "done";
 			requests.clear();
 			prompts = 0;
 			return current();

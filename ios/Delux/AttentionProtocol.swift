@@ -37,10 +37,72 @@ struct AttentionInteraction: Codable, Equatable, Identifiable {
     }
 }
 
+/// Connectivity is proven by a live authenticated exchange, independently of reply APIs.
+struct AttentionReporter: Decodable, Equatable {
+    enum Activity: String, Decodable { case idle, working, waiting, done }
+
+    let instanceID: String
+    let paneID: String
+    let sessionID: String
+    let serverPID: Int64
+    let serverStarted: Int64
+    let sessionCreated: Int64
+    let activity: Activity?
+
+    func matches(_ session: RemoteSession) -> Bool {
+        sessionID == session.id && serverPID == session.serverPID &&
+            serverStarted == session.serverStarted && sessionCreated == session.created
+    }
+}
+
+struct ReporterConnection: Equatable {
+    let activity: AttentionReporter.Activity?
+
+    var label: String {
+        switch activity {
+        case .idle: return "Idle · reporter connected"
+        case .working: return "Working · reporter connected"
+        case .waiting: return "Waiting · reporter connected"
+        case .done: return "Done · reporter connected"
+        case nil: return "Reporter connected · activity unknown"
+        }
+    }
+
+    fileprivate var priority: Int {
+        switch activity {
+        case .waiting: return 0
+        case .working: return 1
+        case nil: return 2
+        case .done: return 3
+        case .idle: return 4
+        }
+    }
+}
+
 struct AttentionSnapshot: Decodable, Equatable {
     let version: Int
     let interactions: [AttentionInteraction]
     let detail: String
+    let reporters: [AttentionReporter]
+
+    private enum CodingKeys: String, CodingKey { case version, interactions, detail, reporters }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        version = try values.decode(Int.self, forKey: .version)
+        interactions = try values.decode([AttentionInteraction].self, forKey: .interactions)
+        detail = try values.decode(String.self, forKey: .detail)
+        reporters = try values.decodeIfPresent([AttentionReporter].self, forKey: .reporters) ?? []
+    }
+
+    func reporterConnection(for session: RemoteSession) -> ReporterConnection? {
+        var connection: ReporterConnection?
+        for reporter in reporters where reporter.matches(session) {
+            let candidate = ReporterConnection(activity: reporter.activity)
+            if candidate.priority < (connection?.priority ?? Int.max) { connection = candidate }
+        }
+        return connection
+    }
 }
 
 struct AttentionAnswer: Encodable {
@@ -84,7 +146,10 @@ enum AttentionProtocol {
         catch { throw malformed() }
         guard result.version == 1, result.interactions.count <= 128,
               Set(result.interactions.map(\.requestKey)).count == result.interactions.count,
-              result.interactions.allSatisfy(valid) else { throw malformed() }
+              result.interactions.allSatisfy(valid),
+              result.reporters.count <= 128,
+              Set(result.reporters.map { $0.instanceID.lowercased() }).count == result.reporters.count,
+              result.reporters.allSatisfy(validReporter) else { throw malformed() }
         return result
     }
 
@@ -98,6 +163,14 @@ enum AttentionProtocol {
             throw SSHTransportError.message("No matching acknowledgment arrived. The response may have been accepted; check the session before sending again.")
         }
         return result
+    }
+
+    private static func validReporter(_ reporter: AttentionReporter) -> Bool {
+        UUID(uuidString: reporter.instanceID) != nil &&
+            TmuxProtocol.validID(reporter.sessionID) &&
+            reporter.paneID.first == "%" && !reporter.paneID.dropFirst().isEmpty &&
+            reporter.paneID.dropFirst().utf8.allSatisfy({ (48...57).contains($0) }) &&
+            reporter.serverPID > 0 && reporter.serverStarted > 0 && reporter.sessionCreated > 0
     }
 
     private static func valid(_ request: AttentionInteraction) -> Bool {

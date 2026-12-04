@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
-import { AttentionBridge } from "./delux-agent-status.ts";
+import deluxAgentStatus, { AttentionBridge } from "./delux-agent-status.ts";
 
 type Metadata = { version: number; instanceID: string; token: string; endpoint: string; paneID: string; tmuxSocket: string };
 
@@ -25,6 +25,7 @@ async function fixture(t: TestContext) {
 	writeFileSync(join(bin, "tmux"), `#!/bin/sh
 case "$*" in
   *display-message*) printf '100\\t12345\\t150\\n' ;;
+  *set-option*) printf '%s\\n' "$*" >> '${join(root, "status.log")}' ;;
   *list-panes*) printf '%%1\\t$2\\t100\\t12345\\t12346\\t%s\\t150\\n' "$ATTENTION_TEST_SOCKET" ;;
   *) exit 1 ;;
 esac
@@ -142,9 +143,85 @@ test("unsupported hosts publish honest detail and never accept responses", async
 	const meta = await metadata(f.store);
 	const result = await exchange(f.store, meta, { version: 1, op: "snapshot", token: meta.token });
 	assert.deepEqual(result.interactions, []);
+	assert.equal(result.activity, "idle");
 	assert.match(result.detail, /does not expose/);
 	assert.equal((await exchange(f.store, meta, response(meta))).status, "rejected");
 	assert.equal(f.calls(), 0);
+});
+
+test("main lifecycle drives activity independently of empty interactions and tmux clearing", async t => {
+	const f = await fixture(t);
+	const update = AttentionBridge.prototype.update;
+	const close = AttentionBridge.prototype.close;
+	// Route the real factory's bridge into the fixture's private directory.
+	t.mock.method(AttentionBridge.prototype, "update", function (...args: Parameters<typeof update>) {
+		return update.apply(f.bridge, args);
+	});
+	t.mock.method(AttentionBridge.prototype, "close", () => close.call(f.bridge));
+	type Handler = Parameters<Parameters<typeof deluxAgentStatus>[0]["on"]>[1];
+	const handlers = new Map<string, Handler>();
+	deluxAgentStatus({ on: (event, handler) => { handlers.set(event, handler); } });
+	const ctx = { agent: { kind: "main" }, sessionManager: f.ctx.sessionManager };
+	const emit = async (event: string, payload?: Parameters<Handler>[0], context = ctx) => {
+		await handlers.get(event)!(payload, context);
+		await update.call(f.bridge, ctx);
+	};
+	await emit("session_start");
+	const meta = metadata(f.store);
+	const activity = async (expected: string) => {
+		const snapshot = await exchange(f.store, meta, { version: 1, op: "snapshot", token: meta.token });
+		assert.equal(snapshot.activity, expected);
+		assert.deepEqual(snapshot.interactions, []);
+		assert.match(snapshot.detail, /does not expose/);
+	};
+	await activity("idle");
+	assert.match(readFileSync(join(f.root, "status.log"), "utf8"), /^set-option -p -u -t %1 @agent_status\n$/);
+	await emit("ui_prompt_start");
+	await activity("waiting");
+	await emit("ui_prompt_end");
+	await activity("idle");
+	await emit("agent_start");
+	await activity("working");
+	await emit("turn_start");
+	await activity("working");
+	await emit("tool_call", { toolName: "ask", toolCallId: "question" });
+	await activity("waiting");
+	for (const event of ["session_start", "agent_start", "agent_end", "agent_settled", "ui_prompt_end", "session_shutdown"]) {
+		await emit(event, undefined, { ...ctx, agent: { kind: "sub" } });
+		await activity("waiting");
+	}
+	await emit("tool_result", { toolName: "ask", toolCallId: "question" });
+	await activity("working");
+	for (const [opened, resolved] of [["tool_approval_requested", "tool_approval_resolved"],
+		["plan_review_requested", "plan_review_resolved"], ["ui_prompt_start", "ui_prompt_end"]]) {
+		await emit(opened);
+		await activity("waiting");
+		await emit(resolved);
+		await activity("working");
+	}
+	await emit("agent_end");
+	await activity("done");
+	await emit("agent_start");
+	await activity("working");
+	await emit("agent_settled");
+	await activity("done");
+	await emit("session_start");
+	await activity("idle");
+	await emit("session_shutdown");
+	assert.deepEqual(readdirSync(f.store), []);
+});
+
+test("context refresh and subagent updates do not infer activity from native records", async t => {
+	const f = await fixture(t);
+	await f.bridge.update(f.ctx, "working");
+	const meta = metadata(f.store);
+	assert.equal((await exchange(f.store, meta, response(meta))).status, "accepted");
+	await f.bridge.update(f.ctx);
+	await f.bridge.update({ ...f.ctx, agent: { kind: "sub" } }, "done");
+	const snapshot = await exchange(f.store, meta, { version: 1, op: "snapshot", token: meta.token });
+	assert.equal(snapshot.activity, "working");
+	assert.deepEqual(snapshot.interactions, []);
+	assert.equal(snapshot.detail, "");
 });
 
 test("captured process and harness identities cannot retarget a response", async t => {
@@ -242,6 +319,8 @@ test("Python helper and real extension IPC snapshot/respond preserve native admi
 	const snapshot = await helper(f.store, f.tmuxSocket, "snapshot");
 	assert.equal(snapshot.detail, "");
 	assert.equal(snapshot.interactions.length, 1);
+	assert.deepEqual(snapshot.reporters, [{ instanceID: meta.instanceID, paneID: "%1", sessionID: "$2",
+		serverPID: 100, serverStarted: 12345, sessionCreated: 12346, activity: "idle" }]);
 	const interaction = snapshot.interactions[0];
 	assert.equal(interaction.instanceID, meta.instanceID);
 	assert.equal(interaction.sessionID, "$2");

@@ -131,3 +131,134 @@ final class AttentionCardsModelTests: XCTestCase {
         }
     }
 }
+
+@MainActor
+final class AttentionCoverageTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_000)
+    private let instanceID = "12345678-1234-1234-1234-123456789abc"
+
+    private func reporter(_ activity: String? = "idle") -> [String: Any] {
+        var value: [String: Any] = [
+            "instanceID": instanceID, "paneID": "%1", "sessionID": "$2",
+            "serverPID": 10, "serverStarted": 20, "sessionCreated": 30
+        ]
+        value["activity"] = activity
+        return value
+    }
+
+    private func snapshot(_ reporters: [[String: Any]]?) throws -> AttentionSnapshot {
+        var value: [String: Any] = ["version": 1, "interactions": [], "detail": "Native replies unsupported"]
+        value["reporters"] = reporters
+        return try AttentionProtocol.snapshot(JSONSerialization.data(withJSONObject: value))
+    }
+
+    private func fixture() -> (AttentionCardsModel, Computer, RemoteSession, ComputerState) {
+        let computer = Computer(name: "Lab", hostname: "127.0.0.1", port: 1, username: "fixture")
+        let session = RemoteSession(id: "$2", name: "work", windows: 1,
+                                    serverPID: 10, serverStarted: 20, created: 30, status: nil)
+        // No inventory refresh date: activating the model cannot schedule SSH.
+        let state = ComputerState(phase: .loaded, sessions: [session])
+        let model = AttentionCardsModel()
+        model.update(computers: [computer], states: [computer.id: state], isOnline: true)
+        model.setActive(true)
+        return (model, computer, session, state)
+    }
+
+    func testIdleReporterIsCoveredWithoutInventingAnAttentionRequest() throws {
+        let (model, computer, session, _) = fixture()
+        XCTAssertEqual(model.unverifiedCount(on: computer.id, now: now), 1)
+        model.receiveSnapshot(.success(try snapshot([reporter()])), from: computer, at: now)
+        XCTAssertEqual(model.reporterConnection(for: session, on: computer.id, now: now)?.activity, .idle)
+        XCTAssertEqual(model.unverifiedCount(on: computer.id, now: now), 0)
+        XCTAssertTrue(model.activeCards.isEmpty)
+        XCTAssertTrue(model.laterCards.isEmpty)
+    }
+
+    func testLegacyConnectivityDoesNotImplyIdleOrNativeReplies() throws {
+        let (model, computer, session, _) = fixture()
+        model.receiveSnapshot(.success(try snapshot([reporter(nil)])), from: computer, at: now)
+        let connection = try XCTUnwrap(model.reporterConnection(for: session, on: computer.id, now: now))
+        XCTAssertNil(connection.activity)
+        XCTAssertEqual(model.unverifiedCount(on: computer.id, now: now), 0)
+        XCTAssertTrue(model.activeCards.isEmpty)
+        model.receiveSnapshot(.success(try snapshot(nil)), from: computer, at: now)
+        XCTAssertNil(model.reporterConnection(for: session, on: computer.id, now: now))
+        XCTAssertEqual(model.unverifiedCount(on: computer.id, now: now), 1)
+    }
+
+    func testFailedExpiredOfflineAndInactiveSnapshotsCannotClaimConnectivity() throws {
+        let (model, computer, session, state) = fixture()
+        let live = try snapshot([reporter()])
+        model.receiveSnapshot(.success(live), from: computer, at: now)
+        XCTAssertNil(model.reporterConnection(for: session, on: computer.id, now: now.addingTimeInterval(31)))
+        XCTAssertNil(model.reporterConnection(for: session, on: computer.id, now: now.addingTimeInterval(-1)))
+        model.receiveSnapshot(.failure(SSHTransportError.message("Disconnected")), from: computer, at: now)
+        XCTAssertNil(model.reporterConnection(for: session, on: computer.id, now: now))
+        model.receiveSnapshot(.success(live), from: computer, at: now)
+        model.update(computers: [computer], states: [computer.id: state], isOnline: false)
+        XCTAssertNil(model.reporterConnection(for: session, on: computer.id, now: now))
+        model.update(computers: [computer], states: [computer.id: state], isOnline: true)
+        XCTAssertNil(model.reporterConnection(for: session, on: computer.id, now: now))
+        model.receiveSnapshot(.success(live), from: computer, at: now)
+        model.setActive(false)
+        XCTAssertNil(model.reporterConnection(for: session, on: computer.id, now: now))
+    }
+
+    func testReporterCannotCoverReusedSessionOrEditedComputer() throws {
+        let (model, computer, session, state) = fixture()
+        let live = try snapshot([reporter()])
+        model.receiveSnapshot(.success(live), from: computer, at: now)
+        for key in [\RemoteSession.created, \RemoteSession.serverStarted, \RemoteSession.serverPID] {
+            var replacement = session
+            replacement[keyPath: key] += 1
+            var changed = state
+            changed.sessions = [replacement]
+            model.update(computers: [computer], states: [computer.id: changed], isOnline: true)
+            XCTAssertNil(model.reporterConnection(for: replacement, on: computer.id, now: now))
+            XCTAssertNil(model.reporterConnection(for: session, on: computer.id, now: now))
+        }
+        var changedComputer = computer
+        changedComputer.port = 2
+        model.update(computers: [changedComputer], states: [computer.id: state], isOnline: true)
+        model.receiveSnapshot(.success(live), from: computer, at: now)
+        XCTAssertNil(model.reporterConnection(for: session, on: computer.id, now: now))
+    }
+
+    func testUnknownOrBusyPanePreventsFalseIdleCoverage() throws {
+        let session = fixture().2
+        var other = reporter(nil)
+        other["instanceID"] = "22345678-1234-1234-1234-123456789abc"
+        other["paneID"] = "%2"
+        let mixed = try snapshot([reporter(), other])
+        XCTAssertNotNil(mixed.reporterConnection(for: session))
+        XCTAssertNil(mixed.reporterConnection(for: session)?.activity)
+        for activity in ["working", "waiting"] {
+            other["activity"] = activity
+            XCTAssertEqual(try snapshot([reporter(), other]).reporterConnection(for: session)?.activity?.rawValue, activity)
+        }
+    }
+
+    func testMalformedOrDuplicateReportersNeverEstablishCoverage() throws {
+        for (key, value) in [("activity", "maybe"), ("paneID", "%1; kill-server"),
+                             ("sessionID", "work"), ("instanceID", "invalid")] {
+            var invalid = reporter()
+            invalid[key] = value
+            XCTAssertThrowsError(try snapshot([invalid]))
+        }
+        XCTAssertThrowsError(try snapshot([reporter(), reporter()]))
+    }
+}
+
+final class AttentionCardPresentationTests: XCTestCase {
+    func testRecentLinesDropPanePaddingWithoutRewritingText() {
+        let pane = "old\n$ run   \t\nResult: ok      \n\n   \n"
+        XCTAssertEqual(AttentionTerminalPreview.recentLines(pane, limit: 2), "$ run\nResult: ok")
+        XCTAssertEqual(AttentionTerminalPreview.recentLines(pane, limit: 10), "old\n$ run\nResult: ok")
+        XCTAssertEqual(AttentionTerminalPreview.recentLines("  \n\n", limit: 3), "")
+        XCTAssertEqual(AttentionTerminalPreview.recentLines("  indented\n\nkept", limit: 3), "  indented\n\nkept")
+        let wide = "first\n" + String(repeating: "x", count: 50) + "\n"
+        XCTAssertEqual(AttentionTerminalPreview.recentLines(wide, limit: 8, maxCharacters: 20),
+                       "…" + String(repeating: "x", count: 20))
+        XCTAssertEqual(AttentionTerminalPreview.recentLines("short", limit: 8, maxCharacters: 20), "short")
+    }
+}

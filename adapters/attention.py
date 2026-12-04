@@ -333,11 +333,12 @@ def snapshot_reply(reply, metadata):
             text(reply.get('detail'), 65536, True) and isinstance(reply.get('interactions'), list),
             'Attention snapshot identity or shape is invalid.')
     require(not reply['interactions'] or identifier(reply['harnessSessionID']), 'Invalid harness session identity; snapshot is incomplete.')
+    require(reply.get('activity') in (None, 'idle', 'working', 'waiting', 'done'), 'Invalid reporter activity.')
     return reply
 
 
 def snapshot(root=ROOT):
-    result = {'version': VERSION, 'interactions': [], 'detail': ''}
+    result = {'version': VERSION, 'interactions': [], 'reporters': [], 'detail': ''}
     notes = []
     request_keys = set()
     deadline = time.monotonic() + TOTAL_TIMEOUT
@@ -360,6 +361,15 @@ def snapshot(root=ROOT):
                     metadata = store.metadata(name)
                     pane = match_endpoint(metadata, panes, tree)
                     reply = snapshot_reply(store.exchange(metadata, {'op': 'snapshot'}, deadline), metadata)
+                    # Coverage proves this authenticated endpoint is live, not that
+                    # its host supports native interactions or remote responses.
+                    reporter = {key: pane[key] for key in
+                                ('paneID', 'sessionID', 'serverPID', 'serverStarted', 'sessionCreated')}
+                    reporter.update(instanceID=metadata['instanceID'], activity=reply.get('activity'))
+                    if len(result['reporters']) >= MAX_ENDPOINTS or len(encode(result)) + len(encode(reporter)) > MAX_BYTES - 32768:
+                        notes.append('Reporter count or byte limit reached; coverage is incomplete.')
+                    else:
+                        result['reporters'].append(reporter)
                     if reply['detail']:
                         notes.append(reply['detail'])
                     if len(reply['interactions']) > MAX_RECORDS:
@@ -390,7 +400,7 @@ def snapshot(root=ROOT):
     except (Invalid, OSError, ValueError, RecursionError) as error:
         notes.append(str(error) if isinstance(error, Invalid) else 'Attention inventory is unavailable or unsafe.')
     # Only deliberately authored messages/native detail reach stdout, never metadata or exception paths.
-    result['detail'] = ' '.join(dict.fromkeys(notes))[:4096]
+    result['detail'] = bounded_detail(' '.join(dict.fromkeys(notes)))
     return result
 
 

@@ -38,6 +38,8 @@ class Endpoint:
                            options=[dict(id='first', label='First')], updatedAt=12347, canRespond=True)
         self.records = [self.record]
         self.session = 'harness-session'
+        self.activity = 'idle'
+        self.snapshot_fields = {}
         self.mode = 'normal'
         self.requests = []
         self.delivered = 0
@@ -77,6 +79,17 @@ class Endpoint:
                                         paneID='%1', tmuxSocket=self.metadata['tmuxSocket'],
                                         interactions=[] if self.mode == 'unsupported' else self.records,
                                         detail='Native APIs unsupported.' if self.mode == 'unsupported' else '')
+                        if self.mode != 'old':
+                            response['activity'] = self.activity
+                        response.update(self.snapshot_fields)
+                        if self.mode == 'snapshot-drop':
+                            continue
+                        if self.mode == 'snapshot-malformed':
+                            client.sendall(b'{bad}\n')
+                            continue
+                        if self.mode == 'snapshot-oversize':
+                            client.sendall(b'x' * (attention.MAX_BYTES + 1))
+                            continue
                     else:
                         answer = request['answer']
                         if answer['responseID'] not in self.ledger:
@@ -137,9 +150,16 @@ class AttentionTests(unittest.TestCase):
         request.update(fields)
         return request
 
+    def reporter(self, activity='idle'):
+        value = {key: self.endpoint.pane[key] for key in
+                 ('paneID', 'sessionID', 'serverPID', 'serverStarted', 'sessionCreated')}
+        value.update(instanceID=self.endpoint.instance, activity=activity)
+        return value
+
     def test_snapshot_decorates_actual_records_and_never_exposes_token(self):
         result = attention.snapshot(self.root)
         self.assertEqual(result['interactions'], [self.captured()])
+        self.assertEqual(result['reporters'], [self.reporter()])
         self.assertEqual(result['detail'], '')
         encoded = attention.encode(result)
         self.assertNotIn(self.endpoint.token.encode(), encoded)
@@ -148,15 +168,137 @@ class AttentionTests(unittest.TestCase):
 
     def test_snapshot_reports_unsupported_instead_of_fabricating_cards(self):
         self.endpoint.mode = 'unsupported'
+        self.endpoint.session = ''
         result = attention.snapshot(self.root)
         self.assertEqual(result['interactions'], [])
+        self.assertEqual(result['reporters'], [self.reporter()])
         self.assertIn('unsupported', result['detail'])
+
+    def test_empty_interactions_do_not_infer_idle_or_native_support(self):
+        self.endpoint.records = []
+        for activity in ('idle', 'working', 'waiting', 'done', None):
+            with self.subTest(activity=activity):
+                self.endpoint.activity = activity
+                result = attention.snapshot(self.root)
+                self.assertEqual(result['reporters'], [self.reporter(activity)])
+                self.assertEqual(result['interactions'], [])
+                self.assertEqual(result['detail'], '')
+
+    def test_old_endpoint_preserves_interactions_without_fabricating_activity(self):
+        self.endpoint.mode = 'old'
+        result = attention.snapshot(self.root)
+        self.assertEqual(result['reporters'], [self.reporter(None)])
+        self.assertEqual(result['interactions'], [self.captured()])
+        self.endpoint.records = []
+        result = attention.snapshot(self.root)
+        self.assertEqual(result['reporters'], [self.reporter(None)])
+        self.assertEqual(result['interactions'], [])
+
+    def test_invalid_activity_never_counts_as_verified_coverage(self):
+        for activity in ('', 'busy', 'IDLE', 0, True, [], {}):
+            with self.subTest(activity=activity):
+                self.endpoint.activity = activity
+                result = attention.snapshot(self.root)
+                self.assertEqual(result['reporters'], [])
+                self.assertEqual(result['interactions'], [])
+                self.assertIn('Invalid reporter activity', result['detail'])
+
+    def test_failed_or_unauthenticated_snapshot_never_counts_as_coverage(self):
+        for mode in ('snapshot-drop', 'snapshot-malformed', 'snapshot-oversize'):
+            with self.subTest(mode=mode):
+                self.endpoint.mode = mode
+                result = attention.snapshot(self.root)
+                self.assertEqual(result['reporters'], [])
+                self.assertEqual(result['interactions'], [])
+                self.assertTrue(result['detail'])
+        self.endpoint.mode = 'normal'
+        self.endpoint.metadata['token'] = 'cd' * 32
+        self.endpoint.save()
+        result = attention.snapshot(self.root)
+        self.assertEqual(result['reporters'], [])
+        self.assertEqual(result['interactions'], [])
+        self.assertNotIn(self.endpoint.metadata['token'], attention.encode(result).decode())
+
+    def test_mismatched_snapshot_identity_never_counts_as_coverage(self):
+        for fields in ({'instanceID': str(uuid.uuid4())}, {'paneID': '%99'},
+                       {'tmuxSocket': '/different/socket'}, {'version': 2}):
+            with self.subTest(fields=fields):
+                self.endpoint.snapshot_fields = fields
+                result = attention.snapshot(self.root)
+                self.assertEqual(result['reporters'], [])
+                self.assertEqual(result['interactions'], [])
+                self.assertTrue(result['detail'])
+
+    def test_expired_dead_or_missing_endpoint_never_counts_as_coverage(self):
+        with mock.patch.object(attention, 'TOTAL_TIMEOUT', 0):
+            result = attention.snapshot(self.root)
+        self.assertEqual(result['reporters'], [])
+        self.assertIn('deadline', result['detail'])
+        with mock.patch.object(attention, 'process_tree', return_value={150: 1, 1: 0}):
+            result = attention.snapshot(self.root)
+        self.assertEqual(result['reporters'], [])
+        self.assertIn('not live', result['detail'])
+        self.assertEqual(self.endpoint.requests, [])
+        self.endpoint.close()
+        self.assertEqual(attention.snapshot(self.root)['reporters'], [])
+        self.assertEqual(attention.snapshot(os.path.join(self.root, 'missing'))['reporters'], [])
+
+    def test_missing_pane_or_changed_process_lifetime_never_counts_as_coverage(self):
+        original = copy.deepcopy(self.endpoint.pane)
+        for key in ('serverPID', 'serverStarted', 'panePID'):
+            with self.subTest(key=key):
+                self.panes['%1'] = dict(original, **{key: original[key] + 1})
+                result = attention.snapshot(self.root)
+                self.assertEqual(result['reporters'], [])
+                self.assertEqual(result['interactions'], [])
+        self.panes.clear()
+        self.assertEqual(attention.snapshot(self.root)['reporters'], [])
+        self.assertEqual(self.endpoint.requests, [])
+
+    def test_reporters_remain_when_native_records_are_invalid_or_over_limit(self):
+        self.endpoint.record['options'] = 'invalid'
+        result = attention.snapshot(self.root)
+        self.assertEqual(result['reporters'], [self.reporter()])
+        self.assertEqual(result['interactions'], [])
+        with mock.patch.object(attention, 'MAX_RECORDS', 0):
+            result = attention.snapshot(self.root)
+        self.assertEqual(result['reporters'], [self.reporter()])
+        self.assertEqual(result['interactions'], [])
+
+    def test_reporter_count_and_snapshot_bytes_are_bounded(self):
+        instances = [str(uuid.uuid4()) for _ in range(129)]
+        metadata = {instance + '.json': dict(self.endpoint.metadata, instanceID=instance) for instance in instances}
+        def exchange(_, item, request, deadline):
+            return dict(version=1, instanceID=item['instanceID'], harnessSessionID='',
+                        paneID='%1', tmuxSocket=item['tmuxSocket'], activity='idle', interactions=[], detail='')
+        with mock.patch.object(attention.Store, 'discover', return_value=(list(metadata), False)), \
+                mock.patch.object(attention.Store, 'metadata', side_effect=metadata.__getitem__), \
+                mock.patch.object(attention.Store, 'exchange', autospec=True, side_effect=exchange):
+            result = attention.snapshot(self.root)
+            self.assertEqual(len(result['reporters']), 128)
+            self.assertIn('coverage is incomplete', result['detail'])
+            self.assertLessEqual(len(attention.encode(result)), attention.MAX_BYTES)
+            with mock.patch.object(attention, 'MAX_BYTES', 33000):
+                result = attention.snapshot(self.root)
+            self.assertLess(len(result['reporters']), 128)
+            self.assertIn('byte limit', result['detail'])
+            self.assertLessEqual(len(attention.encode(result)), 33000)
+
+    def test_snapshot_detail_leaves_room_for_bounded_reporters_and_records(self):
+        self.endpoint.snapshot_fields = {'detail': '\U0001d11e' * 4096}
+        result = attention.snapshot(self.root)
+        self.assertEqual(result['reporters'], [self.reporter()])
+        self.assertEqual(result['interactions'], [self.captured()])
+        self.assertLessEqual(len(result['detail'].encode('utf-8')), 4096)
+        self.assertLessEqual(len(attention.encode(result['detail'])), 8192)
+        self.assertLessEqual(len(attention.encode(result)), attention.MAX_BYTES)
 
     def test_malformed_metadata_is_omitted_with_detail(self):
         with open(self.endpoint.file, 'w') as stream:
             stream.write('{bad')
         result = attention.snapshot(self.root)
         self.assertEqual(result['interactions'], [])
+        self.assertEqual(result['reporters'], [])
         self.assertIn('Malformed JSON', result['detail'])
         self.assertEqual(self.endpoint.requests, [])
 
@@ -214,6 +356,7 @@ class AttentionTests(unittest.TestCase):
         with mock.patch.object(attention, 'process_tree', return_value={200: 999, 150: 1}):
             result = attention.snapshot(self.root)
         self.assertEqual(result['interactions'], [])
+        self.assertEqual(result['reporters'], [])
         self.assertIn('not live', result['detail'])
         self.assertEqual(self.endpoint.requests, [])
 
@@ -300,6 +443,7 @@ class AttentionTests(unittest.TestCase):
         with mock.patch.object(attention, 'MAX_ENDPOINTS', 0):
             result = attention.snapshot(self.root)
         self.assertEqual(result['interactions'], [])
+        self.assertEqual(result['reporters'], [])
         self.assertIn('incomplete', result['detail'])
 
     def test_native_payload_is_validated_and_optional_nulls_are_omitted(self):

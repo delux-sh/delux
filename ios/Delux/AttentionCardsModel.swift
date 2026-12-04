@@ -31,8 +31,8 @@ final class AttentionCardsModel {
 
     @ObservationIgnored private var computers: [Computer] = []
     @ObservationIgnored private var inventory: [UUID: ComputerState] = [:]
-    @ObservationIgnored private var snapshots: [UUID: AttentionSnapshot] = [:]
-    @ObservationIgnored private var observed: [UUID: Date] = [:]
+    private var snapshots: [UUID: AttentionSnapshot] = [:]
+    private var observed: [UUID: Date] = [:]
     @ObservationIgnored private var requested: [UUID: Date] = [:]
     private var sources: [String: AttentionCardSource] = [:]
     @ObservationIgnored private var tasks: [UUID: Task<Void, Never>] = [:]
@@ -95,6 +95,22 @@ final class AttentionCardsModel {
 
     func source(_ id: String) -> AttentionCardSource? { sources[id] }
 
+    func reporterConnection(for session: RemoteSession, on computerID: UUID,
+                            now: Date = Date()) -> ReporterConnection? {
+        guard active, isOnline, let state = inventory[computerID], case .loaded = state.phase,
+              state.sessions.contains(where: { $0.hasSameLifetime(as: session) }),
+              let date = observed[computerID], now.timeIntervalSince(date) >= 0,
+              now.timeIntervalSince(date) <= Self.freshness else { return nil }
+        return snapshots[computerID]?.reporterConnection(for: session)
+    }
+
+    func unverifiedCount(on computerID: UUID, now: Date = Date()) -> Int {
+        guard isOnline, let state = inventory[computerID], case .loaded = state.phase else { return 0 }
+        return state.sessions.reduce(0) {
+            $0 + ($1.status == nil && reporterConnection(for: $1, on: computerID, now: now) == nil ? 1 : 0)
+        }
+    }
+
     func refreshAll() async {
         guard active, isOnline else { return }
         for computer in computers { refresh(computer) }
@@ -122,26 +138,33 @@ final class AttentionCardsModel {
             self.tasks[id] = nil
             self.generations[id] = nil
             self.isLoading = !self.tasks.isEmpty
-            switch result {
-            case .success(let snapshot):
-                self.snapshots[id] = snapshot
-                self.observed[id] = Date()
-                self.details[id] = snapshot.detail
-                // Only a fresh authoritative snapshot can make an uncertain request answerable again.
-                for interaction in snapshot.interactions {
-                    self.uncertain[self.cardID(computer, interaction)] = nil
-                }
-                let live = Set(snapshot.interactions.map { self.cardID(computer, $0) })
-                self.acknowledged = self.acknowledged.filter { !$0.hasPrefix(id.uuidString + "/") || live.contains($0) }
-            case .failure(let error):
-                self.observed[id] = nil
-                self.details[id] = error.localizedDescription
-            }
-            self.rebuild()
+            self.receiveSnapshot(result, from: computer, at: Date())
             for card in self.activeCards where self.visible.contains(card.id) && self.sources[card.id]?.computer.id == id {
                 self.loadPreview(card)
             }
         }
+    }
+
+    /// Applies an endpoint-checked response; cached connections are never proof after a failed refresh.
+    func receiveSnapshot(_ result: Result<AttentionSnapshot, Error>, from computer: Computer, at date: Date) {
+        guard active, isOnline, sameEndpoint(computer) else { return }
+        let id = computer.id
+        switch result {
+        case .success(let snapshot):
+            snapshots[id] = snapshot
+            observed[id] = date
+            details[id] = snapshot.detail
+            // Only a fresh authoritative snapshot can make an uncertain request answerable again.
+            for interaction in snapshot.interactions {
+                uncertain[cardID(computer, interaction)] = nil
+            }
+            let live = Set(snapshot.interactions.map { cardID(computer, $0) })
+            acknowledged = acknowledged.filter { !$0.hasPrefix(id.uuidString + "/") || live.contains($0) }
+        case .failure(let error):
+            observed[id] = nil
+            details[id] = error.localizedDescription
+        }
+        rebuild(now: date)
     }
 
     func loadPreview(_ card: AttentionCardItem) {
@@ -315,7 +338,7 @@ final class AttentionCardsModel {
                     title: session.status == .error ? "The agent reported an error" : "This session needs your attention",
                     context: nil, terminalPreview: previews[key], updatedAt: previewDates[key],
                     statusDetail: !loaded || !isOnline ? "Cached context — computer unavailable" :
-                        (previewErrors[key] ?? "Status only. Open the session to answer. Interactive cards require compatible harness APIs; installing a reporter alone does not enable replies."),
+                        (previewErrors[key] ?? "Open the session to read and answer this request."),
                     canRespond: false)
                 next[id] = AttentionCardSource(computer: computer, session: session, interaction: nil, card: card)
                 cards.append(card)

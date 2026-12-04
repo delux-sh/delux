@@ -145,6 +145,30 @@ def agent_name(command, argv):
     return None
 
 
+def _foreground_agent(candidates):
+    """Disambiguate Linux job-control siblings only with a unique foreground group."""
+    if not sys.platform.startswith("linux"):
+        return None
+    terminals, foreground = set(), []
+    try:
+        for candidate in candidates:
+            pid, _, _, _, started, _ = candidate
+            fields = read_limited("/proc/%s/stat" % pid).rsplit(b")", 1)[1].split()
+            if fields[19].decode() != started:
+                return None
+            group, terminal, active_group = int(fields[2]), int(fields[4]), int(fields[5])
+            if terminal <= 0 or active_group <= 0:
+                return None
+            terminals.add((terminal, active_group))
+            if group == active_group:
+                foreground.append((candidate, fields[0]))
+    except (OSError, ValueError, IndexError, UnicodeError):
+        return None
+    if len(terminals) == 1 and len(foreground) == 1 and foreground[0][1] not in (b"T", b"t", b"Z", b"X"):
+        return foreground[0][0]
+    return None
+
+
 def find_agent(root_pid, processes):
     pending = [root_pid]
     visited = set()
@@ -168,7 +192,12 @@ def find_agent(root_pid, processes):
         if len(candidates) == 1:
             return candidates[0]
         if candidates:
-            raise SetupError("Multiple agents share this pane; automatic installation is ambiguous.")
+            active = _foreground_agent(candidates)
+            if active is not None:
+                return active
+            names = ", ".join("%s PID %s" % (candidate[1], candidate[0]) for candidate in candidates)
+            raise SetupError("Multiple agents share this pane (" + names +
+                             "); no unique foreground agent could be confirmed. Automatic installation is ambiguous.")
         pending = next_level
     if failures:
         raise SetupError("Could not inspect all pane processes; no installation target was inferred.")
@@ -279,6 +308,63 @@ def file_snapshot(path):
     return data, hashlib.sha256(data).hexdigest()
 
 
+def _omp_profile_destination(path, agent, profile, environment):
+    """Allow only the named OMP profile's agent link, never arbitrary symlink parents."""
+    if agent != "omp" or not profile:
+        return path, None
+    directory = os.path.dirname(os.path.dirname(path))
+    root = os.path.dirname(os.path.dirname(os.path.dirname(directory)))
+    # Inspect the entire lexical parent chain without following links.
+    current = os.path.sep
+    for part in os.path.dirname(directory).split(os.path.sep)[1:]:
+        current = os.path.join(current, part)
+        try:
+            metadata = os.lstat(current)
+        except FileNotFoundError:
+            return path, None
+        if stat.S_ISLNK(metadata.st_mode):
+            raise SetupError("Automatic installation will not follow a symlink: " + current)
+        if not stat.S_ISDIR(metadata.st_mode):
+            raise SetupError("Installation parent is not a directory: " + current)
+    try:
+        metadata = os.lstat(directory)
+    except FileNotFoundError:
+        return path, None
+    if not stat.S_ISLNK(metadata.st_mode):
+        return path, None
+    link = os.readlink(directory)
+    lexical_destination = os.path.normpath(os.path.join(os.path.dirname(directory), link))
+    destination = os.path.realpath(directory)
+    home = os.path.normpath(environment["HOME"])
+    resolved = os.path.join(destination, "extensions", "delux-agent-status.ts")
+    if len(resolved) > 4096 or any(ord(character) < 32 or ord(character) == 127 for character in resolved):
+        raise SetupError("The profile symlink destination cannot be displayed safely; automatic installation is unavailable.")
+    if (metadata.st_uid != os.getuid() or root == home or
+            os.path.commonpath((home, root)) != home or destination == root or
+            os.path.commonpath((root, destination)) != root):
+        raise SetupError("Profile symlink is outside the permitted OMP configuration root or not owned by this account. "
+                         "Automatic installation is unavailable. Review the destination manually: " + resolved)
+    if destination != lexical_destination:
+        raise SetupError("Profile symlink uses further links or non-canonical traversal; automatic installation is unavailable. "
+                         "Review the resolved destination manually: " + resolved)
+    # The exception is deliberately one hop. Both the shared configuration root
+    # and every existing destination directory must be private to this account.
+    current = root
+    for part in [""] + os.path.relpath(os.path.dirname(resolved), root).split(os.path.sep):
+        if part:
+            current = os.path.join(current, part)
+        try:
+            parent = os.lstat(current)
+        except FileNotFoundError:
+            break
+        if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid() or
+                parent.st_mode & 0o022):
+            raise SetupError("Profile symlink destination must use owned, non-writable-by-others directories without further symlinks: " + current)
+    snapshot = {"path": directory, "target": link, "device": metadata.st_dev,
+                "inode": metadata.st_ino, "changed": metadata.st_ctime_ns}
+    return resolved, snapshot
+
+
 def environment_for_installer(values):
     environment = os.environ.copy()
     for key in ENV_KEYS | {"TMUX", "TMUX_PANE"}:
@@ -330,6 +416,8 @@ def inspect(payloads):
             target["id"] += ":%s:%s" % (pid, started)
             path, profile, installer_env = target_path(agent, argv, env, cwd)
             target["profile"] = profile
+            requested_path = path
+            path, profile_link = _omp_profile_destination(path, agent, profile, installer_env)
             data, digest = file_snapshot(path)
             files = [path]
             action = "install"
@@ -382,11 +470,17 @@ def inspect(payloads):
             elif native is True and data is None and agent in ("omp", "codex"):
                 action = None
                 target.update(state="native", detail="This tmux server supports native reporting and this agent emits it. No current status observed; an adapter is not required for native reporting.")
+            if profile_link:
+                target["detail"] += (" Profile directory is a symlink: " + profile_link["path"] +
+                                     " → " + os.path.dirname(os.path.dirname(path)) +
+                                     ". Confirm the resolved reporter file below; other profiles sharing this directory are affected. "
+                                     "The symlink itself will not be changed.")
             target["files"] = files
             target["action"] = action
             if action:
                 snapshot = {"identity": identity, "pid": pid, "started": started, "agent": agent,
-                            "profile": profile, "path": path, "digest": digest, "files": files,
+                            "profile": profile, "path": path, "requestedPath": requested_path,
+                            "profileLink": profile_link, "digest": digest, "files": files,
                             "installer": installer, "environment": installer_env,
                             "payload": hashlib.sha256((adapter or "").encode()).hexdigest()}
                 target["token"] = base64.urlsafe_b64encode(json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()).decode()
@@ -480,9 +574,13 @@ def install(payloads, token):
         if not any(target["id"] == match["id"] and target["state"] in ("installed", "reporting") for target in verified["targets"]):
             raise SetupError("Hook installation was not confirmed. Inspect before any retry; the command may have changed files.")
     else:
+        path, profile_link = _omp_profile_destination(
+            snapshot["requestedPath"], snapshot["agent"], snapshot["profile"], snapshot["environment"])
+        if path != snapshot["path"] or profile_link != snapshot["profileLink"]:
+            raise SetupError("Profile symlink changed after confirmation; inspect again before installing.")
         adapter = payloads["pi" if snapshot["agent"] in ("omp", "pi") else snapshot["agent"]]
         install_adapter(snapshot["path"], adapter.encode(), snapshot["digest"])
-    detail = "Installed. Restart/resume the agent at a safe point; already-open questions are not replayed. Reporting is confirmed only when an actual status arrives."
+    detail = "Installed. Restart/resume the agent at a safe point to load the reporter; already-open questions are not replayed. Installation alone is not proof of reporting: look for an agent status or a verified live reporter connection."
     if snapshot["agent"] == "codex":
         detail += " Codex hooks also require /hooks trust."
     return {"version": 1, "status": "installed", "files": match["files"], "detail": detail}
