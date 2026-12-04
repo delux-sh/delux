@@ -96,6 +96,89 @@ class ReportingSetupTests(unittest.TestCase):
         self.assertIsNone(target["action"])
         self.assertEqual(target["files"], [])
 
+    def _job_stat(self, pid, state, group, foreground, started="100", terminal=123):
+        return (f"{pid} (omp worker) {state} 10 {group} 10 {terminal} {foreground} " +
+                "0 " * 13 + started + "\n").encode()
+
+    def test_stopped_sibling_does_not_hide_foreground_agent(self):
+        processes = {10: (1, "sh"), 20: (10, "omp"), 30: (10, "omp"), 40: (30, "omp")}
+        stats = {"/proc/20/stat": self._job_stat(20, "T", 20, 30),
+                 "/proc/30/stat": self._job_stat(30, "S", 30, 30)}
+        with patch.object(setup.sys, "platform", "linux"), \
+                patch.object(setup, "process_data", side_effect=self.process), \
+                patch.object(setup, "read_limited", side_effect=stats.__getitem__):
+            candidate = setup.find_agent(10, processes)
+        self.assertEqual(candidate[0], 30)
+        self.assertEqual(candidate[4], self.started)
+
+    def test_ambiguous_foreground_evidence_never_selects_an_agent(self):
+        processes = {10: (1, "sh"), 20: (10, "omp"), 30: (10, "omp")}
+        cases = {
+            "two foreground agents": (self._job_stat(20, "S", 30, 30), self._job_stat(30, "S", 30, 30)),
+            "no foreground agent": (self._job_stat(20, "S", 20, 10), self._job_stat(30, "S", 30, 10)),
+            "foreground changed": (self._job_stat(20, "S", 20, 20), self._job_stat(30, "S", 30, 30)),
+            "process replaced": (self._job_stat(20, "T", 20, 30), self._job_stat(30, "S", 30, 30, started="101")),
+            "no terminal": (self._job_stat(20, "T", 20, 30), self._job_stat(30, "S", 30, -1, terminal=0)),
+            "stopped foreground": (self._job_stat(20, "S", 20, 30), self._job_stat(30, "T", 30, 30)),
+            "malformed identity": (b"gone", self._job_stat(30, "S", 30, 30)),
+        }
+        for name, values in cases.items():
+            stats = dict(zip(("/proc/20/stat", "/proc/30/stat"), values))
+            with self.subTest(name=name), patch.object(setup.sys, "platform", "linux"), \
+                    patch.object(setup, "process_data", side_effect=self.process), \
+                    patch.object(setup, "read_limited", side_effect=stats.__getitem__):
+                with self.assertRaisesRegex(setup.SetupError, "no unique foreground agent"):
+                    setup.find_agent(10, processes)
+
+    def test_unreadable_sibling_never_becomes_unique_agent_evidence(self):
+        processes = {10: (1, "sh"), 20: (10, "omp"), 30: (10, "omp")}
+
+        def process(pid):
+            if pid == 30:
+                raise OSError("Process metadata unavailable")
+            return self.process(pid)
+
+        with patch.object(setup, "process_data", side_effect=process):
+            with self.assertRaisesRegex(setup.SetupError, "Could not inspect all pane processes"):
+                setup.find_agent(10, processes)
+
+    def test_wide_process_tree_does_not_exceed_inspection_limit_or_select_partial_candidate(self):
+        processes = {10: (1, "sh"), **{pid: (10, "omp") for pid in range(20, 620)}}
+        with patch.object(setup, "process_data", side_effect=self.process) as process:
+            with self.assertRaisesRegex(setup.SetupError, "process limit reached"):
+                setup.find_agent(10, processes)
+        self.assertEqual(process.call_count, 512)
+
+    def test_foreground_profile_change_invalidates_installation_confirmation(self):
+        active = 20
+
+        def command(args, env=None):
+            if args[:2] == ["ps", "-eo"]:
+                return "10 1 sh\n20 10 omp\n30 10 omp\n"
+            return self.command(args, env)
+
+        def process(pid):
+            argv, environment, started, cwd = self.process(pid)
+            if pid == 30:
+                environment["OMP_PROFILE"] = "other"
+            return argv, environment, started, cwd
+
+        def stat_data(path):
+            pid = int(path.split("/")[2])
+            return self._job_stat(pid, "S" if pid == active else "T", pid, active)
+
+        with patch.object(setup.sys, "platform", "linux"), \
+                patch.object(setup, "run", side_effect=command), \
+                patch.object(setup, "process_data", side_effect=process), \
+                patch.object(setup, "read_limited", side_effect=stat_data):
+            target = setup.inspect(PAYLOADS)["targets"][0]
+            self.assertEqual(target["profile"], "work")
+            self.assertEqual(target["action"], "install")
+            active = 30
+            with self.assertRaisesRegex(setup.SetupError, "changed since inspection"):
+                setup.install(PAYLOADS, target["token"])
+        self.assertFalse((self.home / ".omp").exists())
+
     def test_process_restart_invalidates_confirmation(self):
         target = self.inspect()["targets"][0]
         self.started = "101"
@@ -147,6 +230,109 @@ class ReportingSetupTests(unittest.TestCase):
         self.assertEqual(target["state"], "conflict")
         self.assertIsNone(target["token"])
         self.assertEqual(list(outside.iterdir()), [])
+
+    def test_owned_profile_symlink_confirms_resolved_shared_file(self):
+        shared = self.home / ".omp/agent"
+        shared.mkdir(parents=True)
+        profile = self.path.parent.parent
+        profile.parent.mkdir(parents=True)
+        profile.symlink_to("../../agent", target_is_directory=True)
+        target = self.inspect()["targets"][0]
+        resolved = shared / "extensions/delux-agent-status.ts"
+        self.assertEqual(target["files"], [str(resolved)])
+        self.assertIn("other profiles sharing this directory", target["detail"])
+        self.assertFalse(resolved.exists())
+        self.install(target["token"])
+        self.assertEqual(resolved.read_text(), PAYLOAD)
+        self.assertTrue(profile.is_symlink())
+
+    def test_profile_symlink_cannot_escape_root_or_chain(self):
+        profile = self.path.parent.parent
+        profile.parent.mkdir(parents=True)
+        outside = self.home / "outside"
+        outside.mkdir()
+        chained = self.home / ".omp/shared"
+        chained.symlink_to(outside, target_is_directory=True)
+        for destination in (outside, chained, self.home / ".omp"):
+            with self.subTest(destination=destination):
+                profile.symlink_to(destination, target_is_directory=True)
+                target = self.inspect()["targets"][0]
+                self.assertEqual(target["state"], "conflict")
+                self.assertIsNone(target["token"])
+                profile.unlink()
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_profile_symlink_retarget_invalidates_confirmation(self):
+        profile = self.path.parent.parent
+        profile.parent.mkdir(parents=True)
+        first = self.home / ".omp/first"
+        second = self.home / ".omp/second"
+        first.mkdir()
+        second.mkdir()
+        profile.symlink_to(first, target_is_directory=True)
+        token = self.inspect()["targets"][0]["token"]
+        profile.unlink()
+        profile.symlink_to(second, target_is_directory=True)
+        with self.assertRaisesRegex(setup.SetupError, "changed since inspection"):
+            self.install(token)
+        self.assertEqual(list(first.iterdir()), [])
+        self.assertEqual(list(second.iterdir()), [])
+
+    def test_profile_symlink_retarget_after_reinspection_is_refused(self):
+        profile = self.path.parent.parent
+        profile.parent.mkdir(parents=True)
+        first = self.home / ".omp/first"
+        second = self.home / ".omp/second"
+        first.mkdir()
+        second.mkdir()
+        profile.symlink_to(first, target_is_directory=True)
+        report = self.inspect()
+        profile.unlink()
+        profile.symlink_to(second, target_is_directory=True)
+        with patch.object(setup, "inspect", return_value=report):
+            with self.assertRaisesRegex(setup.SetupError, "symlink changed after confirmation"):
+                setup.install(PAYLOADS, report["targets"][0]["token"])
+        self.assertEqual(list(first.iterdir()), [])
+        self.assertEqual(list(second.iterdir()), [])
+
+    def test_profile_symlink_rejects_shared_writable_destination(self):
+        shared = self.home / ".omp/agent"
+        shared.mkdir(parents=True)
+        shared.chmod(0o777)
+        profile = self.path.parent.parent
+        profile.parent.mkdir(parents=True)
+        profile.symlink_to(shared, target_is_directory=True)
+        target = self.inspect()["targets"][0]
+        self.assertEqual(target["state"], "conflict")
+        self.assertIsNone(target["token"])
+        self.assertEqual(list(shared.iterdir()), [])
+
+    def test_profile_symlink_does_not_allow_symlink_reporter(self):
+        shared = self.home / ".omp/agent/extensions"
+        shared.mkdir(parents=True)
+        original = self.home / "original"
+        original.write_text(PAYLOAD)
+        (shared / self.path.name).symlink_to(original)
+        profile = self.path.parent.parent
+        profile.parent.mkdir(parents=True)
+        profile.symlink_to(shared.parent, target_is_directory=True)
+        target = self.inspect()["targets"][0]
+        self.assertEqual(target["state"], "conflict")
+        self.assertIsNone(target["token"])
+        self.assertEqual(original.read_text(), PAYLOAD)
+
+    def test_profile_symlink_parent_traversal_cannot_hide_an_external_link(self):
+        profile = self.path.parent.parent
+        profile.parent.mkdir(parents=True)
+        outside = self.home / "outside"
+        (outside / "nested").mkdir(parents=True)
+        (profile.parent / "redirect").symlink_to(outside / "nested", target_is_directory=True)
+        profile.symlink_to("redirect/../agent", target_is_directory=True)
+        target = self.inspect()["targets"][0]
+        self.assertEqual(target["state"], "conflict")
+        self.assertIsNone(target["token"])
+        self.assertIn(str(outside / "agent/extensions/delux-agent-status.ts"), target["detail"])
+        self.assertFalse((outside / "agent").exists())
 
     def test_hardlinked_reporter_is_refused(self):
         self.path.parent.mkdir(parents=True)

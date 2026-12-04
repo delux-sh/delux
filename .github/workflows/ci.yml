@@ -45,13 +45,14 @@ jobs:
         run: python3 -m unittest discover -s adapters -p test_workspaces.py
       - name: Test OMP workspace recorder
         run: bun test adapters/pi/delux-workspaces.test.ts
-      - name: Test Attention bridge and native reporter
+      - name: Test Attention bridge, reporters and installation
         run: |
           test_home=$(mktemp -d)
           trap 'rm -rf "$test_home"' EXIT
           export HOME="$test_home" OMP_DAEMON_DIR="$test_home/daemon"
           unset TMUX TMUX_PANE
           python3 -m unittest discover -s adapters -p test_attention.py
+          python3 -m unittest discover -s adapters -p test_reporting_setup.py
           bun test adapters/pi/delux-agent-status.test.ts
 
   msrv:

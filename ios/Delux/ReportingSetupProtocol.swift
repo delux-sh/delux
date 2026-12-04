@@ -26,7 +26,7 @@ struct ReportingTarget: Decodable, Equatable, Identifiable {
             case .reporting: return "Reporting confirmed"
             case .native: return "Native status available · reporting not confirmed"
             case .missing: return "Reporter missing"
-            case .installed: return "Installed · reporting not confirmed"
+            case .installed: return "Installed · no tmux status observed"
             case .outdated: return "Reporter update available"
             case .conflict: return "Conflicting configuration"
             case .unknown: return "Reporter unknown"

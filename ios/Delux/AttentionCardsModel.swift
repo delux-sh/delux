@@ -31,8 +31,8 @@ final class AttentionCardsModel {
 
     @ObservationIgnored private var computers: [Computer] = []
     @ObservationIgnored private var inventory: [UUID: ComputerState] = [:]
-    @ObservationIgnored private var snapshots: [UUID: AttentionSnapshot] = [:]
-    @ObservationIgnored private var observed: [UUID: Date] = [:]
+    private var snapshots: [UUID: AttentionSnapshot] = [:]
+    private var observed: [UUID: Date] = [:]
     @ObservationIgnored private var requested: [UUID: Date] = [:]
     private var sources: [String: AttentionCardSource] = [:]
     @ObservationIgnored private var tasks: [UUID: Task<Void, Never>] = [:]
@@ -73,6 +73,15 @@ final class AttentionCardsModel {
         self.computers = computers
         inventory = states
         self.isOnline = isOnline
+        // Losing inventory invalidates live proof, even when the endpoint comes
+        // back with the same session lifetime. Keep only its cached card context.
+        for computer in computers {
+            if case .loaded = states[computer.id]?.phase { continue }
+            tasks.removeValue(forKey: computer.id)?.cancel()
+            generations[computer.id] = nil
+            requested[computer.id] = nil
+            observed[computer.id] = nil
+        }
         if !isOnline { stopWork() }
         rebuild()
         guard active, isOnline else { return }
@@ -95,6 +104,22 @@ final class AttentionCardsModel {
 
     func source(_ id: String) -> AttentionCardSource? { sources[id] }
 
+    func reporterConnection(for session: RemoteSession, on computerID: UUID,
+                            now: Date = Date()) -> ReporterConnection? {
+        guard active, isOnline, let state = inventory[computerID], case .loaded = state.phase,
+              state.sessions.contains(where: { $0.hasSameLifetime(as: session) }),
+              let date = observed[computerID], now.timeIntervalSince(date) >= 0,
+              now.timeIntervalSince(date) <= Self.freshness else { return nil }
+        return snapshots[computerID]?.reporterConnection(for: session)
+    }
+
+    func unverifiedCount(on computerID: UUID, now: Date = Date()) -> Int {
+        guard isOnline, let state = inventory[computerID], case .loaded = state.phase else { return 0 }
+        return state.sessions.reduce(0) {
+            $0 + ($1.status == nil && reporterConnection(for: $1, on: computerID, now: now) == nil ? 1 : 0)
+        }
+    }
+
     func refreshAll() async {
         guard active, isOnline else { return }
         for computer in computers { refresh(computer) }
@@ -104,7 +129,9 @@ final class AttentionCardsModel {
 
     private func refresh(_ computer: Computer) {
         let id = computer.id
-        guard tasks[id] == nil, case .loaded = inventory[id]?.phase else { return }
+        guard active, isOnline, tasks[id] == nil, case .loaded = inventory[id]?.phase else { return }
+        let prefix = id.uuidString + "/"
+        guard !responses.keys.contains(where: { $0.hasPrefix(prefix) }) else { return }
         let generation = UUID()
         generations[id] = generation
         requested[id] = inventory[id]?.lastRefresh
@@ -122,26 +149,34 @@ final class AttentionCardsModel {
             self.tasks[id] = nil
             self.generations[id] = nil
             self.isLoading = !self.tasks.isEmpty
-            switch result {
-            case .success(let snapshot):
-                self.snapshots[id] = snapshot
-                self.observed[id] = Date()
-                self.details[id] = snapshot.detail
-                // Only a fresh authoritative snapshot can make an uncertain request answerable again.
-                for interaction in snapshot.interactions {
-                    self.uncertain[self.cardID(computer, interaction)] = nil
-                }
-                let live = Set(snapshot.interactions.map { self.cardID(computer, $0) })
-                self.acknowledged = self.acknowledged.filter { !$0.hasPrefix(id.uuidString + "/") || live.contains($0) }
-            case .failure(let error):
-                self.observed[id] = nil
-                self.details[id] = error.localizedDescription
-            }
-            self.rebuild()
+            self.receiveSnapshot(result, from: computer, at: Date())
             for card in self.activeCards where self.visible.contains(card.id) && self.sources[card.id]?.computer.id == id {
                 self.loadPreview(card)
             }
         }
+    }
+
+    /// Applies an endpoint-checked response; cached connections are never proof after a failed refresh.
+    func receiveSnapshot(_ result: Result<AttentionSnapshot, Error>, from computer: Computer, at date: Date) {
+        guard active, isOnline, sameEndpoint(computer),
+              case .loaded = inventory[computer.id]?.phase else { return }
+        let id = computer.id
+        switch result {
+        case .success(let snapshot):
+            snapshots[id] = snapshot
+            observed[id] = date
+            details[id] = snapshot.detail
+            // Only a fresh authoritative snapshot can make an uncertain request answerable again.
+            for interaction in snapshot.interactions {
+                uncertain[cardID(computer, interaction)] = nil
+            }
+            let live = Set(snapshot.interactions.map { cardID(computer, $0) })
+            acknowledged = acknowledged.filter { !$0.hasPrefix(id.uuidString + "/") || live.contains($0) }
+        case .failure(let error):
+            observed[id] = nil
+            details[id] = error.localizedDescription
+        }
+        rebuild(now: date)
     }
 
     func loadPreview(_ card: AttentionCardItem) {
@@ -198,7 +233,8 @@ final class AttentionCardsModel {
             return "This request ended or changed. Open the session for its current state."
         }
         guard sameEndpoint(source.computer), case .loaded = inventory[source.computer.id]?.phase,
-              let date = observed[source.computer.id], now.timeIntervalSince(date) <= Self.freshness else {
+              let date = observed[source.computer.id], now.timeIntervalSince(date) >= 0,
+              now.timeIntervalSince(date) <= Self.freshness else {
             return "This card is no longer fresh. Refresh before sending."
         }
         guard interaction.canRespond else { return "This harness cannot answer this request remotely. Open the session." }
@@ -267,9 +303,13 @@ final class AttentionCardsModel {
             return receipt
         } catch {
             await transport.disconnect()
-            if responses[id] === transport { responses[id] = nil }
-            if !(error is HostKeyError) { uncertain[id] = "Delivery was not confirmed. Check the session before answering again." }
-            rebuild()
+            // A disconnected/replaced operation must not alter a newer response
+            // or snapshot for this card when its old transport finally unwinds.
+            if responses[id] === transport {
+                responses[id] = nil
+                if !(error is HostKeyError) { uncertain[id] = "Delivery was not confirmed. Check the session before answering again." }
+                rebuild()
+            }
             if error is HostKeyError { throw error }
             throw AttentionSendError.uncertain(error.localizedDescription)
         }
@@ -283,7 +323,9 @@ final class AttentionCardsModel {
             guard let state = inventory[computer.id] else { continue }
             let loaded: Bool
             if case .loaded = state.phase { loaded = true } else { loaded = false }
-            let fresh = active && isOnline && loaded && observed[computer.id].map { now.timeIntervalSince($0) <= Self.freshness } == true
+            let fresh = active && isOnline && loaded && observed[computer.id].map {
+                now.timeIntervalSince($0) >= 0 && now.timeIntervalSince($0) <= Self.freshness
+            } == true
             var represented = Set<SessionLifetime>()
             for interaction in snapshots[computer.id]?.interactions ?? [] {
                 guard let session = state.sessions.first(where: interaction.matches) else { continue }
@@ -310,7 +352,8 @@ final class AttentionCardsModel {
                 next[id] = AttentionCardSource(computer: computer, session: session, interaction: interaction, card: card)
                 cards.append(card)
             }
-            for session in state.sessions where (session.status == .waiting || session.status == .error) && !represented.contains(session.lifetime) {
+            for session in state.sessions where session.status == .error ||
+                (session.status == .waiting && !represented.contains(session.lifetime)) {
                 let key = previewKey(computer, session)
                 currentPreviewKeys.insert(key)
                 let id = key + "/\(session.status?.rawValue ?? "unknown")"
@@ -319,7 +362,7 @@ final class AttentionCardsModel {
                     title: session.status == .error ? "The agent reported an error" : "This session needs your attention",
                     context: nil, terminalPreview: previews[key], updatedAt: previewDates[key],
                     statusDetail: !loaded || !isOnline ? "Cached context — computer unavailable" :
-                        (previewErrors[key] ?? "Status only. Open the session to answer. Interactive cards require compatible harness APIs; installing a reporter alone does not enable replies."),
+                        (previewErrors[key] ?? "Open the session to read and answer this request."),
                     canRespond: false)
                 next[id] = AttentionCardSource(computer: computer, session: session, interaction: nil, card: card)
                 cards.append(card)
@@ -349,7 +392,8 @@ final class AttentionCardsModel {
     }
 
     private func cardID(_ computer: Computer, _ interaction: AttentionInteraction) -> String {
-        computer.id.uuidString + "/" + interaction.requestKey
+        let lifetime = "\(interaction.serverPID)/\(interaction.serverStarted)/\(interaction.sessionID)/\(interaction.sessionCreated)/\(interaction.paneID)"
+        return computer.id.uuidString + "/" + lifetime + "/" + interaction.requestKey
     }
 
     private func previewKey(_ computer: Computer, _ session: RemoteSession, paneID: String? = nil) -> String {
@@ -374,7 +418,7 @@ final class AttentionCardsModel {
             previewTasks.removeValue(forKey: key)?.cancel()
             previewGenerations[key] = nil
         }
-        for key in Array(previews.keys) where key.hasPrefix(prefix) {
+        for key in Set(previews.keys).union(previewDates.keys).union(previewErrors.keys) where key.hasPrefix(prefix) {
             previews[key] = nil; previewDates[key] = nil; previewErrors[key] = nil
         }
         for key in Array(responses.keys) where key.hasPrefix(prefix) {

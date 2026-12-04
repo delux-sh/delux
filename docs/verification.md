@@ -1,5 +1,23 @@
 # Verification record
 
+## iPhone reporter coverage and card usability (December 4, 2026)
+
+Cards put actions before a short terminal excerpt, with full captured output available separately. Coverage distinguishes a fresh authenticated reporter from an installed file or an unverified session. Explicit idle activity is required for an Idle label; legacy reporters remain activity-unknown. Optional computer naming is labeled consistently.
+
+PR review fixed reporter activity leaking across harness sessions, malformed native snapshots hiding otherwise-live coverage, incomplete process scans authorizing installer proposals, and a test API unsupported by pinned Bun. Client fixes invalidate proof across inventory failures/reconnects, bind native-card state to the tmux lifetime and pane, preserve session errors alongside questions, reject future timestamps, and prevent canceled or pre-delivery refreshes from clearing response uncertainty.
+
+Final focused verification after code review:
+
+- Python Attention collector: 38 passed; reporting installer: 28 passed, with private HOME/daemon directories.
+- Native reporter: 14 passed with the CI-pinned Bun 1.3.14.
+- Rust reporting callers: 12 passed; extension installers: 9 passed.
+- Actionlint passed for the changed CI workflows. CI now runs installer regressions and triggers iOS checks when its bundled installer changes.
+- Simulator: 58 tests passed across Attention protocol, coverage, cards, presentation, forms, accessibility, review modes, reporting setup, AppModel and SSH routes. The normal Metal-enabled build succeeded.
+
+Live D3vbox verification before PR integration used a temporary real OMP 19.4.2 session: without sending a prompt, Attention and Browse showed **Idle · reporter connected**; exiting only that temporary agent changed its still-existing tmux session to unverified. The temporary session was then removed. The reviewed build was subsequently installed and visually checked in DeluxReviewDemo against the saved D3vbox connection: Coverage showed the two remaining unverified sessions and explicit unsupported-native-API guidance, without claiming all-clear.
+
+This establishes installed-OMP reporting and live coverage, not upstream native reply support. Remote forms and suggested replies still require the separate unreleased OMP APIs described below. The two remaining user agents were not restarted: omarchy-mobile had an active background recovery job and vox-webrtc an unanswered Ask. This review did not send input to either session or upgrade the shared local OMP daemon.
+
 ## CLI 0.4.1 release preparation (December 3, 2026)
 
 The patch release includes the merged persistent-display-name fix from PR #26. `cargo clippy --all-targets --locked -- -D warnings` passed after updating the package and lockfile to 0.4.1.

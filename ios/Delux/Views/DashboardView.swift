@@ -229,16 +229,42 @@ struct DashboardView: View {
             VStack(alignment: .leading, spacing: Spacing.md) {
                 ForEach(model.attention.coverage) { coverage in
                     VStack(alignment: .leading, spacing: Spacing.xs) {
-                        Text(coverage.computer.name)
-                        Text(coverageDetail(coverage))
-                            .foregroundStyle(.secondary)
-                        if let detail = model.attentionCards.details[coverage.id], !detail.isEmpty {
-                            Text(detail)
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
+                        Text(coverage.computer.name).fontWeight(.semibold)
+                        Text(coverageDetail(coverage)).foregroundStyle(.secondary)
+                        if coverage.availability == .checked {
+                            ForEach(model.state(coverage.id).sessions, id: \.lifetime) { session in
+                                if session.status == nil {
+                                    let connection = model.attentionCards.reporterConnection(for: session, on: coverage.id)
+                                    Button {
+                                        model.open(session, on: coverage.computer)
+                                    } label: {
+                                        HStack {
+                                            Text(session.name)
+                                            Spacer()
+                                            Text(connection?.label ?? "Unverified").foregroundStyle(.secondary)
+                                            Image(systemName: "arrow.up.right")
+                                        }
+                                        .frame(minHeight: 44)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .accessibilityLabel("\(session.name), \(connection?.label ?? "no status or verified reporter"). Open session.")
+                                    .accessibilityIdentifier(AccessibilityID.attentionCoverage + ".session." + coverage.id.uuidString + "." + session.id)
+                                }
+                            }
+                            if let detail = model.attentionCards.details[coverage.id], !detail.isEmpty {
+                                Text(interactionCoverageDetail(detail))
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        } else if coverage.availability == .unavailable {
+                            Button("Reconnect in Browse") { mode = .browse }
                         }
                     }
                     .accessibilityIdentifier(AccessibilityID.attentionCoverage + "." + coverage.id.uuidString)
+                }
+                if unverifiedCount > 0 {
+                    Text("Unverified means neither an agent status nor a live reporter was observed. It does not prove a reporter is missing; shells may not need one. Inspect reporting setup before installing or restarting.")
+                        .foregroundStyle(.secondary)
                 }
                 Button("Set up reporting") { showingReportingSetup = true }
                     .accessibilityIdentifier(AccessibilityID.reportingSetup)
@@ -247,14 +273,9 @@ struct DashboardView: View {
             }
             .padding(.top, Spacing.sm)
         } label: {
-            VStack(alignment: .leading, spacing: Spacing.xs) {
-                Text("Coverage · \(model.attention.coverage.filter { $0.availability == .checked }.count)/\(model.computers.count) computers checked")
-                if model.attention.unreportedCount > 0 {
-                    Text("\(model.attention.unreportedCount) sessions without reported status")
-                }
-            }
-            .foregroundStyle(.secondary)
-            .accessibilityIdentifier(AccessibilityID.attentionCoverage + ".details")
+            Text("Coverage · \(model.attention.coverage.reduce(0) { $0 + ($1.availability == .checked ? 1 : 0) })/\(model.computers.count) checked · \(unverifiedCount) unverified")
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier(AccessibilityID.attentionCoverage + ".details")
         }
         .font(.caption)
         .padding(.horizontal, Spacing.xs)
@@ -320,12 +341,36 @@ struct DashboardView: View {
         await model.attentionCards.refreshAll()
     }
 
+    private var unverifiedCount: Int {
+        model.attention.coverage.reduce(0) {
+            $0 + ($1.availability == .checked ? model.attentionCards.unverifiedCount(on: $1.id) : 0)
+        }
+    }
+
     private func coverageDetail(_ coverage: ComputerCoverage) -> String {
         switch coverage.availability {
-        case .checking: return "Checking"
-        case .unavailable: return "Unavailable"
-        case .checked: return "\(coverage.unreportedCount) sessions without reported status"
+        case .checking: return "Checking computer; coverage is not current yet."
+        case .unavailable: return "Computer unavailable; current session status and interactive replies could not be checked."
+        case .checked:
+            if model.state(coverage.id).sessions.isEmpty { return "No tmux sessions." }
+            let unverified = model.attentionCards.unverifiedCount(on: coverage.id)
+            return unverified == 0
+                ? "All sessions have an agent status or a live reporter. Interactive replies are a separate capability."
+                : "\(unverified) sessions still need a reporting check."
         }
+    }
+
+    private func interactionCoverageDetail(_ detail: String) -> String {
+        detail
+            .replacingOccurrences(
+                of: "No private attention endpoint directory is available.",
+                with: "Interactive replies unavailable: no agent has published an interaction connection. This does not establish whether a status reporter is installed. Check reporting setup; open sessions to answer in the meantime.")
+            .replacingOccurrences(
+                of: "No private attention endpoints are published. Install the adapter and use a host with native attention support.",
+                with: "Interactive replies unavailable: no agent has published an interaction connection. Check reporting setup and agent API support; a reporter update alone may not enable replies.")
+            .replacingOccurrences(
+                of: "This host does not expose the native attention APIs and current session identity.",
+                with: "Interactive replies unsupported by this agent's APIs. Status reporting can still work. Open the session to answer; updating only the reporter cannot add these APIs.")
     }
 }
 
@@ -473,7 +518,8 @@ private struct ComputerSection: View {
             Button {
                 model.open(session, on: computer)
             } label: {
-                SessionRow(session: session, isCurrent: isOnline && state.phase == .loaded)
+                SessionRow(session: session, isCurrent: isOnline && state.phase == .loaded,
+                           reporterConnection: model.attentionCards.reporterConnection(for: session, on: computer.id))
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier(AccessibilityID.sessionRow(computer: computer.id, session: session.id) + ".\(session.serverPID).\(session.serverStarted).\(session.created)")
@@ -493,6 +539,7 @@ private struct ComputerSection: View {
 private struct SessionRow: View {
     let session: RemoteSession
     var isCurrent = true
+    var reporterConnection: ReporterConnection?
 
     var body: some View {
         HStack(spacing: Spacing.md) {
@@ -524,7 +571,7 @@ private struct SessionRow: View {
 
     private var detail: String {
         let windows = session.windows == 1 ? "1 window" : "\(session.windows) windows"
-        let status = StatusStyle.label(session.status)
+        let status = session.status == nil ? (reporterConnection?.label ?? "reporting unverified") : StatusStyle.label(session.status)
         return "\(isCurrent ? status : "Last snapshot: " + status) · \(windows)"
     }
 }

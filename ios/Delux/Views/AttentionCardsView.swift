@@ -129,11 +129,11 @@ enum AttentionCardsAvailability: Equatable {
 /// Inbox of attention cards: blocking prompts first, then errors, then OMP
 /// suggestions, then cards the user set aside for later.
 ///
-/// Gestures live on each card's header and footer only, so the inner terminal
-/// preview scrolls freely: swipe right → `onReview(card, nil)` (or `onOpen` when
-/// the card has no review), swipe left → `onReview(card, alternative.id)` only
-/// when the card names an alternative, swipe up → `onSnooze`. Every gesture has
-/// a visible button twin.
+/// Each card is a swipe surface: swipe right → `onReview(card, nil)` (or `onOpen`
+/// when the card has no review), swipe left → `onReview(card, alternative.id)`
+/// only when the card names an alternative, swipe up → `onSnooze`. Every gesture
+/// has a visible button twin. The inline output is static text, so nothing inside
+/// a card scrolls; the full capture opens in its own sheet.
 struct AttentionCardsView<Header: View>: View {
     let active: [AttentionCardItem]
     let later: [AttentionCardItem]
@@ -379,32 +379,42 @@ private struct AttentionCard: View {
     let onReview: (String?) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var previewExpanded = false
+    @State private var showingTerminal = false
     @State private var dragAxis: Axis?
     @State private var dragOffset: CGSize = .zero
 
     private static let horizontalThreshold: CGFloat = 88
     private static let verticalThreshold: CGFloat = 72
+    /// The smallest comfortable tap target; every control on a card is at least this tall.
+    private static let minimumControlHeight: CGFloat = 44
+    /// Pane lines shown inline; the whole capture waits behind “Show Terminal”.
+    private static let recentLineLimit = 8
+    /// Caps the inline excerpt at eight 80-column rows so one long line cannot stretch the card.
+    private static let recentCharacterLimit = 640
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            cardHeader
-                .padding(Spacing.lg)
-                .contentShape(Rectangle())
-                .gesture(swipe)
-            if let preview = card.terminalPreview, !preview.isEmpty {
-                AttentionTerminalPreview(text: preview, expanded: $previewExpanded,
-                                         identifier: AccessibilityID.cardPreview(card.id))
+        VStack(alignment: .leading, spacing: Spacing.md) {
+            VStack(alignment: .leading, spacing: Spacing.md) {
+                cardHeader
+                actions
             }
-            cardFooter
-                .padding(Spacing.lg)
-                .contentShape(Rectangle())
-                .gesture(swipe)
+            .contentShape(Rectangle())
+            .gesture(swipe)
+            if let preview = card.terminalPreview, !preview.isEmpty {
+                recentOutput(preview)
+            }
         }
+        .padding(Spacing.lg)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(.secondarySystemGroupedBackground),
                     in: RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
         .offset(dragOffset)
         .background { swipeHints }
+        .sheet(isPresented: $showingTerminal) {
+            if let preview = card.terminalPreview {
+                TerminalDetailSheet(card: card, text: preview)
+            }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(AccessibilityID.card(card.id))
     }
@@ -417,25 +427,15 @@ private struct AttentionCard: View {
                 Label(card.kind.label, systemImage: card.kind.symbol)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(card.kind.tint)
-                freshness
                 Spacer(minLength: Spacing.sm)
-                if card.hasReview {
-                    Button {
-                        onOpen()
-                    } label: {
-                        Label("Open", systemImage: "terminal")
-                            .font(.caption)
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("Open Session")
-                    .accessibilityIdentifier(AccessibilityID.cardOpen(card.id))
-                }
+                freshness
             }
-            VStack(alignment: .leading, spacing: Spacing.xs) {
+            HStack(alignment: .firstTextBaseline, spacing: Spacing.sm) {
                 Text(card.sessionName)
                     .font(.body.monospaced())
                     .fontWeight(card.kind.blocksSession ? .semibold : .regular)
                     .lineLimit(1)
+                    .layoutPriority(1)
                 Text(card.computerName)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -449,14 +449,14 @@ private struct AttentionCard: View {
                 Text(context)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                    .lineLimit(5)
+                    .lineLimit(4)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
             if let reply = card.suggestedReply {
                 Text("“\(reply)”")
                     .font(.callout)
-                    .lineLimit(4)
+                    .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(Spacing.sm)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -467,6 +467,7 @@ private struct AttentionCard: View {
                 Text(detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -490,48 +491,97 @@ private struct AttentionCard: View {
         }
     }
 
-    // MARK: Footer
+    // MARK: Actions
 
-    private var cardFooter: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: Spacing.sm) {
-                footerButtons
-            }
-            VStack(alignment: .leading, spacing: Spacing.sm) {
-                footerButtons
+    /// Reply or open first, then the quieter choices; every button fills its row
+    /// so the targets stay large however long the labels are.
+    private var actions: some View {
+        VStack(spacing: Spacing.sm) {
+            if card.hasReview {
+                HStack(spacing: Spacing.sm) {
+                    Button { onReview(nil) } label: { actionLabel(card.primaryActionLabel) }
+                        .buttonStyle(.borderedProminent)
+                        .tint(card.kind.blocksSession ? StatusStyle.color(.waiting) : .accentColor)
+                        .accessibilityIdentifier(AccessibilityID.cardReview(card.id))
+                        .accessibilityHint("Shows the exact reply before sending")
+                    if let alternative = card.alternative, card.canRespond {
+                        Button { onReview(alternative.id) } label: { actionLabel(alternative.label) }
+                            .buttonStyle(.bordered)
+                            .accessibilityIdentifier(AccessibilityID.cardAlternative(card.id))
+                            .accessibilityHint("Reviews this choice before sending")
+                    }
+                }
+                HStack(spacing: Spacing.sm) {
+                    laterButton
+                    Button { onOpen() } label: { actionLabel("Open Session") }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier(AccessibilityID.cardOpen(card.id))
+                }
+            } else {
+                HStack(spacing: Spacing.sm) {
+                    Button { onOpen() } label: { actionLabel("Open Session") }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier(AccessibilityID.cardOpen(card.id))
+                    laterButton
+                }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .controlSize(.large)
     }
 
-    @ViewBuilder
-    private var footerButtons: some View {
-        if card.hasReview {
-            Button(card.primaryActionLabel) { onReview(nil) }
-                .buttonStyle(.borderedProminent)
-                .tint(card.kind.blocksSession ? StatusStyle.color(.waiting) : .accentColor)
-                .accessibilityIdentifier(AccessibilityID.cardReview(card.id))
-                .accessibilityHint("Shows the exact reply before sending")
-        } else {
-            Button("Open Session") { onOpen() }
-                .buttonStyle(.borderedProminent)
-                .accessibilityIdentifier(AccessibilityID.cardOpen(card.id))
+    private var laterButton: some View {
+        Button { onSnooze() } label: { actionLabel("Later", symbol: "clock") }
+            .buttonStyle(.bordered)
+            .tint(.secondary)
+            .accessibilityIdentifier(AccessibilityID.cardLater(card.id))
+            .accessibilityHint("Moves this card to Later; restore it from there")
+    }
+
+    private func actionLabel(_ text: String, symbol: String? = nil) -> some View {
+        Group {
+            if let symbol {
+                Label(text, systemImage: symbol)
+            } else {
+                Text(text)
+            }
         }
-        if let alternative = card.alternative, card.canRespond {
-            Button(alternative.label) { onReview(alternative.id) }
-                .buttonStyle(.bordered)
-                .accessibilityIdentifier(AccessibilityID.cardAlternative(card.id))
-                .accessibilityHint("Reviews this choice before sending")
+        .lineLimit(2)
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity)
+    }
+
+    // MARK: Recent output
+
+    /// The last few pane lines, wrapped to the card so nothing needs panning.
+    private func recentOutput(_ preview: String) -> some View {
+        let recent = AttentionTerminalPreview.recentLines(preview, limit: Self.recentLineLimit,
+                                                          maxCharacters: Self.recentCharacterLimit)
+        return VStack(alignment: .leading, spacing: 0) {
+            if !recent.isEmpty {
+                Text(recent)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(Spacing.md)
+                    .background(Color(.tertiarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: Radius.sm, style: .continuous))
+                    .accessibilityLabel("Recent terminal output")
+                    .accessibilityValue(recent)
+                    .accessibilityIdentifier(AccessibilityID.cardPreview(card.id))
+            }
+            Button {
+                showingTerminal = true
+            } label: {
+                Label("Show Terminal", systemImage: "terminal")
+                    .font(.subheadline)
+                    .frame(maxWidth: .infinity, minHeight: Self.minimumControlHeight, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityIdentifier(AccessibilityID.cardTerminal(card.id))
+            .accessibilityHint("Shows everything captured from the terminal")
         }
-        Button {
-            onSnooze()
-        } label: {
-            Label("Later", systemImage: "clock")
-        }
-        .buttonStyle(.bordered)
-        .tint(.secondary)
-        .accessibilityIdentifier(AccessibilityID.cardLater(card.id))
-        .accessibilityHint("Moves this card to Later; restore it from there")
     }
 
     // MARK: Swipe
@@ -632,6 +682,51 @@ private struct AttentionCard: View {
     }
 }
 
+// MARK: - Terminal detail
+
+/// The whole capture, panning both ways, anchored at the newest line. Display only.
+private struct TerminalDetailSheet: View {
+    let card: AttentionCardItem
+    let text: String
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView([.vertical, .horizontal]) {
+                Text(text)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: true, vertical: true)
+                    .padding(Spacing.lg)
+            }
+            .defaultScrollAnchor(.bottomLeading)
+            .accessibilityLabel("Terminal")
+            .accessibilityValue(text)
+            .accessibilityIdentifier(AccessibilityID.cardTerminal(card.id) + ".text")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    VStack(spacing: 0) {
+                        Text(card.sessionName)
+                            .font(.headline.monospaced())
+                            .lineLimit(1)
+                        Text(card.computerName)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                        .accessibilityIdentifier(AccessibilityID.cardTerminal(card.id) + ".done")
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Later row
 
 private struct LaterRow: View {
@@ -667,7 +762,7 @@ private struct LaterRow: View {
             .accessibilityHint("Opens the session")
             Button("Restore") { onRestore() }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .controlSize(.large)
                 .accessibilityIdentifier(AccessibilityID.cardRestore(card.id))
                 .accessibilityHint("Moves this card back to the active list")
         }
@@ -679,9 +774,10 @@ private struct LaterRow: View {
 
 // MARK: - Terminal preview
 
-/// Scrollable, selectable monospaced pane text. Collapsed it takes roughly half
-/// the scroll container; expanded it shows everything it was given. The text is
-/// display only — nothing here sends keystrokes or interprets escape sequences.
+/// Scrollable, selectable monospaced pane text, anchored at the newest line.
+/// Collapsed it takes roughly half the scroll container; expanded it shows
+/// everything it was given. The text is display only — nothing here sends
+/// keystrokes or interprets escape sequences.
 struct AttentionTerminalPreview: View {
     let text: String
     @Binding var expanded: Bool
@@ -694,7 +790,7 @@ struct AttentionTerminalPreview: View {
                     ScrollView(.horizontal) { content }
                 } else {
                     ScrollView([.vertical, .horizontal]) { content }
-                        .defaultScrollAnchor(.bottom)
+                        .defaultScrollAnchor(.bottomLeading)
                         .containerRelativeFrame(.vertical) { length, _ in max(140, length * 0.45) }
                 }
             }
@@ -725,6 +821,28 @@ struct AttentionTerminalPreview: View {
             .padding(Spacing.md)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
+
+    /// The last `limit` lines with trailing spaces and tabs removed and trailing
+    /// blank lines dropped: a pane pads every row to its width, which would
+    /// otherwise force sideways panning. When those lines still exceed
+    /// `maxCharacters`, only their newest characters remain, marked by a leading
+    /// ellipsis, so one very long line cannot stretch a card. Nothing else about
+    /// the text changes.
+    static func recentLines(_ text: String, limit: Int, maxCharacters: Int = .max) -> String {
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map { line -> Substring in
+            var end = line.endIndex
+            while end > line.startIndex {
+                let previous = line.index(before: end)
+                guard line[previous] == " " || line[previous] == "\t" else { break }
+                end = previous
+            }
+            return line[..<end]
+        }
+        while lines.last?.isEmpty == true { lines.removeLast() }
+        let recent = lines.suffix(limit).joined(separator: "\n")
+        guard recent.count > maxCharacters else { return recent }
+        return "…" + recent.suffix(maxCharacters)
+    }
 }
 
 // MARK: - Accessibility identifiers
@@ -745,4 +863,5 @@ extension AccessibilityID {
     static func cardOpen(_ id: String) -> String { card(id) + ".open" }
     static func cardRestore(_ id: String) -> String { card(id) + ".restore" }
     static func cardPreview(_ id: String) -> String { card(id) + ".preview" }
+    static func cardTerminal(_ id: String) -> String { card(id) + ".terminal" }
 }

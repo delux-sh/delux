@@ -2,10 +2,10 @@ name: iOS
 
 on:
   pull_request:
-    paths: ['ios/**', 'adapters/attention.py', 'adapters/pi/delux-agent-status.ts', '.github/workflows/ios.yml']
+    paths: ['ios/**', 'adapters/attention.py', 'adapters/reporting_setup.py', 'adapters/pi/delux-agent-status.ts', '.github/workflows/ios.yml']
   push:
     branches: [main]
-    paths: ['ios/**', 'adapters/attention.py', 'adapters/pi/delux-agent-status.ts', '.github/workflows/ios.yml']
+    paths: ['ios/**', 'adapters/attention.py', 'adapters/reporting_setup.py', 'adapters/pi/delux-agent-status.ts', '.github/workflows/ios.yml']
 
 permissions:
   contents: read

@@ -115,9 +115,11 @@ struct ComputerFormView: View {
 
     private var computerSection: some View {
         Section {
-            TextField("Name", text: $draft.name, prompt: Text("Name (optional)"))
+            TextField("Display name", text: $draft.name, prompt: Text("Display name (optional)"))
+                .accessibilityLabel("Display name (optional)")
                 .accessibilityIdentifier(AccessibilityID.formName)
-            TextField("Hostname", text: $draft.hostname, prompt: Text("Hostname or IP"))
+            TextField("Address", text: $draft.hostname, prompt: Text("Address (hostname or IP, required)"))
+                .accessibilityLabel("Address (required)")
                 .keyboardType(.URL)
                 .textContentType(.URL)
                 .textInputAutocapitalization(.never)
@@ -126,7 +128,8 @@ struct ComputerFormView: View {
             TextField("Port", text: $portText, prompt: Text("22"))
                 .keyboardType(.numberPad)
                 .accessibilityIdentifier(AccessibilityID.formPort)
-            TextField("Username", text: $draft.username, prompt: Text("Username"))
+            TextField("SSH username", text: $draft.username, prompt: Text("SSH username (required)"))
+                .accessibilityLabel("SSH username (required)")
                 .textContentType(.username)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -134,7 +137,7 @@ struct ComputerFormView: View {
         } header: {
             Text("Computer")
         } footer: {
-            Text("Use the address you would type after ssh. Tailscale names and 100.x addresses work while the Tailscale app is connected.")
+            Text("Address and SSH username are required. Display name is optional and defaults to the address. Tailscale names and 100.x addresses work while the Tailscale app is connected.")
         }
     }
 
@@ -322,8 +325,8 @@ struct ComputerFormView: View {
         computer.name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
         if computer.name.isEmpty { computer.name = computer.hostname }
 
-        guard !computer.hostname.isEmpty else { return fail("Enter the hostname.") }
-        guard !computer.hostname.contains(where: \.isWhitespace) else { return fail("The hostname cannot contain spaces.") }
+        guard !computer.hostname.isEmpty else { return fail("Enter the computer's address (hostname or IP). Display name is optional.") }
+        guard !computer.hostname.contains(where: \.isWhitespace) else { return fail("The address cannot contain spaces.") }
         guard let port = Int(portText.trimmingCharacters(in: .whitespaces)), (1...65535).contains(port) else {
             return fail("Enter a port between 1 and 65535.")
         }
@@ -339,7 +342,7 @@ struct ComputerFormView: View {
             }
             computer.lanAddress = SSHAddress(hostname: lanHost, port: lanPort)
         }
-        guard !computer.username.isEmpty else { return fail("Enter the username.") }
+        guard !computer.username.isEmpty else { return fail("Enter the SSH username.") }
 
         var credentialsChanged = false
         switch computer.authentication {
