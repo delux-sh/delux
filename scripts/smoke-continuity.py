@@ -312,7 +312,7 @@ class Journey(groups.Journey):
         self.keys("Escape", "Escape")
 
         self.control(self.viewer, "resize-window", "-t", "picker", "-x", "70", "-y", "14")
-        self.keys("End")
+        self.keys("End", "Up")
         self.wait("compact Browse scrolls to remote gamma", lambda:
                   len(self.screen().splitlines()) == 14 and selected("gamma"))
         require(not any(text.strip() == "Groups" for _, text in self.sidebar_rows()),
@@ -375,6 +375,12 @@ class Journey(groups.Journey):
         self.wait("history collapsed by default", lambda:
                   any("Session history" in row for row in self.sidebar())
                   and not any(name in row for row in self.sidebar()))
+        rows = self.sidebar()
+        history = next(i for i, row in enumerate(rows) if "Session history" in row)
+        require(rows[history - 1] == "+ New session…",
+                "session creation must follow live rows and precede history")
+        require(any(session in rows[history - 2] for session in ("alpha", "beta")),
+                "session creation did not follow the live sessions")
         require(any(work["name"] == name for work in self.continuity()["work"]),
                 "hiding history deleted the observation")
         self.wait("collapsed history inventory settled", self.inventory_settled)
