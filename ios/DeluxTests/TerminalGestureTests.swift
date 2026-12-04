@@ -10,6 +10,7 @@ final class TerminalGestureTests: XCTestCase {
                                     font: UIFont.monospacedSystemFont(ofSize: 13, weight: .regular))
         let recorder = InputRecorder()
         view.terminalDelegate = recorder
+        view.remoteInputEnabled = true
         view.feed(byteArray: ArraySlice("alpha beta gamma\r\n".utf8))
         view.feed(byteArray: ArraySlice(mode.utf8))
         view.layoutIfNeeded()
@@ -26,7 +27,7 @@ final class TerminalGestureTests: XCTestCase {
     func testDownwardSwipeSendsWheelUpRatherThanLeftButtonDrag() {
         let (view, recorder) = terminal()
         let cell = cellSize(view)
-        view.scrollRemote(by: cell.height * 2.25, at: CGPoint(x: cell.width * 2.5, y: cell.height * 3.5))
+        view.scrollRemote(by: cell.height * 12, at: CGPoint(x: cell.width * 2.5, y: cell.height * 3.5))
         XCTAssertEqual(recorder.text, "\u{1b}[<64;3;4M\u{1b}[<64;3;4M")
         XCTAssertFalse(view.selection.active)
     }
@@ -34,7 +35,7 @@ final class TerminalGestureTests: XCTestCase {
     func testUpwardSwipeSendsWheelDownRatherThanLeftButtonDrag() {
         let (view, recorder) = terminal()
         let cell = cellSize(view)
-        view.scrollRemote(by: -cell.height * 2.25, at: CGPoint(x: cell.width * 2.5, y: cell.height * 3.5))
+        view.scrollRemote(by: -cell.height * 12, at: CGPoint(x: cell.width * 2.5, y: cell.height * 3.5))
         XCTAssertEqual(recorder.text, "\u{1b}[<65;3;4M\u{1b}[<65;3;4M")
         XCTAssertFalse(view.selection.active)
     }
@@ -42,12 +43,12 @@ final class TerminalGestureTests: XCTestCase {
     func testSmallMovementsAccumulateAndDirectionCanReverse() {
         let (view, recorder) = terminal()
         let height = cellSize(view).height
-        view.scrollRemote(by: height * 0.6, at: .zero)
+        view.scrollRemote(by: height * 3, at: .zero)
         XCTAssertEqual(recorder.text, "")
-        view.scrollRemote(by: height * 0.6, at: .zero)
+        view.scrollRemote(by: height * 3, at: .zero)
         XCTAssertEqual(recorder.text, "\u{1b}[<64;1;1M")
-        view.scrollRemote(by: -height * 0.6, at: .zero)
-        view.scrollRemote(by: -height * 0.8, at: .zero)
+        view.scrollRemote(by: -height * 3, at: .zero)
+        view.scrollRemote(by: -height * 4, at: .zero)
         XCTAssertEqual(recorder.text, "\u{1b}[<64;1;1M\u{1b}[<65;1;1M")
     }
 
@@ -72,7 +73,7 @@ final class TerminalGestureTests: XCTestCase {
         XCTAssertEqual(view.selection.getSelectedText(), "alpha")
         XCTAssertEqual(recorder.text, "")
         view.selection.selectNone()
-        view.scrollRemote(by: cellSize(view).height * 1.25, at: .zero)
+        view.scrollRemote(by: cellSize(view).height * 6, at: .zero)
         XCTAssertEqual(recorder.text, "\u{1b}[<64;1;1M")
     }
 
@@ -86,14 +87,45 @@ final class TerminalGestureTests: XCTestCase {
     func testLegacyMouseProtocolUsesEncodedWheelButtons() {
         let (view, recorder) = terminal("\u{1b}[?1002h")
         let cell = cellSize(view)
-        view.scrollRemote(by: cell.height * 1.25, at: CGPoint(x: cell.width * 2.5, y: cell.height * 3.5))
+        view.scrollRemote(by: cell.height * 6, at: CGPoint(x: cell.width * 2.5, y: cell.height * 3.5))
         XCTAssertEqual(recorder.text, "\u{1b}[M`#$")
     }
 
     func testPixelMouseProtocolReceivesViewportPixels() {
         let (view, recorder) = terminal("\u{1b}[?1002h\u{1b}[?1016h")
-        view.scrollRemote(by: cellSize(view).height * 1.25, at: CGPoint(x: 25, y: 30))
+        view.scrollRemote(by: cellSize(view).height * 6, at: CGPoint(x: 25, y: 30))
         XCTAssertEqual(recorder.text, "\u{1b}[<64;25;30M")
+    }
+
+    func testDisconnectDropsScrollInputAndPartialDistanceBeforeReconnect() {
+        let (view, recorder) = terminal()
+        let height = cellSize(view).height
+        view.scrollRemote(by: height * 4, at: .zero)
+        view.remoteInputEnabled = false
+        view.scrollRemote(by: height * 100, at: .zero)
+        view.remoteInputEnabled = true
+        view.scrollRemote(by: height * 2, at: .zero)
+        XCTAssertEqual(recorder.text, "")
+        view.scrollRemote(by: height * 4, at: .zero)
+        XCTAssertEqual(recorder.text, "\u{1b}[<64;1;1M")
+    }
+
+    func testMouseModeChangeDropsPartialScrollDistance() {
+        let (view, recorder) = terminal()
+        let height = cellSize(view).height
+        view.scrollRemote(by: height * 4, at: .zero)
+        view.feed(byteArray: ArraySlice("\u{1b}[?1002l\u{1b}[?1002h".utf8))
+        view.scrollRemote(by: height * 2, at: .zero)
+        XCTAssertEqual(recorder.text, "")
+    }
+
+    func testBackgroundingDropsPartialScrollDistance() {
+        let (view, recorder) = terminal()
+        let height = cellSize(view).height
+        view.scrollRemote(by: height * 4, at: .zero)
+        NotificationCenter.default.post(name: UIApplication.willResignActiveNotification, object: nil)
+        view.scrollRemote(by: height * 2, at: .zero)
+        XCTAssertEqual(recorder.text, "")
     }
 }
 

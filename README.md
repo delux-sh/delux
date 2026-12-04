@@ -210,7 +210,7 @@ To always include or ignore computers, create `~/.config/delux/cli.json`:
 
 `ios/` contains a native SwiftUI dashboard and SwiftTerm terminal over Apple's SwiftNIO SSH. In **Browse**, choose a nearby computer and enter its SSH username and password. Verify its host-key fingerprint to see its tmux sessions. You can also enter a hostname or IP address manually. Open a terminal or create a session with a directory and optional command. The app connects directly without a Delux daemon or wallet on the server.
 
-Swipe vertically in the terminal to scroll. Long-press and choose **Select** to select and copy text; swiping does not start a remote mouse selection.
+Swipe vertically in the terminal to scroll; flick to coast and touch to stop. Long-press and choose **Select** to select and copy text. Remote scrolling uses iOS drag and deceleration with speed matched to tmux's default five-line wheel bindings. Remote apps still control their scroll steps, and SSH latency affects when text redraws. Delux does not change your tmux bindings.
 
 The dashboard starts in **Browse** and remembers your Attention/Browse choice. Cards show waiting sessions, errors and, when the harness supports them, native questions and suggested replies. Reply/open and **Later** actions sit above a short, phone-width excerpt of recent output; **Show Terminal** opens the complete captured context separately. Later snoozes that request for 15 minutes. Restore it from Later at any time; a changed request appears independently. **Coverage** names sessions without reported status and unavailable computers; **Browse** retains the full computer/session list.
 
