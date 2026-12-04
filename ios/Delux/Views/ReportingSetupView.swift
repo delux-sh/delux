@@ -11,6 +11,7 @@ struct ReportingSetupView: View {
             List {
                 Section {
                     Text("Review reporting coverage. Changes require confirmation; running sessions stay untouched.")
+                    Text("Status and interactive replies are separate. OMP 19.2.1 lacks the native interaction APIs; interactive replies require unreleased OMP support, not just a reporter update.")
                 }
                 .font(.footnote)
                 ForEach(model.computers) { computer in
@@ -121,7 +122,7 @@ struct ReportingSetupView: View {
             Text(target.state.label).font(.subheadline)
             Text(target.detail).font(.footnote).textSelection(.enabled)
             if target.state == .installed {
-                Text("Restart or resume this agent yourself at a safe point, then check again. Files alone do not confirm reporting.")
+                Text("An idle reporter may not have emitted a tmux status yet. Check Coverage for a live connection before restarting or resuming this agent at a safe point.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             if !target.files.isEmpty {
@@ -170,7 +171,7 @@ private struct ReportingConfirmationView: View {
                     }
                 }
                 Section {
-                    Text("This changes only the listed reporter configuration. The computer rechecks the process, profile and files before writing. Delux does not restart agents, upgrade tmux, or replace your terminal.")
+                    Text("This changes only the listed reporter configuration. For a supported OMP profile symlink, the listed resolved file is shared by every profile pointing there; the link is not changed. The computer rechecks the process, profile, link and files before writing. Delux does not restart agents, upgrade tmux or OMP, or replace your terminal.")
                     Text("Restart or resume the agent at a safe point afterward. Installation is not reporting confirmation. If interrupted, check again before another attempt; Delux never retries an uncertain installation.")
                 }
                 .font(.footnote)

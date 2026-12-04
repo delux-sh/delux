@@ -109,7 +109,7 @@ final class ReportingSetupModel {
         tasks[id] = nil
         switch result {
         case .success(let receipt):
-            states[id]?.message = receipt.detail + "\n\nRestart or resume the agent yourself at a safe point. Delux never restarts it. Installation is not proof of reporting; check again for real status.\n\nFiles: " + receipt.files.joined(separator: "\n")
+            states[id]?.message = receipt.detail + "\n\nDelux does not restart agents. Check Coverage for a live reporter or agent status.\n\nFiles: " + receipt.files.joined(separator: "\n")
         case .failure(let error):
             states[id]?.hostKeyError = error as? HostKeyError
             states[id]?.message = Self.uncertain(error.localizedDescription)
