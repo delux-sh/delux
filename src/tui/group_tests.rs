@@ -196,10 +196,10 @@ fn groups_refresh_unavailable_and_rediscovery_preserve_target_and_never_fabricat
         "offline",
     )));
     assert!(harness.picker.selected_session().is_none());
-    assert!(harness.rendered(120, 30).contains("unavailable"));
+    assert!(harness.rendered(120, 30).contains("Cached"));
     harness.press(&["enter", "x", "f"]);
     assert!(harness.picker.ending.is_none());
-    assert!(harness.picker.state.pins.is_empty());
+    assert!(harness.picker.state.is_pinned("right", "alpha"));
     assert!(harness.launched().is_empty());
     assert_eq!(
         harness.picker.state.groups.group_for("right", "alpha"),
@@ -208,13 +208,13 @@ fn groups_refresh_unavailable_and_rediscovery_preserve_target_and_never_fabricat
     let left = harness.picker.entries[0].worker.clone();
     harness.picker.update(Message::Discovered {
         generation: harness.picker.generation,
-        result: Ok((vec![left], String::new())),
+        result: Ok(discovery(vec![left], String::new())),
     });
-    assert!(harness.rendered(120, 30).contains("unavailable"));
+    assert!(harness.rendered(120, 30).contains("Cached"));
     assert!(harness.picker.activate().is_none());
     harness.picker.update(Message::Discovered {
         generation: harness.picker.generation,
-        result: Ok((vec![right.clone()], String::new())),
+        result: Ok(discovery(vec![right.clone()], String::new())),
     });
     assert!(harness.picker.activate().is_none());
     harness
@@ -225,13 +225,14 @@ fn groups_refresh_unavailable_and_rediscovery_preserve_target_and_never_fabricat
         harness.picker.state.groups.group_for("right", "alpha"),
         Some(id)
     );
-    harness.press(&["/", "Buildbox"]);
-    assert!(!harness.rendered(120, 30).contains("alpha"));
+    harness.press(&["/", "Buildbox", "enter"]);
+    assert!(harness.rendered(120, 30).contains("alpha"));
     harness.press(&["esc"]);
     harness.picker.update(Message::Checked(ready(
         &right,
         vec![session("$9", "alpha")],
     )));
+    harness.picker.show_session("right", "$9");
     assert_eq!(harness.picker.selected_session().unwrap().1.id, "$9");
     harness.press(&["enter"]);
     assert_eq!(harness.launched()[0].worker.key, "right");
@@ -480,6 +481,8 @@ fn groups_pinned_selection_cannot_jump_to_another_live_session_during_outage() {
         .picker
         .update(Message::Checked(ready(&left, vec![session("$8", "alpha")])));
     harness.press(&["enter"]);
+    assert!(harness.launched().is_empty());
+    harness.press(&["g", "enter"]);
     assert_eq!(harness.launched()[0].worker.key, "left");
     assert_eq!(harness.launched()[0].session.as_ref().unwrap().id, "$8");
 }
@@ -769,7 +772,14 @@ fn duplicate_rows_retain_their_section_across_refresh_filter_and_disappearance()
         harness
             .picker
             .update(Message::Checked(ready(&left, vec![])));
-        assert!(harness.picker.current_row().is_none());
+        if kind == RowKind::AttentionSession {
+            assert!(harness.picker.current_row().is_none());
+        } else {
+            assert!(matches!(
+                harness.picker.current_row().unwrap().kind,
+                RowKind::Cached(_, _)
+            ));
+        }
         harness.press(&["enter"]);
         assert!(harness.launched().is_empty());
         assert!(harness.picker.creation.is_none());
@@ -986,7 +996,15 @@ fn computer_create_actions_precede_sessions_hide_during_filter_and_require_ready
         assert!(harness.picker.creation.is_none());
         assert!(harness.picker.input.is_none());
         assert!(harness.launched().is_empty());
-        harness.press(&["G", "enter"]);
+        harness.picker.cursor = harness.picker.rows.iter().position(|row| {
+            row.kind == RowKind::Computer
+                && harness
+                    .picker
+                    .row_entry(*row)
+                    .is_some_and(|entry| entry.worker == target)
+        });
+        harness.picker.remember();
+        harness.press(&["enter"]);
         assert_eq!(harness.picker.input.as_ref().unwrap().key, "target");
         harness.press(&["esc"]);
         harness

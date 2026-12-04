@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
 
 use super::{
     Command, Entry, GroupChange, GroupId, Picker, Row, RowKind, Selection, SessionKey, StateChange,
-    Status, View, Worker,
+    Status, View, WorkSection, Worker,
 };
 use crate::crt::{Screen, Signal};
 use crate::display::display;
@@ -45,6 +45,12 @@ pub(super) enum CreationTarget {
 impl Picker {
     pub(super) fn row_entry(&self, row: Row) -> Option<&Entry> {
         match row.kind {
+            RowKind::Cached(index, _) => {
+                let work = &self.continuity.catalog.work[index];
+                self.entries
+                    .iter()
+                    .find(|entry| work.host.matches(&entry.worker))
+            }
             RowKind::Computer
             | RowKind::ComputerHeading
             | RowKind::CreateSession
@@ -57,6 +63,13 @@ impl Picker {
     }
 
     pub(super) fn session_key(&self, row: Row) -> Option<SessionKey> {
+        if let RowKind::Cached(index, _) = row.kind {
+            let work = &self.continuity.catalog.work[index];
+            return Some(SessionKey {
+                worker: work.host.key.clone(),
+                session: work.name.clone(),
+            });
+        }
         if let RowKind::Unavailable(index) = row.kind {
             return self.unavailable.get(index).cloned();
         }
@@ -68,6 +81,11 @@ impl Picker {
     }
 
     pub(super) fn row_marked(&self, row: Row) -> bool {
+        if matches!(row.kind, RowKind::Cached(_, _)) {
+            return self
+                .session_key(row)
+                .is_some_and(|key| self.marked.contains(&key));
+        }
         if let RowKind::Unavailable(index) = row.kind {
             return self.marked.contains(&self.unavailable[index]);
         }
@@ -136,8 +154,44 @@ impl Picker {
                 }
             }
         }
+        for (index, work) in self.continuity.catalog.work.iter().enumerate() {
+            if !self.work_is_cached(work) {
+                continue;
+            }
+            live.insert((work.host.key.as_str(), work.name.as_str()));
+            let Some(group) = self.state.groups.group_for(&work.host.key, &work.name) else {
+                continue;
+            };
+            if matches(self.group_name(Some(group)))
+                || matches(&work.name)
+                || matches(&work.host.name)
+                || matches(&work.host.key)
+                || work.host.destination.as_deref().is_some_and(matches)
+            {
+                children.entry(group).or_default().push(Row::new(
+                    RowKind::Cached(index, WorkSection::Group(group)),
+                    usize::MAX,
+                    0,
+                ));
+            }
+        }
         self.unavailable.clear();
         for (worker, sessions) in &self.state.groups.memberships {
+            if !self.host_in_scope(
+                &self
+                    .entries
+                    .iter()
+                    .find(|entry| entry.worker.key == *worker)
+                    .map(|entry| entry.worker.clone())
+                    .unwrap_or(crate::workers::Worker {
+                        key: worker.clone(),
+                        name: worker.clone(),
+                        destination: Some(worker.clone()),
+                        online: None,
+                    }),
+            ) {
+                continue;
+            }
             let entry = self
                 .entries
                 .iter()
@@ -482,6 +536,14 @@ impl Picker {
 
     pub(super) fn group_screen(&self, row: Row) -> Option<Screen> {
         let (label, detail, hint) = match row.kind {
+            RowKind::Cached(index, _) => {
+                let work = &self.continuity.catalog.work[index];
+                (
+                    display(&work.name, 160),
+                    format!("{} · Cached observation", display(&work.host.name, 120)),
+                    "i details · w Resume · r refresh. Cached work never authorizes a restart.",
+                )
+            }
             RowKind::CreateSession => (
                 "Create session".into(),
                 display(&self.entries[row.entry].worker.name, 160),
@@ -603,7 +665,13 @@ impl Picker {
                         },
                         style,
                     ),
-                    Span::styled(fit(&session.name, room - host_width), style),
+                    Span::styled(
+                        fit(
+                            format!("{} {}", session.name, self.work_annotation(row)).trim(),
+                            room - host_width,
+                        ),
+                        style,
+                    ),
                     Span::styled(
                         format!(
                             "  {}  {:>4}",

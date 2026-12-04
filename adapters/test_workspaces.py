@@ -195,6 +195,182 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(inherited.exists())
 
 
+class InspectWorkspaceTests(unittest.TestCase):
+    def setUp(self):
+        WorkspaceTests.setUp(self)
+
+    def storage_state(self):
+        root = Path(worker.root_path())
+        return {str(path.relative_to(root)): (
+            path.stat().st_mode, path.stat().st_ino, path.stat().st_mtime_ns,
+            path.stat().st_ctime_ns, path.read_bytes() if path.is_file() else None)
+            for path in [root, *root.rglob('*')]}
+
+    def test_inspect_absent_store_never_creates_storage_or_calls_tmux(self):
+        with patch.object(worker, 'run', side_effect=AssertionError('No saved socket to inspect')):
+            reply = worker.execute({'action': 'inspect'})
+        self.assertEqual(reply, {'snapshot': {'records': [], 'live': [], 'recording': False,
+                                             'pending_restarts': []}, 'restored': None, 'detail': ''})
+        self.assertFalse((self.home / 'state').exists())
+
+    def test_inspect_disabled_store_preserves_files_modes_and_legacy_record(self):
+        with worker.Store() as store:
+            store.save(self.record)
+            worker.atomic(store.root, 'enabled', b'0\n')
+        root = Path(worker.root_path())
+        root.chmod(0o750)
+        (root / 'records').chmod(0o750)
+        (root / '.lock').chmod(0o640)
+        before = self.storage_state()
+        with patch.object(worker, 'run', return_value=(
+                1, 'error connecting to ' + self.record['session']['socket_path'] + ' (No such file or directory)\n')):
+            reply = worker.execute({'action': 'inspect'})
+        self.assertEqual(reply['snapshot'], {'records': [self.record], 'live': [],
+                                            'recording': False, 'pending_restarts': []})
+        self.assertNotIn('lineage', reply['snapshot']['records'][0])
+        self.assertEqual(self.storage_state(), before)
+
+    def test_inspect_incomplete_or_locked_store_is_not_repaired(self):
+        with worker.Store() as store:
+            store.save(self.record)
+            before = self.storage_state()
+            with self.assertRaises(worker.WorkspaceError):
+                worker.execute({'action': 'inspect'})
+            self.assertEqual(self.storage_state(), before)
+        root = Path(worker.root_path())
+        (root / '.lock').unlink()
+        before = self.storage_state()
+        with self.assertRaises(FileNotFoundError):
+            worker.execute({'action': 'inspect'})
+        self.assertEqual(self.storage_state(), before)
+        (root / '.lock').write_bytes(b'')
+        (root / 'omp').rmdir()
+        before = self.storage_state()
+        with self.assertRaises(FileNotFoundError):
+            worker.execute({'action': 'inspect'})
+        self.assertEqual(self.storage_state(), before)
+
+    def test_inspect_checks_each_saved_socket_and_exact_lifetime(self):
+        other = copy.deepcopy(self.record)
+        other['session']['socket_path'] = str(self.home / 'other.sock')
+        other['id'] = worker.runtime_id(other['session'])
+        with worker.Store() as store:
+            store.save(self.record)
+            store.save(other)
+        checked = []
+
+        def inventory(args, **kwargs):
+            self.assertIn('-N', args)
+            self.assertIn('-S', args)
+            socket = args[args.index('-S') + 1]
+            self.assertIn(socket, (self.record['session']['socket_path'], other['session']['socket_path']))
+            if 'list-sessions' in args:
+                checked.append(socket)
+                start = 10 if socket == self.record['session']['socket_path'] else 20
+                return 0, '$1 1234 ' + str(start) + ' 11\n'
+            self.assertIn('display-message', args)
+            return 0, socket + '\n'
+
+        with patch.object(worker, 'run', side_effect=inventory):
+            snapshot = worker.execute({'action': 'inspect'})['snapshot']
+        self.assertCountEqual(checked, [self.record['session']['socket_path'], other['session']['socket_path']])
+        self.assertIn(self.record['session'], snapshot['live'])
+        self.assertNotIn(other['session'], snapshot['live'])
+        self.assertEqual(snapshot['records'], sorted([self.record, other], key=lambda record: record['id']))
+
+    def test_inspect_socket_failure_or_mismatch_never_reports_absence(self):
+        other = copy.deepcopy(self.record)
+        other['session']['socket_path'] = str(self.home / 'other.sock')
+        other['id'] = worker.runtime_id(other['session'])
+        with worker.Store() as store:
+            store.save(self.record)
+            store.save(other)
+        before = self.storage_state()
+        for failure in [(1, 'error connecting to socket (Permission denied)\n'),
+                        (1, 'no server running on socket\nunexpected output\n'),
+                        (0, 'malformed inventory\n')]:
+            def inventory(args, **kwargs):
+                socket = args[args.index('-S') + 1]
+                if socket == other['session']['socket_path']:
+                    return 1, 'no server running on ' + socket + '\n'
+                return failure
+            with self.subTest(failure=failure), patch.object(worker, 'run', side_effect=inventory):
+                with self.assertRaises(worker.WorkspaceError):
+                    worker.execute({'action': 'inspect'})
+        with patch.object(worker, 'run', side_effect=[
+                (0, '$1 1234 10 11\n'), (0, str(self.home / 'unexpected.sock') + '\n')]):
+            with self.assertRaises(worker.WorkspaceError):
+                worker.execute({'action': 'inspect'})
+        self.assertEqual(self.storage_state(), before)
+
+    def test_inspect_pending_restart_markers_remain_durable(self):
+        key = self.record['id']
+        orphan = 'f' * 64
+        with worker.Store() as store:
+            store.save(self.record)
+            for pending in (key, orphan):
+                worker.atomic(store.root, 'restart-' + pending,
+                              worker.encoded({'session': self.record['session'], 'started': 123}))
+        before = self.storage_state()
+        with patch.object(worker, 'run', return_value=(1, 'no server running on socket\n')):
+            for _ in range(2):
+                snapshot = worker.execute({'action': 'inspect'})['snapshot']
+                self.assertEqual(snapshot['pending_restarts'], sorted([key, orphan]))
+                self.assertEqual(snapshot['records'], [self.record])
+        self.assertEqual(self.storage_state(), before)
+
+    def test_inspect_rejects_unsafe_or_unbounded_restart_markers(self):
+        with worker.Store() as store:
+            root = Path(worker.root_path())
+            outside = self.home / 'outside'
+            outside.write_text('{}')
+            marker = root / ('restart-' + self.record['id'])
+            marker.symlink_to(outside)
+        with self.assertRaises(OSError):
+            worker.execute({'action': 'inspect'})
+        marker.unlink()
+        os.link(outside, marker)
+        with self.assertRaises(worker.WorkspaceError):
+            worker.execute({'action': 'inspect'})
+        marker.unlink()
+        for value in ({}, {'session': self.record['session'], 'started': -1},
+                      {'session': {}, 'started': 1}):
+            marker.write_text(json.dumps(value))
+            with self.subTest(value=value), self.assertRaises(worker.WorkspaceError):
+                worker.execute({'action': 'inspect'})
+        marker.unlink()
+        invalid = root / 'restart-invalid'
+        invalid.write_text('{}')
+        with self.assertRaises(worker.WorkspaceError):
+            worker.execute({'action': 'inspect'})
+        invalid.unlink()
+        payload = worker.encoded({'session': self.record['session'], 'started': 123})
+        for number in range(worker.MAX_RECORDS + 1):
+            (root / ('restart-' + format(number, '064x'))).write_bytes(payload)
+        with self.assertRaises(worker.WorkspaceError):
+            worker.execute({'action': 'inspect'})
+
+    def test_lineage_validation_and_old_recorder_shaped_update(self):
+        previous = dict(self.record['session'], server_start=9)
+        lineage = {'previous': previous, 'restored_at': 12}
+        saved = dict(self.record, lineage=lineage)
+        with worker.Store() as store:
+            store.save(saved)
+            legacy_update = dict(self.record, name='renamed', updated=13)
+            store.save(legacy_update)
+            current = store.load()[self.record['id']]
+            self.assertEqual(current['name'], 'renamed')
+            self.assertEqual(current['lineage'], lineage)
+        with patch.object(worker, 'run', return_value=(1, 'no server running on socket\n')):
+            self.assertEqual(worker.execute({'action': 'inspect'})['snapshot']['records'], [current])
+        for value in ({}, {'previous': previous, 'restored_at': True},
+                      {'previous': previous, 'restored_at': -1},
+                      {'previous': previous, 'restored_at': 2**63},
+                      {'previous': {}, 'restored_at': 12}):
+            with self.subTest(lineage=value), self.assertRaises(worker.WorkspaceError):
+                worker.validate_record(dict(self.record, lineage=value))
+
+
 @unittest.skipUnless(shutil.which('tmux'), 'isolated tmux integration requires tmux 3.2+')
 class TmuxWorkspaceTests(WorkspaceTests):
     def setUp(self):
@@ -246,6 +422,14 @@ class TmuxWorkspaceTests(WorkspaceTests):
         current = restored['snapshot']['records'][0]
         self.assertEqual(current['id'], original['id'])
         self.assertNotEqual(current['session'], original['session'])
+        self.assertEqual(current['lineage']['previous'], original['session'])
+        self.assertLessEqual(current['lineage']['restored_at'], current['updated'])
+        self.assertEqual(self.scan()['records'][0]['lineage'], current['lineage'])
+        self.session = current['session']
+        self.pane = current['windows'][0]['panes'][0]['id']
+        self.assertTrue(self.event(None)['recorded'])
+        self.assertEqual(worker.execute({'action': 'inspect'})['snapshot']['records'][0]['lineage'],
+                         current['lineage'])
         self.assertEqual([w['name'] for w in current['windows']], [w['name'] for w in original['windows']])
         self.assertEqual([w['active'] for w in current['windows']], [w['active'] for w in original['windows']])
         for old, new in zip(original['windows'], current['windows']):
@@ -456,6 +640,72 @@ class TmuxWorkspaceTests(WorkspaceTests):
         self.assertEqual(self.scan()['records'], [])
         with worker.Store() as store:
             self.assertIsNone(worker.read_file(store.root, 'restart-' + saved['id']))
+
+    def test_partial_restore_persists_lineage_and_pending_intent_before_replay(self):
+        original = self.scan()['records'][0]
+        saved = worker.execute({'action': 'stop', 'record': original})['snapshot']['records'][0]
+        guarded = self.tmux.guarded
+
+        def fail_structure(session, args):
+            if args[0] == 'rename-window':
+                raise worker.WorkspaceError('structure transport lost')
+            return guarded(session, args)
+
+        with patch.object(self.tmux, 'guarded', side_effect=fail_structure):
+            with self.assertRaisesRegex(worker.WorkspaceError, 'structure transport lost'):
+                worker.execute({'action': 'restart', 'record': saved})
+        inspected = worker.execute({'action': 'inspect'})['snapshot']
+        partial = inspected['records'][0]
+        self.assertEqual(partial['lineage']['previous'], saved['session'])
+        self.assertEqual(partial['lineage']['restored_at'], partial['updated'])
+        self.assertNotEqual(partial['session'], saved['session'])
+        self.assertIn(partial['session'], inspected['live'])
+        self.assertEqual(inspected['pending_restarts'], [saved['id']])
+        self.assertEqual(self.scan()['records'][0], partial)
+        self.tmux.call('kill-session', '-t', partial['session']['id'])
+        with self.assertRaisesRegex(worker.WorkspaceError, 'previous restart outcome'):
+            worker.execute({'action': 'restart', 'record': partial})
+        inspected = worker.execute({'action': 'inspect'})['snapshot']
+        self.assertEqual(inspected['records'], [partial])
+        self.assertEqual(inspected['pending_restarts'], [saved['id']])
+        self.assertEqual(inspected['live'], [])
+
+    def test_scan_checks_saved_sockets_but_captures_only_default_server(self):
+        socket = str(self.home / 'secondary.sock')
+        secondary = type(self.tmux)(socket)
+        self.addCleanup(lambda: subprocess.run(
+            ['tmux', '-S', socket, 'kill-server'], stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=3))
+        secondary.call('new-session', '-d', '-s', 'secondary', '-c', str(self.home), '--', '/bin/sh')
+        session = secondary.sessions()[0]
+        record = secondary.capture(session)
+        record['updated'] = 12
+        with worker.Store() as store:
+            store.save(record)
+        secondary.call('rename-session', '-t', session['id'], 'not-captured')
+
+        def scoped_tmux(selected=None):
+            if selected in (None, self.socket):
+                return self.tmux
+            self.assertEqual(selected, socket)
+            return secondary
+
+        with patch.object(worker, 'Tmux', side_effect=scoped_tmux):
+            snapshot = self.scan()
+            self.assertCountEqual(snapshot['live'], [self.session, session])
+            self.assertEqual(next(saved for saved in snapshot['records'] if saved['id'] == record['id']), record)
+            local = next(saved for saved in snapshot['records'] if saved['session'] == self.session)
+            stopped = worker.execute({'action': 'stop', 'record': local})['snapshot']
+            saved = next(item for item in stopped['records'] if item['id'] == local['id'])
+            self.session = worker.execute({'action': 'restart', 'record': saved})['restored']
+            self.assertEqual(secondary.sessions(), [session])
+            with patch.object(secondary, 'sessions', side_effect=worker.WorkspaceError('socket inaccessible')):
+                with self.assertRaises(worker.WorkspaceError):
+                    self.scan()
+            secondary.call('kill-session', '-t', session['id'])
+            snapshot = self.scan()
+            self.assertEqual(snapshot['live'], [self.session])
+            self.assertEqual(next(saved for saved in snapshot['records'] if saved['id'] == record['id']), record)
 
 
 if __name__ == '__main__':

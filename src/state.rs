@@ -29,6 +29,8 @@ pub struct State {
     pub workspace_recorders: Vec<WorkspaceHost>,
     #[serde(skip)]
     pub groups: Catalog,
+    #[serde(skip)]
+    pub storage_errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +120,30 @@ pub fn load_state(path: &str) -> Result<State, String> {
     })
 }
 
+pub(crate) fn load_picker_state(path: &str) -> Result<State, String> {
+    if let Ok(state) = load_state(path) {
+        return Ok(state);
+    }
+    let target = write_target(Path::new(path))?;
+    let path = target.to_str().ok_or("State path is not valid UTF-8")?;
+    let mut state = match read_preferences(path) {
+        Ok(state) => state,
+        Err(error) => State {
+            storage_errors: vec![format!("{path}: {error}")],
+            ..State::default()
+        },
+    };
+    if let Err(error) = read_recovery(path, &mut state) {
+        state.workspaces.clear();
+        state.storage_errors.push(error);
+    }
+    match read_groups(&format!("{path}.groups.json")) {
+        Ok(groups) => state.groups = groups,
+        Err(error) => state.storage_errors.push(error),
+    }
+    Ok(state)
+}
+
 fn read_state(path: &str) -> Result<State, String> {
     let target = write_target(Path::new(path))?;
     let path = target
@@ -146,13 +172,17 @@ fn read_groups(path: &str) -> Result<Catalog, String> {
 
 fn read_legacy_state(path: &str) -> Result<State, String> {
     let mut state = read_preferences(path)?;
+    read_recovery(path, &mut state)?;
+    Ok(state)
+}
+
+fn read_recovery(path: &str, state: &mut State) -> Result<(), String> {
     let catalog = format!("{path}.workspaces.json");
     if let Some(raw) = read_utf8_with_limit(&catalog, &catalog, WORKSPACE_LIMIT)? {
         state.workspaces = serde_json::from_str(&raw)
             .map_err(|error| format!("{catalog}: invalid workspace catalog: {error}"))?;
     }
-    validate_workspaces(&state)?;
-    Ok(state)
+    validate_workspaces(state)
 }
 
 fn read_preferences(path: &str) -> Result<State, String> {
@@ -210,13 +240,40 @@ fn validate_workspaces(state: &State) -> Result<(), String> {
 
 /// Applies one operation to fresh state under a stable, cross-process lock.
 pub(crate) fn update_state(path: &str, change: StateChange<'_>) -> Result<State, String> {
+    if matches!(
+        change,
+        StateChange::MergeWorkspaces { .. } | StateChange::ForgetWorkspace { .. }
+    ) {
+        let target = write_target(Path::new(path))?;
+        let target = target.to_str().ok_or("State path is not valid UTF-8")?;
+        return locked_update_with_limit(
+            &format!("{target}.workspaces.json"),
+            WORKSPACE_LIMIT,
+            |catalog_target| {
+                let mut state = load_picker_state(target)?;
+                if let Some(raw) =
+                    read_utf8_with_limit(catalog_target, catalog_target, WORKSPACE_LIMIT)?
+                {
+                    state.workspaces = serde_json::from_str(&raw).map_err(|error| {
+                        format!("{catalog_target}: invalid workspace catalog: {error}")
+                    })?;
+                }
+                validate_workspaces(&state)?;
+                state.apply(change)?;
+                validate_workspaces(&state)?;
+                let raw =
+                    serde_json::to_vec(&state.workspaces).map_err(|error| error.to_string())?;
+                Ok((state, raw))
+            },
+        );
+    }
     if let StateChange::Groups(change) = change {
         let target = write_target(Path::new(path))?;
         let target = target
             .to_str()
             .ok_or_else(|| "State path is not valid UTF-8".to_owned())?;
         return locked_update(&format!("{target}.groups.json"), |catalog_target| {
-            let mut state = read_legacy_state(target)?;
+            let mut state = load_picker_state(target)?;
             state.groups = read_groups(catalog_target)?;
             state.apply(StateChange::Groups(change))?;
             let mut raw = serde_json::to_vec_pretty(&state.groups)
@@ -226,7 +283,25 @@ pub(crate) fn update_state(path: &str, change: StateChange<'_>) -> Result<State,
         });
     }
     locked_update(path, |target| {
-        let mut state = load_state(target)?;
+        let mut state = read_preferences(target)?;
+        let has_legacy_records = !state.workspaces.is_empty();
+        let recovery_change = matches!(
+            change,
+            StateChange::RememberWorkspaceHost(_)
+                | StateChange::WorkspaceRecorderDisabled(_)
+                | StateChange::SetWorkspacesEnabled(_)
+        );
+        if let Err(error) = read_recovery(target, &mut state) {
+            if recovery_change || has_legacy_records {
+                return Err(error);
+            }
+            state.workspaces.clear();
+            state.storage_errors.push(error);
+        }
+        match read_groups(&format!("{target}.groups.json")) {
+            Ok(groups) => state.groups = groups,
+            Err(error) => state.storage_errors.push(error),
+        }
         if let StateChange::SetLauncher(launcher) = change {
             launcher.validate()?;
         }
@@ -239,17 +314,27 @@ pub(crate) fn update_state(path: &str, change: StateChange<'_>) -> Result<State,
             return Err("Picker preferences exceed 64 KiB; nothing was written".into());
         }
         let catalog = format!("{target}.workspaces.json");
-        if matches!(
-            change,
-            StateChange::MergeWorkspaces { .. } | StateChange::ForgetWorkspace { .. }
-        ) || (!state.workspaces.is_empty() && !Path::new(&catalog).exists())
-        {
-            let records = serde_json::to_vec(&state.workspaces)
-                .map_err(|error| format!("Serialize workspace catalog: {error}"))?;
-            let catalog = write_target(Path::new(&catalog))?;
-            // Commit the catalog first: an interrupted legacy migration can then
-            // safely reload it even if preferences still contain the old records.
-            atomic_write_target(&catalog, &records, WORKSPACE_LIMIT)?;
+        if !state.workspaces.is_empty() && !Path::new(&catalog).exists() {
+            state.workspaces =
+                locked_update_with_limit(&catalog, WORKSPACE_LIMIT, |catalog_target| {
+                    let records = if let Some(raw) =
+                        read_utf8_with_limit(catalog_target, catalog_target, WORKSPACE_LIMIT)?
+                    {
+                        serde_json::from_str::<Vec<SavedWorkspace>>(&raw).map_err(|error| {
+                            format!("{catalog_target}: invalid workspace catalog: {error}")
+                        })?
+                    } else {
+                        state.workspaces.clone()
+                    };
+                    let checked = State {
+                        workspaces: records,
+                        ..State::default()
+                    };
+                    validate_workspaces(&checked)?;
+                    let raw = serde_json::to_vec(&checked.workspaces)
+                        .map_err(|error| error.to_string())?;
+                    Ok((checked.workspaces, raw))
+                })?;
         }
         Ok((state, raw))
     })
@@ -262,6 +347,14 @@ pub(crate) fn update_state(path: &str, change: StateChange<'_>) -> Result<State,
 /// mixing one file's contents into another.
 pub(crate) fn locked_update<T>(
     path: &str,
+    update: impl FnOnce(&str) -> Result<(T, Vec<u8>), String>,
+) -> Result<T, String> {
+    locked_update_with_limit(path, FILE_LIMIT, update)
+}
+
+pub(crate) fn locked_update_with_limit<T>(
+    path: &str,
+    limit: usize,
     update: impl FnOnce(&str) -> Result<(T, Vec<u8>), String>,
 ) -> Result<T, String> {
     let target = write_target(Path::new(path))?;
@@ -289,7 +382,7 @@ pub(crate) fn locked_update<T>(
         }
     }
     let (value, raw) = update(target_path)?;
-    atomic_write_target(&target, &raw, FILE_LIMIT)?;
+    atomic_write_target(&target, &raw, limit)?;
     Ok(value)
 }
 
@@ -1010,6 +1103,7 @@ mod tests {
                 }],
             }],
             updated: 78,
+            lineage: None,
         }
     }
 
@@ -1435,20 +1529,18 @@ mod tests {
         for raw in invalid {
             std::fs::write(&catalog, &raw).unwrap();
             assert!(load_state(path).is_err());
-            for change in [
-                StateChange::Groups(GroupChange::Create {
-                    name: "New",
-                    sessions: &[],
-                }),
-                StateChange::TogglePin {
-                    worker: "a",
-                    session: "b",
-                },
-            ] {
-                assert!(update_state(path, change).is_err());
-                assert_eq!(std::fs::read(&catalog).unwrap(), raw);
-                assert_eq!(std::fs::read_to_string(path).unwrap(), preferences);
-            }
+            assert!(
+                update_state(
+                    path,
+                    StateChange::Groups(GroupChange::Create {
+                        name: "New",
+                        sessions: &[],
+                    }),
+                )
+                .is_err()
+            );
+            assert_eq!(std::fs::read(&catalog).unwrap(), raw);
+            assert_eq!(std::fs::read_to_string(path).unwrap(), preferences);
         }
         std::fs::remove_file(&catalog).unwrap();
         std::fs::create_dir(&catalog).unwrap();
@@ -1507,10 +1599,6 @@ mod tests {
             assert_eq!(std::fs::read(&catalog).unwrap(), original);
             assert_eq!(load_state(path).unwrap(), saved);
         }
-        std::fs::write(path, b"damaged preferences").unwrap();
-        assert!(update_state(path, StateChange::Groups(GroupChange::Delete(id))).is_err());
-        assert_eq!(std::fs::read(&catalog).unwrap(), original);
-        assert_eq!(std::fs::read(path).unwrap(), b"damaged preferences");
     }
 
     #[test]
@@ -1702,5 +1790,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn damaged_sidecars_do_not_hide_or_block_independent_preferences() {
+        let dir = TempDir::new();
+        let path = dir.path().join("state.json");
+        let path = path.to_str().unwrap();
+        update_state(
+            path,
+            StateChange::TogglePin {
+                worker: "local",
+                session: "first",
+            },
+        )
+        .unwrap();
+        std::fs::write(format!("{path}.groups.json"), b"broken groups").unwrap();
+        std::fs::write(format!("{path}.workspaces.json"), b"broken recovery").unwrap();
+        let loaded = load_picker_state(path).unwrap();
+        assert!(loaded.is_pinned("local", "first"));
+        assert_eq!(loaded.storage_errors.len(), 2);
+        let saved = update_state(
+            path,
+            StateChange::TogglePin {
+                worker: "local",
+                session: "second",
+            },
+        )
+        .unwrap();
+        assert!(saved.is_pinned("local", "first") && saved.is_pinned("local", "second"));
+        assert_eq!(
+            std::fs::read(format!("{path}.groups.json")).unwrap(),
+            b"broken groups"
+        );
+        assert_eq!(
+            std::fs::read(format!("{path}.workspaces.json")).unwrap(),
+            b"broken recovery"
+        );
+    }
+
+    #[test]
+    fn damaged_preferences_do_not_block_recovery() {
+        let dir = TempDir::new();
+        let path = dir.path().join("state.json");
+        let path = path.to_str().unwrap();
+        std::fs::write(path, b"broken preferences").unwrap();
+        let host = WorkspaceHost {
+            key: "local".into(),
+            name: "Laptop".into(),
+            destination: None,
+        };
+        let record = workspace_record(1);
+        let state = update_state(
+            path,
+            StateChange::MergeWorkspaces {
+                host: &host,
+                records: std::slice::from_ref(&record),
+            },
+        )
+        .unwrap();
+        assert_eq!(state.workspaces[0].record, record);
+        assert_eq!(std::fs::read(path).unwrap(), b"broken preferences");
+        assert!(
+            load_picker_state(path)
+                .unwrap()
+                .workspaces
+                .iter()
+                .any(|saved| saved.record == record)
+        );
     }
 }

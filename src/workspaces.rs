@@ -49,6 +49,14 @@ pub(crate) struct Record {
     pub session: Identity,
     pub windows: Vec<Window>,
     pub updated: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<Box<Lineage>>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Lineage {
+    pub previous: Identity,
+    pub restored_at: i64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -56,11 +64,14 @@ pub(crate) struct Snapshot {
     pub records: Vec<Record>,
     pub live: Vec<Identity>,
     pub recording: bool,
+    #[serde(default)]
+    pub pending_restarts: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
     Scan,
+    Inspect,
     Disable,
     Restart(Record),
     Stop(Record),
@@ -98,6 +109,20 @@ fn workspace_id(value: &str) -> bool {
 
 impl Identity {
     pub(crate) fn validate(&self) -> Result<(), String> {
+        self.validate_fields()
+    }
+
+    pub(crate) fn from_session(session: &crate::tmux::Session) -> Self {
+        Self {
+            id: session.id.clone(),
+            server_pid: session.server_pid,
+            server_start: session.server_start,
+            socket_path: session.socket_path.clone(),
+            created: session.created,
+        }
+    }
+
+    fn validate_fields(&self) -> Result<(), String> {
         if tmux_id(&self.id, '$')
             && self.server_pid > 0
             && self.server_start > 0
@@ -114,6 +139,12 @@ impl Identity {
 impl Record {
     pub(crate) fn validate(&self) -> Result<(), String> {
         self.session.validate()?;
+        if let Some(lineage) = &self.lineage {
+            lineage.previous.validate()?;
+            if lineage.restored_at < 0 {
+                return Err("Invalid workspace restoration time.".into());
+            }
+        }
         let invalid = || "Invalid saved workspace metadata.".to_owned();
         if !workspace_id(&self.id)
             || !text(&self.name, 256, false)
@@ -169,6 +200,7 @@ pub(crate) fn execute(cancel: &Cancel, worker: &Worker, action: &Action) -> Resu
     let source = include_str!("../adapters/workspaces.py");
     let request = match action {
         Action::Scan => serde_json::json!({"action": "scan"}),
+        Action::Inspect => serde_json::json!({"action": "inspect"}),
         Action::Disable => serde_json::json!({"action": "disable"}),
         Action::Restart(record) | Action::Stop(record) => {
             record.validate()?;
@@ -219,6 +251,12 @@ pub(crate) fn execute(cancel: &Cancel, worker: &Worker, action: &Action) -> Resu
     let reply: Reply = serde_json::from_str(&result.stdout).map_err(|_| malformed())?;
     if reply.snapshot.records.len() > 128
         || reply.snapshot.live.len() > 128
+        || reply.snapshot.pending_restarts.len() > 128
+        || reply
+            .snapshot
+            .pending_restarts
+            .iter()
+            .any(|id| !workspace_id(id))
         || !text(&reply.detail, 8192, true)
     {
         return Err(malformed());
@@ -279,6 +317,7 @@ mod tests {
                 }],
             }],
             updated: 78,
+            lineage: None,
         }
     }
 
