@@ -39,6 +39,7 @@ const DISABLE_MOUSE: &str = "\x1b[?1000l\x1b[?1006l";
 
 impl Picker {
     pub(super) fn poll_terminal(&mut self) -> Option<Command> {
+        self.poll_shell();
         if let Some(error) = self.terminal_error.take() {
             return self.finish_terminal(Err(error));
         }
@@ -452,15 +453,18 @@ fn execute_command(
                     Ok(false) => {}
                 }
             }
-            // Drop only the previous client, never its server or the SSH master.
-            picker.active = None;
+            let (retired, attachment) = match picker.active.take() {
+                Some(previous) => (Some(previous.terminal), previous.attachment),
+                None => (None, crate::ssh_mux::begin_attachment()),
+            };
+            picker.sync_shell();
+            picker.shell_focused = false;
             picker.terminal_focused = false;
             picker.terminal_visible = false;
             if let Some((_, cancel)) = picker.preview_inflight.take() {
                 cancel.cancel();
             }
             picker.preview_target = None;
-            let attachment = crate::ssh_mux::begin_attachment();
             let signing_in = choice.session.is_none();
             let args = match &choice.session {
                 Some(session) => attach_script(session, true)
@@ -485,6 +489,7 @@ fn execute_command(
                 )
                 .map_err(|error| error.to_string())
             });
+            drop(retired);
             match result {
                 Ok(terminal) => {
                     picker.active = Some(ActiveTerminal {
@@ -492,8 +497,9 @@ fn execute_command(
                         session: choice.session,
                         started: Instant::now(),
                         terminal,
-                        _attachment: attachment,
+                        attachment,
                     });
+                    picker.sync_shell();
                     picker.terminal_focused = true;
                     if signing_in && picker.notice.is_empty() {
                         picker.notice =
@@ -600,8 +606,15 @@ pub fn run_picker(cancel: &Cancel, opts: &Options) -> Result<i32, String> {
         terminal
             .draw(|frame| picker.render(frame))
             .map_err(|error| error.to_string())?;
-        let wait = Duration::from_millis(if picker.active.is_some() { 16 } else { 100 })
-            .min(Duration::from_millis(120).saturating_sub(tick.elapsed()));
+        let wait = Duration::from_millis(
+            if picker.active.is_some() || picker.shell.is_some() || !picker.parked_shells.is_empty()
+            {
+                16
+            } else {
+                100
+            },
+        )
+        .min(Duration::from_millis(120).saturating_sub(tick.elapsed()));
         if event::poll(wait).map_err(|error| error.to_string())? {
             let command = match event::read().map_err(|error| error.to_string())? {
                 Event::Key(key) => picker.update(Message::Key(key)),

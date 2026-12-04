@@ -333,11 +333,70 @@ fn terminal_harness(args: &[&str]) -> Harness {
         session: Some(session),
         started: Instant::now(),
         terminal,
-        _attachment: attachment,
+        attachment,
     });
     harness.picker.terminal_focused = true;
     harness.buffer(120, 30);
     harness
+}
+
+fn shell_fixture(harness: &Harness, script: &str) -> ShellTerminal {
+    let owner = harness.picker.active.as_ref().unwrap();
+    ShellTerminal {
+        worker: owner.worker.clone(),
+        session: owner.session.clone().unwrap(),
+        terminal: EmbeddedTerminal::spawn(&["/bin/sh".into(), "-c".into(), script.into()], 24, 80)
+            .unwrap(),
+    }
+}
+
+fn attach_fixture(harness: &mut Harness, worker: &Worker, session: &Session) {
+    let terminal = EmbeddedTerminal::spawn(&["/bin/cat".into()], 24, 80).unwrap();
+    let attachment = match harness.picker.active.take() {
+        Some(previous) => previous.attachment,
+        None => crate::ssh_mux::begin_attachment(),
+    };
+    harness.picker.active = Some(ActiveTerminal {
+        worker: worker.clone(),
+        session: Some(session.clone()),
+        started: Instant::now(),
+        terminal,
+        attachment,
+    });
+    harness.picker.terminal_focused = true;
+    harness.buffer(120, 30);
+}
+
+fn wait_for_pty(harness: &mut Harness, ready: impl Fn(&Picker) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        assert!(harness.picker.poll_terminal().is_none());
+        if ready(&harness.picker) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "PTY did not reach the expected state"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn input_probe_script(bytes: usize) -> String {
+    format!(
+        "stty raw -echo; printf 'INPUT_READY\\r\\n'; \
+         dd bs=1 count={bytes} 2>/dev/null | od -An -v -tx1; \
+         printf '\\r\\nBYTES_DONE\\r\\n'; exec /bin/cat"
+    )
+}
+
+fn received_hex(terminal: &EmbeddedTerminal, expected: &str) -> bool {
+    let contents = terminal.contents();
+    contents.contains("BYTES_DONE")
+        && contents
+            .split_whitespace()
+            .collect::<String>()
+            .contains(expected)
 }
 
 #[test]
@@ -1019,7 +1078,6 @@ fn stacked_layout_keeps_the_live_client_size_while_rows_change() {
     harness.buffer(70, 40);
     assert!(harness.picker.terminal_visible);
     let area = harness.picker.terminal_area;
-    // A refresh keeps the live client's geometry while inventory is pending.
     let Command::Discover { generation, cancel } = harness.picker.rescan(false) else {
         panic!("expected discovery");
     };
@@ -1060,7 +1118,6 @@ fn browsing_previews_other_sessions_without_disconnect() {
     let view = harness.rendered(120, 30);
     assert!(view.contains("output of other on box"), "{view}");
 
-    // The hidden PTY must still be drained, not disconnected or paused.
     harness
         .picker
         .active
@@ -1130,6 +1187,1205 @@ fn child_exit_returns_to_list_and_rescans_before_resuming_previews() {
     harness.tick(now);
     harness.tick(now + PREVIEW_DEBOUNCE);
     assert_eq!(harness.effects.borrow().previews.len(), 1);
+}
+
+#[test]
+fn companion_shell_opens_for_connected_worker_by_f4_and_button() {
+    let _env = env_write();
+    let home = crate::test_support::TempDir::new();
+    let _home = EnvVar::set("HOME", home.path());
+    let _shell = EnvVar::set("SHELL", "/bin/sh");
+    let _startup = EnvVar::set("ENV", "/dev/null");
+    let _bash_startup = EnvVar::set("BASH_ENV", "/dev/null");
+    for click in [false, true] {
+        let mut connected = terminal_harness(&["/bin/cat"]);
+        let active = connected.picker.active.take().unwrap();
+        let started = active.started;
+        let original = active.worker.clone();
+        let other = remote("elsewhere", "elsewhere", "invalid.example");
+        let mut harness = Harness::new(
+            vec![original.clone(), other.clone()],
+            vec![
+                ready(&original, vec![session("$0", "work")]),
+                ready(&other, vec![session("$2", "remote-work")]),
+            ],
+        );
+        harness.picker.active = Some(active);
+        harness.press(&["/", "remote-work", "enter"]);
+        assert_eq!(harness.picker.selected_session().unwrap().0.key, other.key);
+        if click {
+            harness.picker.terminal_focused = true;
+        }
+        harness.buffer(120, 30);
+        if click {
+            let area = harness.picker.shell_action_area;
+            assert!(area.width > 0 && area.height > 0);
+            assert!(
+                harness
+                    .picker
+                    .update(Message::Mouse(wheel(
+                        MouseEventKind::Down(event::MouseButton::Left),
+                        area.x,
+                        area.y,
+                    )))
+                    .is_none()
+            );
+        } else {
+            assert!(
+                harness
+                    .picker
+                    .key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE))
+                    .is_none()
+            );
+        }
+        let shell = harness.picker.shell.as_ref().expect("shell opened");
+        assert_eq!(shell.worker.key, original.key);
+        assert_eq!(shell.worker.destination, original.destination);
+        assert!(same_session(
+            &shell.session,
+            harness
+                .picker
+                .active
+                .as_ref()
+                .unwrap()
+                .session
+                .as_ref()
+                .unwrap(),
+        ));
+        assert!(harness.picker.terminal_focused);
+        assert!(harness.picker.shell_focused);
+        assert_eq!(harness.picker.active.as_ref().unwrap().started, started);
+        assert!(harness.launched().is_empty());
+
+        harness.buffer(120, 30);
+        harness
+            .picker
+            .update(Message::Paste("printf 'CAPTURED_%s\\n' HOST\n".into()));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(harness.picker.poll_terminal().is_none());
+            if harness
+                .picker
+                .shell
+                .as_ref()
+                .unwrap()
+                .terminal
+                .contents()
+                .contains("CAPTURED_HOST")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "local shell did not run");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        harness
+            .picker
+            .key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
+        assert!(harness.picker.terminal_focused);
+        assert!(!harness.picker.shell_focused);
+        harness
+            .picker
+            .key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
+        assert!(harness.picker.shell_focused);
+        assert!(
+            harness
+                .picker
+                .shell
+                .as_ref()
+                .unwrap()
+                .terminal
+                .contents()
+                .contains("CAPTURED_HOST"),
+            "F4 must reuse the existing PTY",
+        );
+        assert_eq!(
+            harness.picker.shell.as_ref().unwrap().worker.key,
+            original.key
+        );
+    }
+}
+
+#[test]
+fn companion_shell_requires_an_attached_session_not_a_probe_or_selection() {
+    let _env = env_write();
+    let _shell = EnvVar::set("SHELL", "/bin/sh");
+    let _startup = EnvVar::set("ENV", "/dev/null");
+    let mut harness = terminal_harness(&["/bin/cat"]);
+    harness.picker.active.as_mut().unwrap().session = None;
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
+    assert!(harness.picker.shell.is_none());
+    assert!(harness.picker.active.is_some());
+    harness.picker.active = None;
+    harness.picker.terminal_focused = false;
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
+    assert!(harness.picker.shell.is_none());
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn companion_shell_keys_and_paste_are_isolated_between_real_ptys() {
+    let _env = crate::test_support::env_read();
+    let mut harness = terminal_harness(&["/bin/cat"]);
+    harness.picker.shell = Some(ShellTerminal {
+        worker: harness.picker.active.as_ref().unwrap().worker.clone(),
+        session: harness
+            .picker
+            .active
+            .as_ref()
+            .unwrap()
+            .session
+            .clone()
+            .unwrap(),
+        terminal: EmbeddedTerminal::spawn(&["/bin/cat".into()], 24, 80).unwrap(),
+    });
+    harness.picker.shell_focused = true;
+    harness.buffer(120, 30);
+    let generation = harness.picker.generation;
+    harness.press(&["SHELL_KEYS", "enter"]);
+    harness
+        .picker
+        .update(Message::Paste("SHELL_PASTE\n".into()));
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
+    assert!(!harness.picker.shell_focused);
+    harness.buffer(120, 30);
+    harness.press(&["AGENT_KEYS", "enter"]);
+    harness
+        .picker
+        .update(Message::Paste("AGENT_PASTE\n".into()));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        assert!(harness.picker.poll_terminal().is_none());
+        let shell = harness.picker.shell.as_ref().unwrap().terminal.contents();
+        let agent = harness.picker.active.as_ref().unwrap().terminal.contents();
+        assert!(!shell.contains("AGENT_"), "{shell}");
+        assert!(!agent.contains("SHELL_"), "{agent}");
+        if shell.contains("SHELL_KEYS")
+            && shell.contains("SHELL_PASTE")
+            && agent.contains("AGENT_KEYS")
+            && agent.contains("AGENT_PASTE")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "input did not reach both PTYs");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!harness.picker.quit);
+    assert!(!harness.picker.filtering);
+    assert_eq!(harness.picker.generation, generation);
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn companion_shell_exit_keeps_agent_and_restores_only_its_own_focus() {
+    let _env = crate::test_support::env_read();
+    for focused in [true, false] {
+        let mut harness = terminal_harness(&["/bin/cat"]);
+        let started = harness.picker.active.as_ref().unwrap().started;
+        let generation = harness.picker.generation;
+        harness.picker.shell = Some(ShellTerminal {
+            worker: harness.picker.active.as_ref().unwrap().worker.clone(),
+            session: harness
+                .picker
+                .active
+                .as_ref()
+                .unwrap()
+                .session
+                .clone()
+                .unwrap(),
+            terminal: EmbeddedTerminal::spawn(
+                &["/bin/sh".into(), "-c".into(), "read line; exit 7".into()],
+                24,
+                80,
+            )
+            .unwrap(),
+        });
+        harness.picker.shell_focused = focused;
+        harness.picker.terminal_focused = focused;
+        harness.buffer(120, 30);
+        harness
+            .picker
+            .shell
+            .as_mut()
+            .unwrap()
+            .terminal
+            .paste("\n")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while harness.picker.shell.is_some() {
+            assert!(harness.picker.poll_terminal().is_none());
+            assert!(Instant::now() < deadline, "shell did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(harness.picker.active.as_ref().unwrap().started, started);
+        assert_eq!(harness.picker.terminal_focused, focused);
+        assert!(!harness.picker.shell_focused);
+        assert_eq!(harness.picker.generation, generation);
+        assert!(!harness.picker.quit);
+        harness.buffer(120, 30);
+        assert!(!harness.picker.shell_visible);
+        assert_eq!(harness.picker.shell_area, Rect::default());
+        harness
+            .picker
+            .active
+            .as_mut()
+            .unwrap()
+            .terminal
+            .paste("AGENT_SURVIVED\n")
+            .unwrap();
+        loop {
+            assert!(harness.picker.poll_terminal().is_none());
+            if harness
+                .picker
+                .active
+                .as_ref()
+                .unwrap()
+                .terminal
+                .contents()
+                .contains("AGENT_SURVIVED")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "agent stopped after shell exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+fn companion_shell_close_button_cancels_or_closes_only_its_shell() {
+    let _env = env_write();
+    let home = crate::test_support::TempDir::new();
+    let _home = EnvVar::set("HOME", home.path());
+    let _shell = EnvVar::set("SHELL", "/bin/sh");
+    let _startup = EnvVar::set("ENV", "/dev/null");
+    let _bash_startup = EnvVar::set("BASH_ENV", "/dev/null");
+    for (width, height) in [(120, 30), (70, 30)] {
+        let mut harness = terminal_harness(&["/bin/cat"]);
+        let started = harness.picker.active.as_ref().unwrap().started;
+        harness.picker.shell = Some(shell_fixture(&harness, "exec /bin/cat"));
+        let mut parked = shell_fixture(&harness, "exec /bin/cat");
+        parked.session = session("$1", "other");
+        harness.picker.parked_shells.push(parked);
+        harness.picker.shell_focused = true;
+        for cancel in ["enter", "esc"] {
+            let view = harness.rendered(width, height);
+            assert!(view.contains("Close shell"), "{view}");
+            let area = harness.picker.shell_close_area;
+            harness.picker.mouse(wheel(
+                MouseEventKind::Down(event::MouseButton::Left),
+                area.x,
+                area.y,
+            ));
+            let view = harness.rendered(width, height);
+            assert!(view.contains("Close shell?"), "{view}");
+            assert!(view.contains("Running commands may stop"), "{view}");
+            harness.picker.paste("MUST_NOT_REACH_SHELL\n");
+            harness.press(&["BLOCKED_KEYS"]);
+            harness.press(&[cancel]);
+            assert!(harness.picker.ending.is_none());
+            assert!(harness.picker.shell_focused);
+            assert!(harness.picker.terminal_focused);
+        }
+        harness.buffer(width, height);
+        harness.picker.paste("SHELL_SURVIVED_CANCEL\n");
+        wait_for_pty(&mut harness, |picker| {
+            picker
+                .shell
+                .as_ref()
+                .unwrap()
+                .terminal
+                .contents()
+                .contains("SHELL_SURVIVED_CANCEL")
+        });
+        let contents = harness.picker.shell.as_ref().unwrap().terminal.contents();
+        assert!(!contents.contains("MUST_NOT_REACH_SHELL"));
+        assert!(!contents.contains("BLOCKED_KEYS"));
+
+        let area = harness.picker.shell_close_area;
+        harness.picker.mouse(wheel(
+            MouseEventKind::Down(event::MouseButton::Left),
+            area.x,
+            area.y,
+        ));
+        harness.press(&["tab", "enter"]);
+        assert!(harness.picker.shell.is_some(), "unseen warning must block");
+        harness.buffer(40, 6);
+        harness.press(&["enter"]);
+        assert!(harness.picker.shell.is_some(), "clipped warning must block");
+        harness.buffer(width, height);
+        assert!(
+            harness
+                .picker
+                .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                .is_none(),
+            "closing a shell must not send a tmux End command",
+        );
+        assert!(harness.picker.shell.is_none());
+        assert!(harness.picker.ending.is_none());
+        assert!(harness.picker.terminal_focused);
+        assert!(!harness.picker.shell_focused);
+        assert_eq!(harness.picker.active.as_ref().unwrap().started, started);
+        assert_eq!(harness.picker.parked_shells.len(), 1);
+        harness.buffer(width, height);
+        assert!(harness.picker.shell_close_area.is_empty());
+        harness.picker.paste("AGENT_SURVIVED_CLOSE\n");
+        harness.picker.parked_shells[0]
+            .terminal
+            .paste("PARKED_SURVIVED_CLOSE\n")
+            .unwrap();
+        wait_for_pty(&mut harness, |picker| {
+            picker
+                .active
+                .as_ref()
+                .unwrap()
+                .terminal
+                .contents()
+                .contains("AGENT_SURVIVED_CLOSE")
+                && picker.parked_shells[0]
+                    .terminal
+                    .contents()
+                    .contains("PARKED_SURVIVED_CLOSE")
+        });
+        harness
+            .picker
+            .key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
+        harness.buffer(width, height);
+        harness.picker.paste("printf 'FRESH_%s\\n' SHELL\n");
+        wait_for_pty(&mut harness, |picker| {
+            picker
+                .shell
+                .as_ref()
+                .unwrap()
+                .terminal
+                .contents()
+                .contains("FRESH_SHELL")
+        });
+        assert!(
+            !harness
+                .picker
+                .shell
+                .as_ref()
+                .unwrap()
+                .terminal
+                .contents()
+                .contains("SHELL_SURVIVED_CANCEL")
+        );
+    }
+}
+
+#[test]
+fn companion_shell_exit_dismisses_pending_close_confirmation() {
+    let _env = crate::test_support::env_read();
+    let mut harness = terminal_harness(&["/bin/cat"]);
+    harness.picker.shell = Some(shell_fixture(&harness, "read line"));
+    harness.picker.shell_focused = true;
+    harness.buffer(120, 30);
+    let area = harness.picker.shell_close_area;
+    harness.picker.mouse(wheel(
+        MouseEventKind::Down(event::MouseButton::Left),
+        area.x,
+        area.y,
+    ));
+    harness.buffer(120, 30);
+    harness
+        .picker
+        .shell
+        .as_mut()
+        .unwrap()
+        .terminal
+        .paste("\n")
+        .unwrap();
+    wait_for_pty(&mut harness, |picker| picker.shell.is_none());
+    assert!(harness.picker.ending.is_none());
+    assert!(harness.picker.active.is_some());
+    assert!(!harness.picker.shell_focused);
+    assert!(harness.picker.terminal_focused);
+}
+
+#[test]
+fn companion_shell_split_resizes_and_body_clicks_choose_input_target() {
+    let _env = crate::test_support::env_read();
+    let mut harness = terminal_harness(&["/bin/cat"]);
+    harness.picker.shell = Some(ShellTerminal {
+        worker: harness.picker.active.as_ref().unwrap().worker.clone(),
+        session: harness
+            .picker
+            .active
+            .as_ref()
+            .unwrap()
+            .session
+            .clone()
+            .unwrap(),
+        terminal: EmbeddedTerminal::spawn(
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "while read line; do printf 'SIZE:'; stty size; done".into(),
+            ],
+            24,
+            80,
+        )
+        .unwrap(),
+    });
+    harness.picker.shell_focused = true;
+    for (width, height) in [(120, 30), (70, 40)] {
+        harness.buffer(width, height);
+        assert!(harness.picker.shell_visible);
+        assert!(harness.picker.terminal_visible);
+        let shell = harness.picker.shell_area;
+        let agent = harness.picker.terminal_area;
+        assert!(!shell.intersects(agent), "{width}x{height}");
+        assert!(shell.width > 0 && shell.height > 0);
+        assert!(agent.width > 0 && agent.height > 0);
+        for (area, shell_focused) in [(agent, false), (shell, true)] {
+            harness.picker.update(Message::Mouse(wheel(
+                MouseEventKind::Down(event::MouseButton::Left),
+                area.x,
+                area.y,
+            )));
+            assert!(harness.picker.terminal_focused);
+            assert_eq!(harness.picker.shell_focused, shell_focused);
+        }
+        harness.picker.update(Message::Paste("\n".into()));
+        let expected = format!("SIZE:{} {}", shell.height, shell.width);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(harness.picker.poll_terminal().is_none());
+            if harness
+                .picker
+                .shell
+                .as_ref()
+                .unwrap()
+                .terminal
+                .contents()
+                .contains(&expected)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "shell PTY did not resize to {expected}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    for (width, height) in [(40, 12), (10, 5), (2, 2), (1, 1)] {
+        for shell_focused in [true, false] {
+            harness.picker.shell_focused = shell_focused;
+            harness.buffer(width, height);
+            let area = if shell_focused {
+                assert!(harness.picker.shell_visible, "{width}x{height}");
+                harness.picker.shell_area
+            } else {
+                assert!(harness.picker.terminal_visible, "{width}x{height}");
+                harness.picker.terminal_area
+            };
+            assert!(area.width > 0 && area.height > 0);
+            assert!(area.right() <= width && area.bottom() <= height);
+            assert!(harness.picker.shell_error.is_none());
+            assert!(harness.picker.terminal_error.is_none());
+        }
+    }
+}
+
+#[test]
+fn companion_shell_forms_and_filter_own_focus_keys_and_paste() {
+    let _env = crate::test_support::env_read();
+    let script = input_probe_script(12);
+    let mut harness = terminal_harness(&["/bin/sh", "-c", &script]);
+    harness.picker.shell = Some(shell_fixture(&harness, &script));
+    wait_for_pty(&mut harness, |picker| {
+        picker
+            .active
+            .as_ref()
+            .unwrap()
+            .terminal
+            .contents()
+            .contains("INPUT_READY")
+            && picker
+                .shell
+                .as_ref()
+                .unwrap()
+                .terminal
+                .contents()
+                .contains("INPUT_READY")
+    });
+    harness.picker.shell_focused = true;
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    for form in ["creation", "computer", "user", "confirmation", "filter"] {
+        match form {
+            "creation" => {
+                harness.press(&["n"]);
+            }
+            "computer" => {
+                harness.press(&["a"]);
+            }
+            "user" => {
+                harness.picker.input = Some(UserInput {
+                    key: "box".into(),
+                    name: "box".into(),
+                    destination: "box".into(),
+                    text: String::new(),
+                    connect: false,
+                    ssh_user: None,
+                    lookup: None,
+                });
+            }
+            "confirmation" => {
+                harness.press(&["x"]);
+            }
+            "filter" => {
+                harness.press(&["/"]);
+            }
+            _ => unreachable!(),
+        }
+        harness.buffer(120, 30);
+        assert!(
+            harness
+                .picker
+                .key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE))
+                .is_none()
+        );
+        assert!(!harness.picker.terminal_focused, "{form} leaked F4");
+        let focused = harness.picker.shell_focused;
+        for code in [KeyCode::Right, KeyCode::Left] {
+            for kind in [event::KeyEventKind::Press, event::KeyEventKind::Repeat] {
+                harness
+                    .picker
+                    .key(KeyEvent::new_with_kind(code, KeyModifiers::SHIFT, kind));
+                assert!(
+                    !harness.picker.terminal_focused,
+                    "{form} leaked a focus key"
+                );
+                assert_eq!(harness.picker.shell_focused, focused, "{form}");
+            }
+        }
+        harness.press(&["FORM_KEYS"]);
+        harness.picker.update(Message::Paste("FORM_PASTE\n".into()));
+        assert!(!harness.picker.terminal_focused);
+        assert!(harness.picker.shell.is_some());
+        match form {
+            "creation" => assert!(harness.picker.creation.is_some()),
+            "computer" => assert_eq!(
+                harness.picker.add_input.as_deref(),
+                Some("FORM_KEYSFORM_PASTE")
+            ),
+            "user" => assert_eq!(
+                harness.picker.input.as_ref().unwrap().text,
+                "FORM_KEYSFORM_PASTE"
+            ),
+            "confirmation" => assert!(harness.picker.ending.is_some()),
+            "filter" => assert_eq!(harness.picker.filter, "FORM_KEYSFORM_PASTE"),
+            _ => unreachable!(),
+        }
+        harness.press(&["esc"]);
+    }
+    harness
+        .picker
+        .active
+        .as_mut()
+        .unwrap()
+        .terminal
+        .paste("DRAIN_AGENT\n")
+        .unwrap();
+    harness
+        .picker
+        .shell
+        .as_mut()
+        .unwrap()
+        .terminal
+        .paste("DRAIN_SHELL\n")
+        .unwrap();
+    wait_for_pty(&mut harness, |picker| {
+        received_hex(
+            &picker.active.as_ref().unwrap().terminal,
+            "445241494e5f4147454e540d",
+        ) && received_hex(
+            &picker.shell.as_ref().unwrap().terminal,
+            "445241494e5f5348454c4c0d",
+        )
+    });
+    assert!(!harness.picker.quit);
+}
+
+#[test]
+fn companion_shell_browsing_hides_panel_and_agent_exit_parks_owner() {
+    let _env = crate::test_support::env_read();
+    let mut harness = terminal_harness(&["/bin/cat"]);
+    let owner = harness.picker.active.as_ref().unwrap();
+    let worker = owner.worker.clone();
+    let session = owner.session.clone().unwrap();
+    harness.picker.shell = Some(shell_fixture(&harness, "exec /bin/cat"));
+    harness.picker.shell_focused = true;
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    harness.press(&["down"]);
+    harness.buffer(120, 30);
+    assert!(harness.picker.preview_visible);
+    assert!(!harness.picker.shell_visible);
+    assert_eq!(harness.picker.shell_area, Rect::default());
+    assert!(harness.picker.has_session_shell());
+    assert!(harness.picker.parked_shells.is_empty());
+    harness
+        .picker
+        .shell
+        .as_mut()
+        .unwrap()
+        .terminal
+        .paste("HIDDEN_OUTPUT\n")
+        .unwrap();
+    wait_for_pty(&mut harness, |picker| {
+        picker
+            .shell
+            .as_ref()
+            .unwrap()
+            .terminal
+            .contents()
+            .contains("HIDDEN_OUTPUT")
+    });
+
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
+    harness.buffer(120, 30);
+    assert!(harness.picker.shell_visible);
+    assert!(harness.picker.shell_focused);
+    harness
+        .picker
+        .active
+        .as_mut()
+        .unwrap()
+        .terminal
+        .send_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while harness.picker.active.is_some() {
+        let command = harness.picker.poll_terminal();
+        harness.drive(command);
+        assert!(Instant::now() < deadline, "agent did not exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    harness.buffer(120, 30);
+    assert!(harness.picker.shell.is_none());
+    assert_eq!(harness.picker.parked_shells.len(), 1);
+    assert!(!harness.picker.terminal_focused);
+    assert!(!harness.picker.shell_focused);
+    assert!(!harness.picker.shell_visible);
+    harness.picker.parked_shells[0]
+        .terminal
+        .paste("DETACHED_OUTPUT\n")
+        .unwrap();
+    wait_for_pty(&mut harness, |picker| {
+        picker.parked_shells[0]
+            .terminal
+            .contents()
+            .contains("DETACHED_OUTPUT")
+    });
+
+    attach_fixture(&mut harness, &worker, &session);
+    assert!(harness.picker.has_session_shell());
+    assert!(harness.picker.parked_shells.is_empty());
+    let contents = harness.picker.shell.as_ref().unwrap().terminal.contents();
+    assert!(contents.contains("HIDDEN_OUTPUT"), "{contents}");
+    assert!(contents.contains("DETACHED_OUTPUT"), "{contents}");
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+    harness
+        .picker
+        .update(Message::Paste("RESTORED_OUTPUT\n".into()));
+    wait_for_pty(&mut harness, |picker| {
+        picker
+            .shell
+            .as_ref()
+            .unwrap()
+            .terminal
+            .contents()
+            .contains("RESTORED_OUTPUT")
+    });
+    assert!(!harness.picker.quit);
+}
+
+#[test]
+fn companion_shell_switching_sessions_keeps_distinct_ptys_even_on_the_same_computer() {
+    let _env = env_write();
+    let home = crate::test_support::TempDir::new();
+    let _home = EnvVar::set("HOME", home.path());
+    let _shell = EnvVar::set("SHELL", "/bin/sh");
+    let _startup = EnvVar::set("ENV", "/dev/null");
+    let _bash_startup = EnvVar::set("BASH_ENV", "/dev/null");
+    for same_computer in [true, false] {
+        let mut harness = terminal_harness(&["/bin/cat"]);
+        let owner = harness.picker.active.as_ref().unwrap();
+        let worker_a = owner.worker.clone();
+        let session_a = owner.session.clone().unwrap();
+        let worker_b = if same_computer {
+            worker_a.clone()
+        } else {
+            worker("second", "second")
+        };
+        let session_b = session("$1", "other");
+        harness.picker.shell = Some(shell_fixture(
+            &harness,
+            "n=0; while read line; do n=$((n + 1)); printf 'A:%s:%s:%s\\n' \"$$\" \"$n\" \"$line\"; done",
+        ));
+        harness
+            .picker
+            .shell
+            .as_mut()
+            .unwrap()
+            .terminal
+            .paste("before\n")
+            .unwrap();
+        wait_for_pty(&mut harness, |picker| {
+            picker
+                .shell
+                .as_ref()
+                .unwrap()
+                .terminal
+                .contents()
+                .contains(":1:before")
+        });
+        let before = harness.picker.shell.as_ref().unwrap().terminal.contents();
+        let first_line = before.lines().find(|line| line.starts_with("A:")).unwrap();
+        let pid = first_line.split(':').nth(1).unwrap().to_owned();
+
+        attach_fixture(&mut harness, &worker_b, &session_b);
+        assert!(!harness.picker.has_session_shell());
+        assert_eq!(harness.picker.parked_shells.len(), 1);
+        assert!(!harness.picker.shell_visible);
+        assert!(!harness.picker.shell_focused);
+        harness
+            .picker
+            .key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
+        harness.buffer(120, 30);
+        assert!(harness.picker.shell_focused);
+        let shell_b = harness.picker.shell.as_ref().unwrap();
+        assert_eq!(shell_b.worker.key, worker_b.key);
+        assert!(same_session(&shell_b.session, &session_b));
+        harness
+            .picker
+            .update(Message::Paste("printf 'B_%s\\n' READY\n".into()));
+        wait_for_pty(&mut harness, |picker| {
+            picker
+                .shell
+                .as_ref()
+                .unwrap()
+                .terminal
+                .contents()
+                .contains("B_READY")
+        });
+        assert!(
+            !harness
+                .picker
+                .shell
+                .as_ref()
+                .unwrap()
+                .terminal
+                .contents()
+                .contains(":1:before")
+        );
+
+        attach_fixture(&mut harness, &worker_a, &session_a);
+        assert_eq!(harness.picker.parked_shells.len(), 1);
+        assert!(same_session(
+            &harness.picker.parked_shells[0].session,
+            &session_b
+        ));
+        assert!(
+            harness
+                .picker
+                .shell
+                .as_ref()
+                .unwrap()
+                .terminal
+                .contents()
+                .contains(first_line)
+        );
+        harness
+            .picker
+            .key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        harness.picker.update(Message::Paste("after\n".into()));
+        let expected = format!("A:{pid}:2:after");
+        wait_for_pty(&mut harness, |picker| {
+            picker
+                .shell
+                .as_ref()
+                .unwrap()
+                .terminal
+                .contents()
+                .contains(&expected)
+        });
+        assert!(
+            !harness
+                .picker
+                .shell
+                .as_ref()
+                .unwrap()
+                .terminal
+                .contents()
+                .contains("B_READY")
+        );
+        attach_fixture(&mut harness, &worker_b, &session_b);
+        assert!(
+            harness
+                .picker
+                .shell
+                .as_ref()
+                .unwrap()
+                .terminal
+                .contents()
+                .contains("B_READY")
+        );
+        assert!(harness.launched().is_empty());
+    }
+}
+
+#[test]
+fn companion_shell_requires_the_exact_worker_endpoint_and_session_lifetime() {
+    let _env = crate::test_support::env_read();
+    for changed in [
+        "key",
+        "destination",
+        "id",
+        "created",
+        "pid",
+        "start",
+        "socket",
+    ] {
+        let mut harness = terminal_harness(&["/bin/cat"]);
+        harness.picker.shell = Some(shell_fixture(&harness, "exec /bin/cat"));
+        let active = harness.picker.active.as_mut().unwrap();
+        let worker = active.worker.clone();
+        let session = active.session.clone().unwrap();
+        match changed {
+            "key" => active.worker.key.push_str("-changed"),
+            "destination" => active.worker.destination = Some("other@box".into()),
+            "id" => active.session.as_mut().unwrap().id = "$9".into(),
+            "created" => active.session.as_mut().unwrap().created += 1,
+            "pid" => active.session.as_mut().unwrap().server_pid += 1,
+            "start" => active.session.as_mut().unwrap().server_start += 1,
+            "socket" => active
+                .session
+                .as_mut()
+                .unwrap()
+                .socket_path
+                .push_str("-changed"),
+            _ => unreachable!(),
+        }
+        harness.picker.shell_focused = true;
+        harness.buffer(120, 30);
+        assert!(!harness.picker.has_session_shell(), "{changed}");
+        assert!(harness.picker.shell.is_none(), "{changed}");
+        assert_eq!(harness.picker.parked_shells.len(), 1, "{changed}");
+        assert!(!harness.picker.shell_visible, "{changed}");
+        assert!(!harness.picker.shell_focused, "{changed}");
+        let active = harness.picker.active.as_mut().unwrap();
+        active.worker = worker;
+        active.session = Some(session);
+        harness.buffer(120, 30);
+        assert!(harness.picker.has_session_shell(), "{changed}");
+        assert!(harness.picker.parked_shells.is_empty(), "{changed}");
+        let active = harness.picker.active.as_mut().unwrap();
+        active.worker.name.push_str("-renamed");
+        let session = active.session.as_mut().unwrap();
+        session.name.push_str("-renamed");
+        session.activity += 1;
+        session.output += 1;
+        session.windows += 1;
+        harness.buffer(120, 30);
+        assert!(
+            harness.picker.has_session_shell(),
+            "metadata is not a new lifetime"
+        );
+    }
+}
+
+#[test]
+fn companion_shell_parked_output_drains_and_exit_never_steals_focus() {
+    let _env = crate::test_support::env_read();
+    for (terminal_focused, shell_focused) in [(true, false), (true, true), (false, false)] {
+        let mut harness = terminal_harness(&["/bin/cat"]);
+        let worker = harness.picker.active.as_ref().unwrap().worker.clone();
+        harness.picker.shell = Some(shell_fixture(
+            &harness,
+            "read line; i=0; while [ \"$i\" -lt 1024 ]; do \
+             printf 'background-output-background-output-background-output\\n'; i=$((i + 1)); done; \
+             printf 'PARKED_DRAINED\\n'; read line; exit 7",
+        ));
+        attach_fixture(&mut harness, &worker, &session("$1", "other"));
+        harness.picker.shell = Some(shell_fixture(&harness, "exec /bin/cat"));
+        harness.picker.terminal_focused = terminal_focused;
+        harness.picker.shell_focused = shell_focused;
+        harness.buffer(120, 30);
+        let started = harness.picker.active.as_ref().unwrap().started;
+        let generation = harness.picker.generation;
+        harness.picker.parked_shells[0]
+            .terminal
+            .paste("\n")
+            .unwrap();
+        wait_for_pty(&mut harness, |picker| {
+            picker.parked_shells[0]
+                .terminal
+                .contents()
+                .contains("PARKED_DRAINED")
+        });
+        harness.picker.parked_shells[0]
+            .terminal
+            .paste("\n")
+            .unwrap();
+        wait_for_pty(&mut harness, |picker| picker.parked_shells.is_empty());
+        assert_eq!(harness.picker.terminal_focused, terminal_focused);
+        assert_eq!(harness.picker.shell_focused, shell_focused);
+        assert_eq!(harness.picker.active.as_ref().unwrap().started, started);
+        assert_eq!(harness.picker.generation, generation);
+        assert!(harness.picker.has_session_shell());
+        assert!(
+            !harness
+                .picker
+                .shell
+                .as_ref()
+                .unwrap()
+                .terminal
+                .contents()
+                .contains("PARKED_DRAINED")
+        );
+        assert!(!harness.picker.quit);
+    }
+}
+
+#[test]
+fn companion_shell_reconcile_removes_only_confirmed_gone_owners_on_that_endpoint() {
+    let _env = crate::test_support::env_read();
+    let mut harness = terminal_harness(&["/bin/cat"]);
+    let owner = harness.picker.active.as_ref().unwrap();
+    let worker_a = owner.worker.clone();
+    let session_a = owner.session.clone().unwrap();
+    let session_b = session("$1", "other");
+    let mut changed_endpoint = worker_a.clone();
+    changed_endpoint.destination = Some("other@box".into());
+    harness.picker.shell = Some(shell_fixture(&harness, "exec /bin/cat"));
+    attach_fixture(&mut harness, &changed_endpoint, &session_a);
+    harness.picker.shell = Some(shell_fixture(&harness, "exec /bin/cat"));
+    attach_fixture(&mut harness, &worker_a, &session_b);
+    harness.picker.shell = Some(shell_fixture(&harness, "exec /bin/cat"));
+    harness.picker.shell_focused = true;
+    for status in [Status::Unreachable, Status::ProbeFailed] {
+        assert!(
+            harness
+                .picker
+                .update(Message::Checked(failed(&worker_a, status, "unavailable")))
+                .is_none()
+        );
+        assert!(harness.picker.has_session_shell());
+        assert_eq!(harness.picker.parked_shells.len(), 2);
+    }
+    harness
+        .picker
+        .reconcile_shells(&ready(&worker("unrelated", "unrelated"), Vec::new()));
+    assert!(harness.picker.has_session_shell());
+    assert_eq!(harness.picker.parked_shells.len(), 2);
+    harness
+        .picker
+        .reconcile_shells(&ready(&worker_a, vec![session_a.clone()]));
+    assert!(harness.picker.shell.is_none());
+    assert!(!harness.picker.shell_focused);
+    assert!(harness.picker.active.is_some());
+    assert_eq!(harness.picker.parked_shells.len(), 2);
+    let mut replacement = session_a.clone();
+    replacement.created += 1;
+    harness
+        .picker
+        .reconcile_shells(&ready(&worker_a, vec![replacement]));
+    assert_eq!(harness.picker.parked_shells.len(), 1);
+    assert_eq!(
+        harness.picker.parked_shells[0].worker.destination,
+        changed_endpoint.destination
+    );
+    harness
+        .picker
+        .reconcile_shells(&ready(&changed_endpoint, Vec::new()));
+    assert!(harness.picker.parked_shells.is_empty());
+}
+
+#[test]
+fn companion_shell_explicit_end_closes_only_its_exact_owner() {
+    let _env = crate::test_support::env_read();
+    let mut harness = terminal_harness(&["/bin/cat"]);
+    let owner = harness.picker.active.as_ref().unwrap();
+    let worker = owner.worker.clone();
+    let session_a = owner.session.clone().unwrap();
+    let session_b = session("$1", "other");
+    harness.picker.shell = Some(shell_fixture(&harness, "exec /bin/cat"));
+    attach_fixture(&mut harness, &worker, &session_b);
+    harness.picker.shell = Some(shell_fixture(&harness, "exec /bin/cat"));
+    harness.picker.shell_focused = true;
+    let mut replacement = session_a.clone();
+    replacement.created += 1;
+    harness.picker.close_session_shell(&worker, &replacement);
+    assert_eq!(harness.picker.parked_shells.len(), 1);
+    let mut changed_endpoint = worker.clone();
+    changed_endpoint.destination = Some("changed@box".into());
+    harness
+        .picker
+        .close_session_shell(&changed_endpoint, &session_a);
+    assert_eq!(harness.picker.parked_shells.len(), 1);
+    harness.picker.close_session_shell(&worker, &session_a);
+    assert!(harness.picker.parked_shells.is_empty());
+    assert!(harness.picker.has_session_shell());
+    assert!(harness.picker.shell_focused);
+    assert!(same_session(
+        &harness.picker.shell.as_ref().unwrap().session,
+        &session_b
+    ));
+    harness.picker.close_session_shell(&worker, &session_b);
+    assert!(harness.picker.shell.is_none());
+    assert!(!harness.picker.shell_focused);
+    assert!(harness.picker.terminal_focused);
+    assert!(harness.picker.active.is_some());
+}
+
+#[test]
+fn companion_shell_tab_reaches_both_ptys_and_shift_arrows_choose_focus_idempotently() {
+    let _env = crate::test_support::env_read();
+    let script = input_probe_script(1);
+    let mut harness = terminal_harness(&["/bin/sh", "-c", &script]);
+    harness.picker.shell = Some(shell_fixture(&harness, &script));
+    harness.buffer(120, 30);
+    wait_for_pty(&mut harness, |picker| {
+        picker
+            .active
+            .as_ref()
+            .unwrap()
+            .terminal
+            .contents()
+            .contains("INPUT_READY")
+            && picker
+                .shell
+                .as_ref()
+                .unwrap()
+                .terminal
+                .contents()
+                .contains("INPUT_READY")
+    });
+    for (code, focused) in [(KeyCode::Right, true), (KeyCode::Left, false)] {
+        for kind in [
+            event::KeyEventKind::Press,
+            event::KeyEventKind::Repeat,
+            event::KeyEventKind::Repeat,
+        ] {
+            harness
+                .picker
+                .key(KeyEvent::new_with_kind(code, KeyModifiers::SHIFT, kind));
+            assert!(harness.picker.terminal_focused);
+            assert_eq!(harness.picker.shell_focused, focused);
+        }
+        harness.buffer(120, 30);
+        harness.press(&["tab"]);
+        assert_eq!(
+            harness.picker.shell_focused, focused,
+            "Tab must remain PTY input"
+        );
+    }
+    wait_for_pty(&mut harness, |picker| {
+        received_hex(&picker.active.as_ref().unwrap().terminal, "09")
+            && received_hex(&picker.shell.as_ref().unwrap().terminal, "09")
+    });
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    assert!(!harness.picker.terminal_focused);
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn companion_shell_shift_arrows_without_an_associated_companion_reach_the_agent() {
+    let _env = crate::test_support::env_read();
+    for parked in [false, true] {
+        let script = input_probe_script(12);
+        let mut harness = terminal_harness(&["/bin/sh", "-c", &script]);
+        if parked {
+            harness.picker.shell = Some(shell_fixture(&harness, "exec /bin/cat"));
+            harness.picker.active.as_mut().unwrap().session = Some(session("$1", "other"));
+            harness.buffer(120, 30);
+        }
+        wait_for_pty(&mut harness, |picker| {
+            picker
+                .active
+                .as_ref()
+                .unwrap()
+                .terminal
+                .contents()
+                .contains("INPUT_READY")
+        });
+        for code in [KeyCode::Right, KeyCode::Left] {
+            harness.picker.key(KeyEvent::new(code, KeyModifiers::SHIFT));
+            assert!(harness.picker.terminal_focused);
+            assert!(!harness.picker.shell_focused);
+            assert!(harness.picker.shell.is_none());
+        }
+        assert_eq!(harness.picker.parked_shells.len(), usize::from(parked));
+        wait_for_pty(&mut harness, |picker| {
+            received_hex(
+                &picker.active.as_ref().unwrap().terminal,
+                "1b5b313b32431b5b313b3244",
+            )
+        });
+    }
+}
+
+#[test]
+fn companion_shell_modified_shift_arrows_reach_each_focused_child() {
+    let _env = crate::test_support::env_read();
+    let script = input_probe_script(36);
+    let mut harness = terminal_harness(&["/bin/sh", "-c", &script]);
+    harness.picker.shell = Some(shell_fixture(&harness, &script));
+    harness.buffer(120, 30);
+    wait_for_pty(&mut harness, |picker| {
+        picker
+            .active
+            .as_ref()
+            .unwrap()
+            .terminal
+            .contents()
+            .contains("INPUT_READY")
+            && picker
+                .shell
+                .as_ref()
+                .unwrap()
+                .terminal
+                .contents()
+                .contains("INPUT_READY")
+    });
+    for focused in [false, true] {
+        harness.picker.shell_focused = focused;
+        for modifiers in [
+            KeyModifiers::SHIFT | KeyModifiers::ALT,
+            KeyModifiers::SHIFT | KeyModifiers::CONTROL,
+            KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL,
+        ] {
+            for code in [KeyCode::Right, KeyCode::Left] {
+                harness.picker.key(KeyEvent::new(code, modifiers));
+                assert!(harness.picker.terminal_focused);
+                assert_eq!(harness.picker.shell_focused, focused);
+            }
+        }
+    }
+    let expected = "1b5b313b34431b5b313b34441b5b313b36431b5b313b36441b5b313b38431b5b313b3844";
+    wait_for_pty(&mut harness, |picker| {
+        received_hex(&picker.active.as_ref().unwrap().terminal, expected)
+            && received_hex(&picker.shell.as_ref().unwrap().terminal, expected)
+    });
+    assert!(harness.launched().is_empty());
 }
 
 fn sign_in_harness() -> Harness {

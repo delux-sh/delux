@@ -1,6 +1,6 @@
 [package]
 name = "delux"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Browse, create, and attach to tmux sessions across your computers over SSH"

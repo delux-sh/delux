@@ -26,6 +26,35 @@ const IO_CALLS: usize = 32;
 const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
 // tmux can hide the cursor before emitting its synchronized-frame marker.
 const CURSOR_HIDE_GRACE: Duration = Duration::from_millis(50);
+// Resizing can make an agent replay its history across several tmux frames.
+const RESIZE_MIN_HOLD: Duration = Duration::from_millis(200);
+const RESIZE_QUIET: Duration = Duration::from_millis(100);
+const RESIZE_MAX_HOLD: Duration = Duration::from_secs(1);
+
+struct ResizeRedraw {
+    started: Instant,
+    last_output: Option<Instant>,
+}
+
+impl ResizeRedraw {
+    fn waiting(&self, now: Instant) -> bool {
+        let elapsed = now.duration_since(self.started);
+        elapsed < RESIZE_MAX_HOLD
+            && (elapsed < RESIZE_MIN_HOLD
+                || self
+                    .last_output
+                    .is_none_or(|last| now.duration_since(last) < RESIZE_QUIET))
+    }
+
+    fn restart_quiet_wait(redraw: &mut Option<Self>) {
+        redraw
+            .get_or_insert_with(|| Self {
+                started: Instant::now(),
+                last_output: None,
+            })
+            .last_output = None;
+    }
+}
 
 #[derive(Default)]
 struct RenderedScreen {
@@ -114,9 +143,21 @@ struct Replies {
     synchronized: Option<Instant>,
     display: RenderedScreen,
     captured_frame: bool,
+    resize_redraw: Option<ResizeRedraw>,
 }
 
 impl Replies {
+    fn holding_resize(&mut self) -> bool {
+        let Some(redraw) = &self.resize_redraw else {
+            return false;
+        };
+        if redraw.waiting(Instant::now()) {
+            return true;
+        }
+        self.resize_redraw = None;
+        false
+    }
+
     fn synchronizing(&self) -> bool {
         self.synchronized
             .is_some_and(|started| started.elapsed() < SYNC_TIMEOUT)
@@ -126,7 +167,10 @@ impl Replies {
         if enabled {
             // Repeated begins must not postpone the safety deadline.
             self.synchronized.get_or_insert_with(Instant::now);
-        } else if self.synchronized.take().is_some() && !self.captured_frame {
+        } else if self.synchronized.take().is_some()
+            && !self.captured_frame
+            && !self.holding_resize()
+        {
             // Keep a complete frame even if another begins in the same read.
             // Bound capture work: a stream of tiny frames must not multiply
             // the PTY read budget by thousands of whole-screen copies.
@@ -417,6 +461,9 @@ impl EmbeddedTerminal {
     }
 
     fn process_output(&mut self, bytes: &[u8]) {
+        if let Some(redraw) = &mut self.parser.callbacks_mut().resize_redraw {
+            redraw.last_output = Some(Instant::now());
+        }
         self.parser.callbacks_mut().captured_frame = false;
         let mut start = 0;
         for (index, &byte) in bytes.iter().enumerate() {
@@ -517,7 +564,11 @@ impl EmbeddedTerminal {
         };
         rustix::termios::tcsetwinsize(self.master_fd(), size)?;
         self.parser.set_size(rows, cols);
-        self.parser.callbacks_mut().synchronized = None;
+        let callbacks = self.parser.callbacks_mut();
+        callbacks.synchronized = None;
+        if !callbacks.display.buffer.area.is_empty() {
+            ResizeRedraw::restart_quiet_wait(&mut callbacks.resize_redraw);
+        }
         self.display_dirty = true;
         Ok(())
     }
@@ -637,7 +688,10 @@ impl EmbeddedTerminal {
     }
 
     fn refresh_display(&mut self) {
-        if !self.display_dirty || self.parser.callbacks().synchronizing() {
+        if !self.display_dirty
+            || self.parser.callbacks_mut().holding_resize()
+            || self.parser.callbacks().synchronizing()
+        {
             return;
         }
         let (screen, callbacks) = self.parser.screen_and_callbacks_mut();
@@ -673,6 +727,7 @@ impl EmbeddedTerminal {
             }
         }
         if focused
+            && self.parser.callbacks().resize_redraw.is_none()
             && let Some((row, col)) = display.cursor
             && row < area.height
             && col < area.width
@@ -1111,9 +1166,125 @@ mod tests {
         display
             .draw(|frame| terminal.render(frame, frame.area(), true))
             .unwrap();
+        assert_eq!(display.backend().buffer()[(0, 0)].symbol(), "n");
+        assert!(!display.backend().cursor_visible());
+        terminal
+            .parser
+            .callbacks_mut()
+            .resize_redraw
+            .as_mut()
+            .unwrap()
+            .started = Instant::now() - RESIZE_MAX_HOLD;
+        display
+            .draw(|frame| terminal.render(frame, frame.area(), true))
+            .unwrap();
         assert_eq!(display.backend().buffer()[(0, 0)].symbol(), "r");
         assert!(display.backend().cursor_visible());
         assert_eq!(display.backend().cursor_position(), (7, 0).into());
+    }
+
+    #[test]
+    fn resize_holds_history_replay_including_completed_tmux_frames_until_quiet() {
+        let _env = crate::test_support::env_read();
+        let mut terminal = shell("sleep 30", 3, 10);
+        let mut display = Terminal::new(TestBackend::new(12, 4)).unwrap();
+        terminal.process_output(b"old");
+        terminal.refresh_display();
+        for (rows, cols) in [(4, 12), (3, 10)] {
+            terminal.resize(rows, cols).unwrap();
+            for chunk in [
+                &b"\x1b[2J\x1b[Hhistory"[..],
+                &b"\x1b[?2026h\x1b[2J\x1b[Hhistory2\x1b[?2026l"[..],
+                &b"\x1bP=1s\x1b\\\x1b[2J\x1b[Hhistory3\x1bP=2s\x1b\\"[..],
+                &b"\x1b[2J\x1b[Hnew\x1b[5n"[..],
+            ] {
+                terminal.process_output(chunk);
+                display
+                    .draw(|frame| terminal.render(frame, frame.area(), true))
+                    .unwrap();
+                assert_eq!(display.backend().buffer()[(0, 0)].symbol(), "o");
+                assert!(!display.backend().cursor_visible());
+            }
+            assert_eq!(terminal.contents(), "new");
+            assert_eq!(
+                terminal
+                    .parser
+                    .callbacks_mut()
+                    .pending
+                    .drain(..)
+                    .collect::<Vec<_>>(),
+                b"\x1b[0n",
+            );
+            let now = Instant::now();
+            let redraw = terminal
+                .parser
+                .callbacks_mut()
+                .resize_redraw
+                .as_mut()
+                .unwrap();
+            redraw.started = now - RESIZE_MIN_HOLD;
+            redraw.last_output = Some(now - RESIZE_QUIET);
+            display
+                .draw(|frame| terminal.render(frame, frame.area(), true))
+                .unwrap();
+            assert_eq!(display.backend().buffer()[(0, 0)].symbol(), "n");
+            assert!(display.backend().cursor_visible());
+            assert_eq!(display.backend().cursor_position(), (3, 0).into());
+            terminal.process_output(b"\x1b[Hold");
+            terminal.refresh_display();
+        }
+    }
+
+    #[test]
+    fn resize_hold_is_bounded_for_silent_and_streaming_children_and_repeated_resizes() {
+        let _env = crate::test_support::env_read();
+        for streaming in [false, true] {
+            let mut terminal = shell("sleep 30", 3, 10);
+            terminal.process_output(b"old");
+            terminal.refresh_display();
+            terminal.resize(4, 12).unwrap();
+            let deadline_start = Instant::now() - RESIZE_MAX_HOLD;
+            terminal
+                .parser
+                .callbacks_mut()
+                .resize_redraw
+                .as_mut()
+                .unwrap()
+                .started = deadline_start;
+            if streaming {
+                terminal.process_output(b"\x1b[Hnew");
+            }
+            terminal.resize(5, 14).unwrap();
+            terminal.refresh_display();
+            assert!(terminal.parser.callbacks().resize_redraw.is_none());
+            let display = &terminal.parser.callbacks().display;
+            assert_eq!(display.buffer.area, Rect::new(0, 0, 14, 5));
+            assert_eq!(
+                display.buffer[(0, 0)].symbol(),
+                if streaming { "n" } else { "o" }
+            );
+            assert_eq!(display.cursor, Some((0, 3)));
+            terminal.resize(5, 14).unwrap();
+            assert!(terminal.parser.callbacks().resize_redraw.is_none());
+        }
+    }
+
+    #[test]
+    fn resize_redraw_waits_for_remote_output_and_a_quiet_gap_but_not_forever() {
+        let now = Instant::now();
+        let mut redraw = ResizeRedraw {
+            started: now,
+            last_output: None,
+        };
+        assert!(redraw.waiting(now + RESIZE_MIN_HOLD));
+        redraw.last_output = Some(now);
+        assert!(redraw.waiting(now + RESIZE_QUIET));
+        assert!(!redraw.waiting(now + RESIZE_MIN_HOLD));
+        redraw.last_output = Some(now + RESIZE_MIN_HOLD);
+        assert!(redraw.waiting(now + RESIZE_MIN_HOLD));
+        assert!(!redraw.waiting(now + RESIZE_MIN_HOLD + RESIZE_QUIET));
+        redraw.last_output = Some(now + RESIZE_MAX_HOLD);
+        assert!(!redraw.waiting(now + RESIZE_MAX_HOLD));
     }
 
     #[test]

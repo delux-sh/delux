@@ -67,6 +67,23 @@ pub struct Choice {
 }
 
 pub fn ssh_command(worker: &Worker, script: &str, interactive: bool, attach: bool) -> Vec<String> {
+    let mut args = ssh_transport_command(worker, interactive, attach, Connection::Shared);
+    args.push(format!("/bin/sh -c {}", shell_quote(script)));
+    args
+}
+
+#[derive(Clone, Copy)]
+enum Connection {
+    Shared,
+    Dedicated,
+}
+
+fn ssh_transport_command(
+    worker: &Worker,
+    interactive: bool,
+    attach: bool,
+    connection: Connection,
+) -> Vec<String> {
     let tty = if attach { "-tt" } else { "-T" };
     let trust = if interactive {
         "StrictHostKeyChecking=ask"
@@ -97,13 +114,36 @@ pub fn ssh_command(worker: &Worker, script: &str, interactive: bool, attach: boo
     if !interactive {
         args.extend(["-o", "BatchMode=yes"].into_iter().map(str::to_owned));
     }
-    crate::ssh_mux::add_options(
-        &mut args,
-        worker
-            .destination
-            .as_deref()
-            .expect("ssh_command requires a remote computer"),
-    );
+    if let Connection::Shared = connection {
+        crate::ssh_mux::add_options(
+            &mut args,
+            worker
+                .destination
+                .as_deref()
+                .expect("ssh_command requires a remote computer"),
+        );
+    } else {
+        args.extend(
+            [
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ControlPath=none",
+                "-o",
+                "ControlPersist=no",
+                "-o",
+                "BatchMode=no",
+                "-o",
+                "RemoteCommand=none",
+                "-o",
+                "ServerAliveInterval=5",
+                "-o",
+                "ServerAliveCountMax=2",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+    }
     args.extend(
         [
             "-o",
@@ -124,9 +164,21 @@ pub fn ssh_command(worker: &Worker, script: &str, interactive: bool, attach: boo
             .expect("ssh_command requires a remote computer")
             .clone(),
     );
-    args.push(format!("/bin/sh -c {}", shell_quote(script)));
     args
 }
+
+pub(crate) fn shell_command(worker: &Worker) -> Vec<String> {
+    if worker.destination.is_some() {
+        ssh_transport_command(worker, true, true, Connection::Dedicated)
+    } else {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|shell| !shell.is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_owned());
+        vec![shell, "-i".to_owned(), "-l".to_owned()]
+    }
+}
+
 pub(crate) fn computer_command(
     worker: &Worker,
     script: &str,
@@ -917,6 +969,113 @@ mod tests {
             path: "/tmp/work".into(),
             agent: None,
         }
+    }
+
+    #[test]
+    fn shell_command_local_executes_literal_shell_with_interactive_login_flags() {
+        let _env = env_write();
+        let root = TempDir::new();
+        let shell = root.path().join("shell with spaces");
+        fs::write(&shell, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
+        let _shell = EnvVar::set("SHELL", &shell);
+        let args = shell_command(&local_worker());
+        let output = Command::new(&args[0]).args(&args[1..]).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"-i\n-l\n");
+    }
+
+    #[test]
+    fn shell_command_local_defaults_to_sh_for_missing_or_empty_shell() {
+        let _env = env_write();
+        let _missing = EnvVar::remove("SHELL");
+        assert_eq!(shell_command(&local_worker()), ["/bin/sh", "-i", "-l"]);
+        let _empty = EnvVar::set("SHELL", "");
+        assert_eq!(shell_command(&local_worker()), ["/bin/sh", "-i", "-l"]);
+    }
+
+    #[test]
+    fn shell_command_remote_overrides_ssh_config_without_a_remote_command() {
+        let _env = env_write();
+        let root = TempDir::new();
+        let config = root.path().join("ssh_config");
+        fs::write(
+            &config,
+            "\
+Host *
+    ControlMaster auto
+    ControlPath /tmp/delux-shell-must-not-use.sock
+    ControlPersist 600
+    BatchMode yes
+    StrictHostKeyChecking no
+    RemoteCommand echo must-not-run
+    RequestTTY no
+    ForwardAgent yes
+    ForwardX11 yes
+    ClearAllForwardings no
+    LocalForward 127.0.0.1:54321 127.0.0.1:12345
+    ServerAliveInterval 0
+    ServerAliveCountMax 99
+",
+        )
+        .unwrap();
+        let worker = Worker {
+            key: "remote:shell-test.invalid".into(),
+            name: "shell-test".into(),
+            destination: Some("user@shell-test.invalid".into()),
+            online: Some(true),
+        };
+        let args = shell_command(&worker);
+        assert_eq!(&args[args.len() - 2..], ["--", "user@shell-test.invalid"]);
+        for option in ["ControlMaster=no", "ControlPath=none", "ControlPersist=no"] {
+            assert!(args.windows(2).any(|pair| pair == ["-o", option]));
+        }
+        let output = match Command::new(&args[0])
+            .arg("-G")
+            .arg("-F")
+            .arg(config)
+            .args(&args[1..])
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                eprintln!("skipping: ssh unavailable");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let settings = String::from_utf8(output.stdout).unwrap();
+        for setting in [
+            "user user",
+            "hostname shell-test.invalid",
+            "controlmaster false",
+            "controlpersist no",
+            "batchmode no",
+            "stricthostkeychecking ask",
+            "requesttty force",
+            "clearallforwardings yes",
+            "forwardagent no",
+            "forwardx11 no",
+            "serveraliveinterval 5",
+            "serveralivecountmax 2",
+        ] {
+            assert!(settings.lines().any(|line| line == setting), "{settings}");
+        }
+        assert!(
+            !settings.contains("delux-shell-must-not-use.sock"),
+            "{settings}"
+        );
+        assert!(!settings.contains("must-not-run"), "{settings}");
+        assert!(
+            !settings
+                .lines()
+                .any(|line| line.starts_with("localforward "))
+        );
     }
 
     #[test]
