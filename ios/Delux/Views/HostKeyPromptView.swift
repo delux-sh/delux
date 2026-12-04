@@ -14,7 +14,7 @@ struct HostKeyPromptView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: Spacing.lg) {
-                    Text("Delux has not connected to \(prompt.computer.name) before. The server presented this key:")
+                    Text("Delux has not connected to \(prompt.computer.name) before. The server presented this host key fingerprint:")
 
                     VStack(alignment: .leading, spacing: Spacing.sm) {
                         Text(prompt.fingerprint)
@@ -35,13 +35,13 @@ struct HostKeyPromptView: View {
                     .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: Spacing.sm))
 
                     VStack(alignment: .leading, spacing: Spacing.sm) {
-                        Text("Check it out of band")
+                        Text("Check it on the computer itself")
                             .font(.headline)
-                        Text("Compare the fingerprint with one obtained without this connection — on the computer itself run")
-                        Text("ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub")
+                        Text("For a standard Mac or Linux SSH setup, run this in Terminal on the computer to list its host key fingerprints:")
+                        Text("for key in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf \"$key\"; done")
                             .font(.callout.monospaced())
                             .textSelection(.enabled)
-                        Text("(or the matching file for the key type), or ask whoever runs the server. Trust it only if every character matches. Delux stores the key for \(prompt.computer.hostname):\(String(prompt.computer.port)) and refuses to connect if it ever changes.")
+                        Text("Compare this fingerprint with the results, or ask whoever runs the server to verify it through another trusted channel. Trust it only if every character matches one of that computer's fingerprints. Delux stores the key for \(prompt.computer.hostname):\(String(prompt.computer.port)) and refuses to connect if it changes.")
                     }
                     .font(.subheadline)
                 }

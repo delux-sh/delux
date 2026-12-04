@@ -10,16 +10,34 @@ private struct DashboardAttentionReview: Identifiable {
     var id: String { request.id }
 }
 
+private enum DashboardSheet: Identifiable {
+    case form(ComputerFormTarget)
+    case newSession(Computer)
+    case reportingSetup
+    case review(DashboardAttentionReview)
+    case hostKey(HostKeyPrompt)
+    case signIn(SignInPrompt)
+
+    var id: String {
+        switch self {
+        case .form(let target): return "form.\(target.id?.uuidString ?? "new")"
+        case .newSession(let computer): return "session.\(computer.id)"
+        case .reportingSetup: return "reporting"
+        case .review(let review): return "review.\(review.id)"
+        case .hostKey(let prompt): return "hostKey.\(prompt.id)"
+        case .signIn(let prompt): return "signIn.\(prompt.id)"
+        }
+    }
+}
+
 /// A cross-computer inbox alongside the complete computer inventory.
 struct DashboardView: View {
     @Environment(AppModel.self) private var model
-    @State private var form: ComputerFormTarget?
+    @State private var sheet: DashboardSheet?
+    @State private var isDismissingSheet = false
     @State private var setAsideError: String?
-    @State private var newSessionComputer: Computer?
-    @AppStorage("dashboard.mode.v1") private var mode = DashboardMode.attention
-    @State private var attentionReview: DashboardAttentionReview?
+    @AppStorage("dashboard.mode.v1") private var mode = DashboardMode.browse
     @State private var attentionOpenError: String?
-    @State private var showingReportingSetup = false
 
     var body: some View {
         @Bindable var model = model
@@ -30,7 +48,7 @@ struct DashboardView: View {
                 .toolbar {
                     ToolbarItem(placement: .primaryAction) {
                         Button {
-                            form = .new
+                            sheet = .form(.new)
                         } label: {
                             Label("Add Computer", systemImage: "plus")
                         }
@@ -46,18 +64,45 @@ struct DashboardView: View {
                     }
                 }
         }
-        .sheet(item: $form) { target in
-            ComputerFormView(target: target)
+        .sheet(item: Binding(
+            get: { sheet },
+            set: { if $0 == nil { dismissSheet() } else { sheet = $0 } }
+        ), onDismiss: {
+            isDismissingSheet = false
+            presentPendingPrompt()
+        }) { target in
+            switch target {
+            case .form(let form):
+                ComputerFormView(target: form)
+            case .newSession(let computer):
+                NewSessionView(computer: computer)
+            case .reportingSetup:
+                ReportingSetupView()
+            case .review(let review):
+                reviewSheet(review)
+            case .hostKey(let prompt):
+                HostKeyPromptView(prompt: prompt)
+            case .signIn(let prompt):
+                SignInView(prompt: prompt) { computer in
+                    sheet = .form(prompt.configurationRevision == nil ? .discovered(computer) : .edit(prompt.computer))
+                    model.cancelSignIn(prompt)
+                }
+            }
         }
-        .sheet(item: $newSessionComputer) { computer in
-            NewSessionView(computer: computer)
+        .onChange(of: model.hostKeyPrompt?.id) { _, _ in
+            if case .hostKey(let prompt) = sheet, model.hostKeyPrompt?.id != prompt.id {
+                dismissSheet()
+            }
+            presentPendingPrompt()
         }
-        .sheet(isPresented: $showingReportingSetup) {
-            ReportingSetupView()
+        .onChange(of: model.signInPrompt?.id) { _, _ in
+            if case .signIn(let prompt) = sheet, model.signInPrompt?.id != prompt.id {
+                dismissSheet()
+            }
+            presentPendingPrompt()
         }
-        .sheet(item: $attentionReview) { review in
-            reviewSheet(review)
-        }
+        .onChange(of: model.browseRequest) { _, _ in mode = .browse }
+        .onAppear { presentPendingPrompt() }
         .alert("Session changed", isPresented: Binding(
             get: { attentionOpenError != nil },
             set: { if !$0 { attentionOpenError = nil } }
@@ -65,9 +110,6 @@ struct DashboardView: View {
             Button("OK", role: .cancel) { attentionOpenError = nil }
         } message: {
             Text(attentionOpenError ?? "")
-        }
-        .sheet(item: $model.hostKeyPrompt) { prompt in
-            HostKeyPromptView(prompt: prompt)
         }
         .alert("End Session?", isPresented: Binding(
             get: { model.endSessionPrompt != nil },
@@ -111,6 +153,29 @@ struct DashboardView: View {
 
     private var title: String { "Delux" }
 
+    private func dismissSheet() {
+        guard let current = sheet else { return }
+        isDismissingSheet = true
+        sheet = nil
+        switch current {
+        case .signIn(let prompt):
+            model.cancelSignIn(prompt)
+        case .hostKey(let prompt):
+            if model.hostKeyPrompt?.id == prompt.id { model.hostKeyPrompt = nil }
+        default:
+            break
+        }
+    }
+
+    private func presentPendingPrompt() {
+        guard sheet == nil, !isDismissingSheet else { return }
+        if let prompt = model.hostKeyPrompt {
+            sheet = .hostKey(prompt)
+        } else if let prompt = model.signInPrompt {
+            sheet = .signIn(prompt)
+        }
+    }
+
     @ViewBuilder
     private var content: some View {
         if let storageError = model.storageError {
@@ -136,17 +201,6 @@ struct DashboardView: View {
                 }
             }
             .accessibilityIdentifier(AccessibilityID.dashboard)
-        } else if model.computers.isEmpty {
-            ContentUnavailableView {
-                Label("No computers yet", systemImage: "desktopcomputer")
-            } description: {
-                Text("Add a computer you can reach over SSH. Tailscale and other VPN addresses work when that VPN app is connected.")
-            } actions: {
-                Button("Add Computer") { form = .new }
-                    .buttonStyle(.borderedProminent)
-                    .accessibilityIdentifier(AccessibilityID.emptyDashboard)
-            }
-            .accessibilityIdentifier(AccessibilityID.dashboard)
         } else if mode == .attention {
             attentionFeed
                 .accessibilityIdentifier(AccessibilityID.dashboard)
@@ -168,14 +222,54 @@ struct DashboardView: View {
                         computer: computer,
                         state: model.state(computer.id),
                         isOnline: model.isOnline,
-                        onEdit: { form = .edit(computer) },
-                        onNewSession: { newSessionComputer = computer }
+                        onEdit: { sheet = .form(.edit(computer)) },
+                        onNewSession: { sheet = .newSession(computer) }
                     )
                 }
+                nearbySection
             }
             .listStyle(.insetGrouped)
             .refreshable { await refreshDashboard() }
             .accessibilityIdentifier(AccessibilityID.dashboard)
+        }
+    }
+
+    private var nearbySection: some View {
+        Section {
+            if let error = model.nearby.error {
+                Text(error).foregroundStyle(.secondary)
+            } else if model.nearbyCandidates.isEmpty {
+                Text("No new computers found nearby yet.")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(model.nearbyCandidates) { candidate in
+                Button {
+                    model.requestSignIn(for: candidate)
+                } label: {
+                    HStack {
+                        Image(systemName: "desktopcomputer")
+                        VStack(alignment: .leading) {
+                            Text(candidate.name)
+                            Text("\(candidate.address.hostname):\(String(candidate.address.port))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text("Connect").font(.subheadline)
+                    }
+                }
+                .accessibilityIdentifier(AccessibilityID.browseNearbyComputer(candidate.id))
+            }
+            Button("Enter an Address Manually") { sheet = .form(.new) }
+                .accessibilityIdentifier(AccessibilityID.emptyDashboard)
+        } header: {
+            Text("Nearby computers")
+        } footer: {
+            if model.nearbyCandidates.isEmpty {
+                Text("On a Mac, turn on Remote Login in System Settings → General → Sharing. Use the same Wi-Fi and allow Delux's Local Network access in iPhone Settings. For VPNs or other networks, enter the address manually.")
+            } else {
+                Text("Choose a computer to sign in. You will verify its host key fingerprint before Delux sends credentials.")
+            }
         }
     }
 
@@ -213,7 +307,7 @@ struct DashboardView: View {
             onRestore: { model.attentionCards.restore($0) },
             onReview: { card, choice in
                 guard let source = model.attentionCards.source(card.id) else { return }
-                attentionReview = DashboardAttentionReview(request: AttentionReviewRequest(card: card, choiceID: choice), source: source)
+                sheet = .review(DashboardAttentionReview(request: AttentionReviewRequest(card: card, choiceID: choice), source: source))
             },
             onVisible: { model.attentionCards.loadPreview($0) },
             onHidden: { model.attentionCards.hidePreview($0) },
@@ -266,7 +360,7 @@ struct DashboardView: View {
                     Text("Unverified means neither an agent status nor a live reporter was observed. It does not prove a reporter is missing; shells may not need one. Inspect reporting setup before installing or restarting.")
                         .foregroundStyle(.secondary)
                 }
-                Button("Set up reporting") { showingReportingSetup = true }
+                Button("Set up reporting") { sheet = .reportingSetup }
                     .accessibilityIdentifier(AccessibilityID.reportingSetup)
                 Button("Browse all computers and sessions") { mode = .browse }
                     .accessibilityIdentifier(AccessibilityID.attentionCoverage + ".browse")
@@ -376,11 +470,13 @@ struct DashboardView: View {
 
 enum ComputerFormTarget: Identifiable {
     case new
+    case discovered(Computer)
     case edit(Computer)
 
     var id: UUID? {
         switch self {
         case .new: return nil
+        case .discovered(let computer): return computer.id
         case .edit(let computer): return computer.id
         }
     }
@@ -408,21 +504,21 @@ private struct ComputerSection: View {
         HStack(alignment: .firstTextBaseline, spacing: Spacing.sm) {
             VStack(alignment: .leading, spacing: Spacing.xs) {
                 Text(computer.name)
-                    .font(.subheadline)
-                    .fontWeight(.regular)
+                    .font(.headline)
                     .textCase(nil)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.primary)
                 let address = state.connectedAddress ?? SSHAddress(hostname: computer.hostname, port: computer.port)
                 Text("\(computer.username)@\(address.hostname):\(String(address.port))\(address == computer.lanAddress ? " · LAN" : "")")
                     .font(.caption.monospaced())
                     .textCase(nil)
+                    .foregroundStyle(.secondary)
             }
             Spacer()
             statusCaption
             Menu {
                 Button("New Session", systemImage: "plus.rectangle.on.rectangle", action: onNewSession)
                     .accessibilityIdentifier(AccessibilityID.computerNewSession(computer.id))
-                Button("Refresh", systemImage: "arrow.clockwise") { model.refresh(computer.id) }
+                Button("Refresh", systemImage: "arrow.clockwise") { model.connect(computer.id) }
                     .accessibilityIdentifier(AccessibilityID.computerRefresh(computer.id))
                 Button("Edit Computer", systemImage: "pencil", action: onEdit)
                     .accessibilityIdentifier(AccessibilityID.computerEdit(computer.id))
@@ -478,9 +574,27 @@ private struct ComputerSection: View {
             }
         case .failed(let message):
             StatusRow(symbol: "exclamationmark.triangle", title: "Could not load sessions", detail: message, tint: .red) {
-                Button("Retry") { model.refresh(computer.id) }
+                Button("Retry") { model.connect(computer.id) }
                     .buttonStyle(.bordered)
                     .accessibilityIdentifier(AccessibilityID.computerRefresh(computer.id) + ".retry")
+            }
+            .accessibilityIdentifier(AccessibilityID.computerStatus(computer.id))
+            staleSessions
+        case .authenticationRequired(let error):
+            StatusRow(symbol: "person.crop.circle.badge.exclamationmark", title: "Sign in required",
+                      detail: error.localizedDescription, tint: .orange) {
+                if error.canSignInWithPassword {
+                    Button("Sign In") { model.requestSignIn(for: computer, after: error) }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier(AccessibilityID.computerSignIn(computer.id))
+                } else {
+                    Button("Edit Computer", action: onEdit)
+                        .buttonStyle(.bordered)
+                }
+                if computer.authentication == .key {
+                    Button("Retry Saved Key") { model.connect(computer.id) }
+                        .buttonStyle(.bordered)
+                }
             }
             .accessibilityIdentifier(AccessibilityID.computerStatus(computer.id))
             staleSessions
@@ -497,7 +611,10 @@ private struct ComputerSection: View {
                 title: "Host key changed — connection blocked",
                 detail: "The key this computer presented is not the one you trusted. Someone may be intercepting the connection. If the server was reinstalled, forget the stored key in Edit Computer and verify the new fingerprint out of band.\nTrusted: \(expected)\nReceived: \(received)",
                 tint: .red
-            )
+            ) {
+                Button("Edit Computer", action: onEdit)
+                    .buttonStyle(.bordered)
+            }
             .accessibilityIdentifier(AccessibilityID.computerStatus(computer.id))
         }
         }

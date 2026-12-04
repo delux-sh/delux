@@ -16,7 +16,7 @@ struct Computer: Codable, Identifiable, Hashable {
     var hostname: String
     var port: Int = 22
     var username: String
-    var authentication: AuthenticationKind = .key
+    var authentication: AuthenticationKind = .password
     var hostKeyFingerprint: String?
     /// An alternate route to the same SSH server, verified with the same pinned key.
     var lanAddress: SSHAddress?
@@ -114,7 +114,7 @@ struct AttentionInbox {
                     availability = state.isRefreshing ? .checking : .checked
                 case .idle, .loading:
                     availability = .checking
-                case .failed, .hostKeyUnknown, .hostKeyChanged:
+                case .failed, .authenticationRequired, .hostKeyUnknown, .hostKeyChanged:
                     availability = .unavailable
                 }
             }

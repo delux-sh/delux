@@ -5,12 +5,14 @@ struct TerminalScreen: View {
     @Environment(AppModel.self) private var model
     let controller: TerminalSessionController
     @State private var keyboardShown = false
+    @State private var attachmentPicker: AttachmentSelection?
 
     var body: some View {
         VStack(spacing: 0) {
             if let banner = banner {
                 ConnectionBanner(banner: banner, controller: controller)
             }
+            attachmentStatus
             TerminalHostView(controller: controller, isConnected: controller.state.isConnected, keyboardShown: $keyboardShown)
         }
         // UIKit owns both keyboard avoidance and the bottom safe area.
@@ -21,8 +23,10 @@ struct TerminalScreen: View {
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 0) {
                     Text(controller.route.sessionName)
-                        .font(.headline.monospaced())
+                        .font(.subheadline.monospaced())
                         .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .truncationMode(.middle)
                     HStack(spacing: Spacing.xs) {
                         Circle()
                             .fill(statusColor)
@@ -35,6 +39,23 @@ struct TerminalScreen: View {
                     .accessibilityIdentifier(AccessibilityID.terminalStatus)
                 }
                 .accessibilityElement(children: .contain)
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    Section("Upload to \(controller.computer.name)") {
+                        ForEach(AttachmentSelection.Source.allCases, id: \.self) { source in
+                            Button(source.rawValue) {
+                                keyboardShown = false
+                                controller.beginAttachment(source)
+                            }
+                        }
+                    }
+                    Text("Up to 100 MiB. Inserts a path without sending.")
+                } label: {
+                    Label("Attach", systemImage: "paperclip")
+                }
+                .disabled(!controller.state.isConnected || controller.attachmentState.selection != nil)
+                .accessibilityIdentifier("terminal.attach")
             }
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -61,9 +82,68 @@ struct TerminalScreen: View {
                 .accessibilityIdentifier(AccessibilityID.terminalMenu)
             }
         }
+        .onChange(of: controller.attachmentState) { _, state in
+            switch state {
+            case .selecting(let selection): attachmentPicker = selection
+            default: attachmentPicker = nil
+            }
+        }
+        .sheet(item: $attachmentPicker) { selection in
+            AttachmentPicker(selection: selection, controller: controller)
+                .interactiveDismissDisabled()
+        }
         .onDisappear {
             model.terminalDismissed(controller.route)
         }
+    }
+
+    @ViewBuilder
+    private var attachmentStatus: some View {
+        switch controller.attachmentState {
+        case .idle, .selecting:
+            EmptyView()
+        case .preparing:
+            attachmentProgress(title: "Preparing attachment…", progress: nil, detail: nil)
+        case .uploading(_, let name, let sent, let total):
+            attachmentProgress(
+                title: name,
+                progress: total > 0 ? Double(sent) / Double(total) : 0,
+                detail: "\(ByteCountFormatter.string(fromByteCount: sent, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))"
+            )
+        case .inserting(_, let name):
+            attachmentProgress(title: name, progress: nil, detail: "Uploaded. Waiting to insert the path…")
+        case .failed(let message):
+            HStack(alignment: .top, spacing: Spacing.md) {
+                Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                Text(message).font(.caption)
+                    .textSelection(.enabled)
+                Spacer(minLength: 0)
+                Button("Dismiss") { controller.cancelAttachment() }
+            }
+            .padding()
+            .background(Color(.secondarySystemBackground))
+            .accessibilityIdentifier("terminal.attachment.error")
+        }
+    }
+
+    private func attachmentProgress(title: String, progress: Double?, detail: String?) -> some View {
+        HStack(spacing: Spacing.md) {
+            VStack(alignment: .leading, spacing: Spacing.xs) {
+                Text(title).font(.subheadline).lineLimit(1)
+                if let progress {
+                    ProgressView(value: progress)
+                        .accessibilityLabel("Uploading \(title)")
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+                if let detail { Text(detail).font(.caption).foregroundStyle(.secondary) }
+            }
+            Spacer(minLength: 0)
+            Button("Cancel", role: .cancel) { controller.cancelAttachment() }
+        }
+        .padding()
+        .background(Color(.secondarySystemBackground))
+        .accessibilityIdentifier("terminal.attachment.progress")
     }
 
     private var statusText: String {
@@ -74,6 +154,7 @@ struct TerminalScreen: View {
         case .suspended: return "Paused"
         case .disconnected: return "Disconnected"
         case .failed: return "Connection failed"
+        case .authenticationRequired: return "Sign in required"
         case .hostKeyUnknown: return "Host key not verified"
         case .hostKeyChanged: return "Host key changed"
         }
@@ -83,7 +164,7 @@ struct TerminalScreen: View {
         switch controller.state {
         case .connected: return .green
         case .connecting, .reconnecting, .suspended: return .orange
-        case .disconnected, .failed, .hostKeyUnknown, .hostKeyChanged: return .red
+        case .disconnected, .failed, .authenticationRequired, .hostKeyUnknown, .hostKeyChanged: return .red
         }
     }
 
@@ -101,6 +182,10 @@ struct TerminalScreen: View {
             return .init(symbol: "bolt.slash", progress: false, title: "Disconnected", detail: reason ?? "The connection closed. The tmux session keeps running on the computer.", action: .reconnect)
         case .failed(let message):
             return .init(symbol: "exclamationmark.triangle", progress: false, title: "Could not connect", detail: message, action: .reconnect)
+        case .authenticationRequired(let error):
+            return .init(symbol: "person.crop.circle.badge.exclamationmark", progress: false,
+                         title: "Sign in required", detail: error.localizedDescription,
+                         action: error.canSignInWithPassword ? .signIn(error) : .reconnect)
         case .hostKeyUnknown:
             return .init(symbol: "key", progress: false, title: "Host key not verified", detail: "Confirm the computer's fingerprint before Delux signs in.", action: .verifyHostKey)
         case .hostKeyChanged(let expected, let received):
@@ -111,7 +196,10 @@ struct TerminalScreen: View {
 
 private struct ConnectionBanner: View {
     struct Content {
-        enum Action { case reconnect, verifyHostKey }
+        enum Action {
+            case reconnect, verifyHostKey
+            case signIn(SSHAuthenticationError)
+        }
         let symbol: String?
         let progress: Bool
         let title: String
@@ -155,8 +243,19 @@ private struct ConnectionBanner: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .accessibilityIdentifier(AccessibilityID.terminalVerifyHostKey)
+            case .signIn(let error):
+                Button("Sign In") { model.requestSignIn(for: controller.computer, after: error) }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .accessibilityIdentifier(AccessibilityID.terminalSignIn)
             case nil:
                 EmptyView()
+            }
+            if controller.computer.authentication == .key,
+               case .authenticationRequired = controller.state {
+                Button("Retry Saved Key") { controller.reconnect() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
             }
         }
         .padding(.horizontal, Spacing.lg)
