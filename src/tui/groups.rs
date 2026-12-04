@@ -491,7 +491,7 @@ impl Picker {
                 "Enter or click: expand/collapse history.",
             ),
             RowKind::CreateSession => (
-                "Create session".into(),
+                "New session".into(),
                 display(&self.entries[row.entry].worker.name, 160),
                 "Enter, Tab or n: new session here.",
             ),
@@ -501,7 +501,7 @@ impl Picker {
                 "Enter: expand/collapse · n: new session",
             ),
             RowKind::CreateGroup => (
-                "Create new group".into(),
+                "New group".into(),
                 "Organize sessions across computers".into(),
                 "Enter: name a group. No session is created.",
             ),
@@ -564,10 +564,26 @@ impl Picker {
                 ),
                 style,
             ))),
-            RowKind::CreateSession => Some(ListItem::new(Line::styled(
-                fit("Create session…", width),
-                style,
-            ))),
+            RowKind::CreateSession | RowKind::CreateGroup => {
+                let selected = self
+                    .current_row()
+                    .is_some_and(|current| current.kind == row.kind && current.entry == row.entry);
+                Some(ListItem::new(Line::styled(
+                    fit(
+                        if row.kind == RowKind::CreateSession {
+                            "    + New session…"
+                        } else {
+                            "  + New group…"
+                        },
+                        width,
+                    ),
+                    if inactive || selected {
+                        style
+                    } else {
+                        self.tint.secondary()
+                    },
+                )))
+            }
             RowKind::GroupsHeader => Some(ListItem::new(Line::styled(
                 "Groups",
                 if inactive {
@@ -575,10 +591,6 @@ impl Picker {
                 } else {
                     self.tint.secondary()
                 },
-            ))),
-            RowKind::CreateGroup => Some(ListItem::new(Line::styled(
-                fit("Create new group…", width),
-                style,
             ))),
             RowKind::GroupHeader(group) => Some(ListItem::new(Line::styled(
                 format!(

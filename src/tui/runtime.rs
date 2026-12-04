@@ -66,6 +66,7 @@ impl Picker {
             self.selection = Selection::Computer(active.worker.key.clone());
         }
         self.terminal_focused = false;
+        self.terminal_expanded = false;
         self.terminal_visible = false;
         self.terminal_error = None;
         if result == Ok(exit_codes::INTERRUPTED) {
@@ -455,6 +456,7 @@ fn execute_command(
             // Drop only the previous client, never its server or the SSH master.
             picker.active = None;
             picker.terminal_focused = false;
+            picker.terminal_expanded = false;
             picker.terminal_visible = false;
             if let Some((_, cancel)) = picker.preview_inflight.take() {
                 cancel.cancel();
@@ -612,6 +614,9 @@ pub fn run_picker(cancel: &Cancel, opts: &Options) -> Result<i32, String> {
         terminal
             .draw(|frame| picker.render(frame))
             .map_err(|error| error.to_string())?;
+        if picker.help.is_some() {
+            terminal.hide_cursor().map_err(|error| error.to_string())?;
+        }
         let wait = Duration::from_millis(if picker.active.is_some() { 16 } else { 100 })
             .min(Duration::from_millis(120).saturating_sub(tick.elapsed()));
         if event::poll(wait).map_err(|error| error.to_string())? {

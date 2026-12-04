@@ -16,6 +16,10 @@ use std::rc::Rc;
 mod continuity;
 #[path = "group_tests.rs"]
 mod groups;
+#[path = "help_tests.rs"]
+mod help;
+#[path = "terminal_view_tests.rs"]
+mod terminal_view;
 const NOW: i64 = 1_000_000;
 
 fn discovery(workers: Vec<Worker>, warning: String) -> crate::workers::DiscoveryReport {
@@ -1663,7 +1667,7 @@ fn sidebar_status_moves_keep_the_selected_computer() {
             failed(&recovering, Status::AuthRequired, "Sign in"),
         ],
     );
-    harness.press(&["down"]);
+    harness.press(&["down", "down"]);
     assert_eq!(
         harness.picker.selection,
         Selection::Computer("recovering".into())
@@ -1677,7 +1681,6 @@ fn sidebar_status_moves_keep_the_selected_computer() {
         "recovering"
     );
     assert!(!harness.rendered(100, 20).contains("Other computers"));
-    harness.press(&["down"]);
     let selected =
         crate::workspaces::Identity::from_session(&harness.picker.selected_session().unwrap().1);
     harness.picker.update(Message::Checked(failed(
@@ -1723,7 +1726,7 @@ fn known_offline_computers_start_below_the_divider_but_can_recover() {
     let divider = view.find("Other computers").expect("offline section");
     assert!(view.find("working").unwrap() < divider, "{view}");
     assert!(view.find("offline-box").unwrap() > divider, "{view}");
-    harness.press(&["down"]);
+    harness.press(&["down", "down"]);
     assert_eq!(
         harness.picker.selection,
         Selection::Computer("offline".into())
@@ -1785,7 +1788,7 @@ fn unified_list_orders_computers_and_authenticates_inline() {
         .map(|name| view.find(name).unwrap_or_else(|| panic!("{name}:\n{view}")))
         .collect();
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{view}");
-    harness.press(&["down", "down", "down"]);
+    harness.press(&["down", "down", "down", "down"]);
     let view = harness.rendered(160, 30);
     assert!(
         view.contains("Permission denied") && view.contains("Press u"),
@@ -2052,6 +2055,10 @@ fn sixty_column_focus_keeps_terminal_visible() {
 #[test]
 fn sixty_column_sign_in_keeps_its_hints_and_layouts() {
     let mut harness = sign_in_harness();
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE));
+    assert!(!harness.picker.terminal_expanded);
     let view = harness.rendered(60, 24);
     assert!(harness.picker.terminal_visible);
     let footer = view.lines().last().unwrap();
@@ -2943,7 +2950,7 @@ fn only_explicit_pins_are_shown_and_saved() {
         "attaching does not save history"
     );
     // Pinning another session saves it; it then appears in the pinned section.
-    harness.press(&["G", "f"]);
+    harness.press(&["G", "up", "f"]);
     let saved = harness.effects.borrow().states.last().cloned().unwrap();
     assert!(saved.is_pinned("b", "side"), "{saved:?}");
     assert_eq!(saved.recent, harness.picker.state.recent);
@@ -3042,11 +3049,11 @@ fn pinned_rows_keep_their_computer_visible_in_the_sidebar() {
         .position(|line| line.trim() == "Groups")
         .expect("groups section");
     assert_eq!(groups, header + 5, "one blank line after the pins");
-    assert!(sidebar[groups + 1].contains("Create new group"));
+    assert!(sidebar[groups + 1].contains("+ New group…"));
     assert_eq!(computers, groups + 3);
     assert!(sidebar[computers - 1].trim().is_empty());
     assert!(sidebar[computers + 1].contains("studio"));
-    harness.press(&["g", "down", "down", "down", "down", "down", "enter"]);
+    harness.press(&["g", "down", "down", "down", "down", "enter"]);
     let launched = harness.launched();
     assert_eq!(launched[0].worker.key, "a");
     assert_eq!(launched[0].session.as_ref().unwrap().id, "$0");

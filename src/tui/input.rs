@@ -16,6 +16,18 @@ use crate::workers::{validate_destination, with_user};
 
 impl Picker {
     pub(super) fn key(&mut self, key: KeyEvent) -> Option<Command> {
+        if let Some(help) = &mut self.help {
+            if help.key(key) {
+                self.help = None;
+            }
+            return None;
+        }
+        if key.code == KeyCode::F(1) && key.modifiers.is_empty() {
+            if key.kind == KeyEventKind::Press {
+                self.help = Some(super::help::Help::new(self));
+            }
+            return None;
+        }
         if key.kind == KeyEventKind::Release {
             return None;
         }
@@ -38,6 +50,27 @@ impl Picker {
         if self.group_dialog.is_some() {
             return self.group_key(key);
         }
+        if key.code == KeyCode::F(6)
+            && key.modifiers.is_empty()
+            && self.input.is_none()
+            && self.add_input.is_none()
+            && !self.filtering
+            && self
+                .active
+                .as_ref()
+                .is_none_or(|active| active.session.is_some())
+        {
+            if key.kind == KeyEventKind::Repeat {
+                return None;
+            }
+            if self.shows_terminal() {
+                self.terminal_expanded = !self.terminal_expanded;
+                self.terminal_focused = true;
+            } else {
+                self.notice = "Focus a connected terminal before using F6.".into();
+            }
+            return None;
+        }
         if key.code == KeyCode::BackTab
             || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
         {
@@ -46,6 +79,7 @@ impl Picker {
                 self.notice.clear();
             }
             self.terminal_focused = false;
+            self.terminal_expanded = false;
             return None;
         }
         if self.terminal_focused {
@@ -132,6 +166,9 @@ impl Picker {
             return None;
         }
         match key.code {
+            KeyCode::Char('?') if key.kind == KeyEventKind::Press => {
+                self.help = Some(super::help::Help::new(self));
+            }
             KeyCode::F(2) => self.open_workspace_settings(),
             KeyCode::Char('w') => self.open_resume(),
             KeyCode::Char('i') => self.open_details(),
@@ -462,6 +499,10 @@ impl Picker {
     }
 
     pub(super) fn mouse(&mut self, event: MouseEvent) -> Option<Command> {
+        if let Some(help) = &mut self.help {
+            help.mouse(event.kind);
+            return None;
+        }
         self.show_scroll_hint = false;
         if self.group_dialog.is_some() || self.continuity.panel.is_some() {
             return None;
@@ -613,6 +654,9 @@ impl Picker {
     }
 
     pub(super) fn paste(&mut self, text: &str) -> Option<Command> {
+        if self.help.is_some() {
+            return None;
+        }
         if self.group_dialog.is_some() {
             self.group_paste(text);
             return None;

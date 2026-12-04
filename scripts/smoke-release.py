@@ -191,9 +191,9 @@ def smoke(executable, version, root):
             picker.wait("fixture rendering and raw terminal mode", lambda:
                         b"release-smoke" in picker.output and
                         not (termios.tcgetattr(picker.fd)[3] & termios.ICANON))
-            # End selects the sole session under its computer row; Enter
-            # opens the actual embedded tmux client, not a source-built proxy.
-            picker.send(b"\x1b[F\r")
+            # Filter by the fixture name before accepting and opening it.
+            # Trailing creation controls are not session-selection shortcuts.
+            picker.send(b"/release-smoke\r\r")
             picker.wait("embedded tmux attachment", lambda: attached() == "1")
             marker = root / phase
             command = f"printf '%s' {phase} > {shlex.quote(str(marker))}\r"
