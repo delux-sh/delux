@@ -153,6 +153,10 @@ def validate_record(value):
     identity(value.get('session'))
     require(text(value.get('name'), 256) and not any(c in value['name'] for c in ':.'), "Invalid session name.")
     require(integer(value.get('updated')), "Invalid workspace timestamp.")
+    lineage = value.get('lineage')
+    if lineage is not None:
+        require(isinstance(lineage, dict) and integer(lineage.get('restored_at')), "Invalid workspace lineage.")
+        identity(lineage.get('previous'))
     windows = value.get('windows')
     require(isinstance(windows, list) and 0 < len(windows) <= MAX_WINDOWS, "Invalid workspace windows.")
     pane_ids = []
@@ -257,31 +261,45 @@ def encoded(value):
 
 
 class Store:
+    def __init__(self, read_only=False):
+        self.read_only = read_only
+
     def __enter__(self):
         self.fds = []
         try:
-            self.root = directory(root_path())
+            try:
+                self.root = directory(root_path(), create=not self.read_only)
+            except FileNotFoundError:
+                if self.read_only:
+                    return None
+                raise
             self.fds.append(self.root)
-            os.fchmod(self.root, 0o700)
-            self.lock = os.open('.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=self.root)
+            if not self.read_only:
+                os.fchmod(self.root, 0o700)
+            flags = os.O_RDONLY if self.read_only else os.O_RDWR | os.O_CREAT
+            self.lock = os.open('.lock', flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=self.root)
             self.fds.append(self.lock)
             info = os.fstat(self.lock)
             require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1, "Unsafe workspace lock.")
-            os.fchmod(self.lock, 0o600)
+            if not self.read_only:
+                os.fchmod(self.lock, 0o600)
             try:
-                fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                mode = fcntl.LOCK_SH if self.read_only else fcntl.LOCK_EX
+                fcntl.flock(self.lock, mode | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise WorkspaceError("Another workspace operation is active; rescan before retrying.")
             for name in ('records', 'omp', 'tombstones'):
-                try:
-                    os.mkdir(name, 0o700, dir_fd=self.root)
-                    os.fsync(self.root)
-                except FileExistsError:
-                    pass
+                if not self.read_only:
+                    try:
+                        os.mkdir(name, 0o700, dir_fd=self.root)
+                        os.fsync(self.root)
+                    except FileExistsError:
+                        pass
                 fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.root)
                 self.fds.append(fd)
                 require(os.fstat(fd).st_uid == os.getuid(), "Unsafe workspace directory ownership.")
-                os.fchmod(fd, 0o700)
+                if not self.read_only:
+                    os.fchmod(fd, 0o700)
                 setattr(self, name, fd)
             return self
         except BaseException:
@@ -321,6 +339,26 @@ class Store:
         require(len(records) <= MAX_RECORDS, "Too many saved workspaces.")
         return records
 
+    def pending_restarts(self):
+        result = []
+        total = 0
+        with os.scandir(self.root) as entries:
+            for count, entry in enumerate(entries, 1):
+                require(count <= MAX_RECORDS * MAX_PANES, "Workspace store exceeds file limit.")
+                if not entry.name.startswith('restart-'):
+                    continue
+                key = entry.name[len('restart-'):]
+                require(HEX.fullmatch(key), "Invalid restart marker filename.")
+                data = read_file(self.root, entry.name)
+                require(data is not None, "Restart marker disappeared during inspection.")
+                total += len(data)
+                require(total <= LIMIT and len(result) < MAX_RECORDS, "Too many pending restart markers.")
+                value = json.loads(data)
+                require(isinstance(value, dict) and integer(value.get('started')), "Invalid restart marker.")
+                identity(value.get('session'))
+                result.append(key)
+        return sorted(result)
+
     def sidecars(self):
         result = []
         total = 0
@@ -346,6 +384,13 @@ class Store:
     def save(self, record):
         validate_record(record)
         if read_file(self.tombstones, record['id']) is None:
+            if record.get('lineage') is None:
+                data = read_file(self.records, record['id'] + '.json')
+                if data is not None:
+                    previous = validate_record(json.loads(data))
+                    require(previous['id'] == record['id'], "Workspace filename mismatch.")
+                    if previous['session'] == record['session'] and previous.get('lineage') is not None:
+                        record = dict(record, lineage=previous['lineage'])
             atomic(self.records, record['id'] + '.json', encoded(record))
 
     def save_sidecar(self, value):
@@ -485,6 +530,9 @@ class Tmux:
 
 
 def merge(record, sidecars, previous=None):
+    if previous and previous['id'] == record['id'] and previous['session'] == record['session']:
+        if record.get('lineage') is None and previous.get('lineage') is not None:
+            record['lineage'] = previous['lineage']
     for window in record['windows']:
         for pane in window['panes']:
             matches = [s for s in sidecars if s['session'] == record['session'] and s['pane_id'] == pane['id']]
@@ -516,23 +564,33 @@ def prune_sidecars(store, sidecars, live, records):
     return retained
 
 
-def snapshot(store, tmux, capture=False):
+def snapshot(store, tmux=None, capture=False):
     records = store.load()
     sidecars = store.sidecars()
-    live = tmux.sessions()
+    target_live = tmux.sessions() if tmux is not None else []
+    live = list(target_live)
+    checked_sockets = {session['socket_path'] for session in target_live}
+    saved_sockets = {record['session']['socket_path'] for record in records.values()}
+    for socket in sorted(saved_sockets - checked_sockets):
+        sessions = Tmux(socket).sessions()
+        require(all(session['socket_path'] == socket for session in sessions),
+                "tmux inventory returned a different socket; liveness is unknown.")
+        live.extend(sessions)
+        require(len(live) <= MAX_RECORDS, "Scoped tmux inventory exceeds session limit.")
     pending = {}
     if capture:
-        for session in live:
+        for session in target_live:
             record = tmux.capture(session)
             interrupted = read_file(store.root, 'restart-' + record['id']) is not None
             if read_file(store.tombstones, record['id']) is None and not interrupted:
                 pending[record['id']] = merge(record, sidecars, records.get(record['id']))
-        require(live == tmux.sessions(), "tmux inventory changed during capture.")
+        require(target_live == tmux.sessions(), "tmux inventory changed during capture.")
     for key, record in records.items():
         if key not in pending:
             pending[key] = merge(record, sidecars)
     require(len(pending) <= MAX_RECORDS, "Too many saved workspaces.")
-    result = {'records': sorted(pending.values(), key=lambda r: r['id']), 'live': live, 'recording': store.enabled()}
+    result = {'records': sorted(pending.values(), key=lambda r: r['id']), 'live': live,
+              'recording': store.enabled(), 'pending_restarts': store.pending_restarts()}
     encoded(result)
     if capture:
         for record in result['records']:
@@ -690,7 +748,7 @@ def restore(store, tmux, requested):
     before = snapshot(store, tmux)
     require(record['session'] not in Tmux(record['session']['socket_path']).sessions(),
             "Workspace is still running on its captured tmux socket.")
-    for session in before['live']:
+    for session in tmux.sessions():
         require(session != record['session'], "Workspace is already running.")
         require(tmux.field(session['id'] + ':', 'session_name') != record['name'], "A running session already has this name.")
         require(tmux.field(session['id'] + ':', '@delux_workspace_id') != record['id'], "This workspace already has a restored runtime.")
@@ -735,7 +793,9 @@ def restore(store, tmux, requested):
     tmux.guarded(session, ['set-option', '-t', sid, 'default-size', default_size])
     # Persist the new lifetime before launching OMP. A failed partial restore is
     # a live workspace, never permission to blindly replay commands on retry.
-    recovery = dict(record, session=session, updated=int(time.time()))
+    restored_at = int(time.time())
+    recovery = dict(record, session=session, updated=restored_at,
+                    lineage={'previous': record['session'], 'restored_at': restored_at})
     store.save(recovery)
     mappings = []
     for index, window in enumerate(record['windows']):
@@ -792,7 +852,7 @@ def restore(store, tmux, requested):
                 store.save_sidecar(sidecar)
     captured = tmux.capture(session)
     require(captured['id'] == record['id'], "Restored workspace claim changed.")
-    store.save(merge(captured, store.sidecars()))
+    store.save(merge(captured, store.sidecars(), recovery))
     os.unlink(attempt, dir_fd=store.root)
     os.fsync(store.root)
     return session
@@ -846,6 +906,11 @@ def execute(request, source=None):
     action = request.get('action')
     if action == 'record':
         return record_event(request)
+    if action == 'inspect':
+        with Store(read_only=True) as store:
+            result = snapshot(store) if store is not None else {
+                'records': [], 'live': [], 'recording': False, 'pending_restarts': []}
+            return {'snapshot': result, 'restored': None, 'detail': ''}
     require(action in ('scan', 'disable', 'forget', 'restart', 'stop', 'install_omp'), "Unknown workspace action.")
     with Store() as store:
         tmux = Tmux()

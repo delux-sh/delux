@@ -4,6 +4,7 @@ mod agents;
 mod ansi;
 mod app;
 mod cancel;
+mod continuity;
 mod crt;
 mod directory_completion;
 mod display;

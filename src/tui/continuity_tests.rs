@@ -1,0 +1,1241 @@
+use super::*;
+use crate::continuity::{Change, Intent, WorkId};
+use crate::state::WorkspaceHost;
+use crate::workspaces::{Action, Identity, Reply, Snapshot};
+
+fn refresh_failure(harness: &mut Harness, computer: &Worker) {
+    let generation = match harness.picker.rescan(false) {
+        Command::Discover { generation, .. } => generation,
+        _ => unreachable!(),
+    };
+    harness.picker.update(Message::Discovered {
+        generation,
+        result: Ok(discovery(
+            vec![computer.clone()],
+            "Tailscale service unavailable".into(),
+        )),
+    });
+    harness.picker.update(Message::Inventory {
+        generation,
+        inventory: Some(failed(computer, Status::Unreachable, "connection refused")),
+    });
+    harness.picker.update(Message::Inventory {
+        generation,
+        inventory: None,
+    });
+}
+
+#[test]
+fn continuity_kept_running_work_attaches_without_recovery_recording() {
+    let computer = worker("local", "Laptop");
+    let live = session("$3", "project");
+    let mut harness = Harness::new(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![live.clone()])],
+    );
+    harness.press(&["w"]);
+    assert!(harness.rendered(80, 24).contains("No work to resume"));
+    harness.press(&["esc", "i", "k", "esc", "w", "enter"]);
+    assert_eq!(harness.launched().len(), 1);
+    assert_eq!(harness.launched()[0].session.as_ref(), Some(&live));
+    assert!(!harness.picker.state.remember_workspaces);
+    assert!(harness.picker.workspace_tick(Instant::now()).is_none());
+}
+
+#[test]
+fn continuity_complete_is_user_owned_and_reopen_is_reversible() {
+    let computer = worker("local", "Laptop");
+    let mut live = session("$3", "project");
+    live.agent = Some(crate::tmux::AgentStatus {
+        state: AgentState::Done,
+        since: Some(NOW),
+    });
+    let mut harness = Harness::new(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![live.clone()])],
+    );
+    harness.press(&["i", "k", "esc", "w"]);
+    assert!(harness.rendered(80, 24).contains("Kept"));
+    harness.press(&["i", "c", "esc"]);
+    assert!(harness.rendered(80, 24).contains("No work to resume"));
+    harness.press(&["c"]);
+    assert!(harness.rendered(80, 24).contains("Complete"));
+    harness.press(&["i", "o", "k", "esc"]);
+    assert!(harness.rendered(80, 24).contains("Kept"));
+    assert_eq!(harness.picker.entries[0].sessions(), &[live]);
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn continuity_cached_pins_and_groups_survive_failure_empty_inventory_and_restart() {
+    let dir = crate::test_support::TempDir::new();
+    let path = dir
+        .path()
+        .join("continuity.json")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let computer = remote("node-id", "Buildbox", "alice@box");
+    let live = session("$3", "project");
+    let mut harness = Harness::new(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![live.clone()])],
+    );
+    harness.picker.continuity.path = Some(path.clone());
+    harness.picker.observe_work(&computer, &[live]);
+    harness.press(&[
+        "f",
+        "i",
+        "k",
+        "esc",
+        "m",
+        "n",
+        "Project group",
+        "enter",
+        "esc",
+    ]);
+    refresh_failure(&mut harness, &computer);
+    let view = harness.rendered(120, 40);
+    assert!(
+        view.contains("project") && view.contains("Cached") && view.contains("Pinned"),
+        "{view}"
+    );
+    assert!(harness.picker.entries[0].sessions().is_empty());
+    assert!(harness.picker.selected_session().is_none());
+    harness.press(&["w", "enter"]);
+    assert!(harness.launched().is_empty());
+    assert!(harness.rendered(80, 24).contains("Cannot prove"));
+    let state = harness.picker.state.clone();
+    let mut restarted = Harness::with_state(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![])],
+        state,
+    );
+    restarted.picker.continuity.catalog = crate::continuity::load(&path).unwrap();
+    restarted.picker.continuity.path = Some(path);
+    restarted.picker.rebuild();
+    let view = restarted.rendered(120, 40);
+    assert!(
+        view.contains("Project group") && view.contains("project") && view.contains("Cached"),
+        "{view}"
+    );
+    assert!(
+        view.contains("Computers") && view.contains("project") && view.contains("Cached"),
+        "{view}"
+    );
+    assert!(restarted.picker.entries[0].sessions().is_empty());
+}
+
+#[test]
+fn continuity_unkept_observations_do_not_fill_resume_and_reused_names_do_not_inherit_intent() {
+    let computer = worker("local", "Laptop");
+    let original = session("$3", "project");
+    let mut harness = Harness::new(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![original.clone()])],
+    );
+    refresh_failure(&mut harness, &computer);
+    harness.press(&["w"]);
+    assert!(harness.rendered(80, 24).contains("No work to resume"));
+    let host = WorkspaceHost::from_worker(&computer);
+    harness.picker.save_continuity(Change::Intent {
+        host: &host,
+        id: &WorkId::Runtime(Identity::from_session(&original)),
+        intent: Intent::Kept,
+    });
+    let mut replacement = original.clone();
+    replacement.created += 1;
+    harness
+        .picker
+        .observe_work(&computer, &[replacement.clone()]);
+    harness.picker.entries[0].update_inventory(ready(&computer, vec![replacement]), false);
+    assert!(harness.picker.resume_work(0).is_none());
+    assert!(harness.launched().is_empty());
+    assert_eq!(
+        harness.picker.continuity.catalog.work[1].intent,
+        Intent::Open
+    );
+}
+
+#[test]
+fn continuity_scope_hides_cached_work_and_blocks_recovery_after_destination_change() {
+    let computer = remote("box", "Buildbox", "alice@box");
+    let live = session("$3", "project");
+    let mut harness = Harness::new(vec![computer.clone()], vec![ready(&computer, vec![live])]);
+    harness.press(&["i", "k", "esc"]);
+    let opts = crate::options::Options {
+        local_only: true,
+        ..Default::default()
+    };
+    let report =
+        crate::workers::discover(&Cancel::new(), &crate::workers::Config::default(), &opts)
+            .unwrap();
+    let generation = harness.picker.generation;
+    let command = harness.picker.update(Message::Discovered {
+        generation,
+        result: Ok(report),
+    });
+    if let Some(Command::Scan { workers, .. }) = command {
+        assert!(workers.iter().all(|worker| worker.destination.is_none()));
+    }
+    assert!(!harness.rendered(100, 30).contains("Buildbox"));
+    harness.press(&["w"]);
+    assert!(!harness.rendered(80, 24).contains("project"));
+    assert!(harness.picker.resume_work(0).is_none());
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn continuity_read_only_inspect_and_confirmation_recheck_pending_and_freshness() {
+    let computer = worker("box", "box");
+    let saved = saved_workspace_fixture();
+    let mut harness = Harness::with_state(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![])],
+        State {
+            workspaces: vec![saved.clone()],
+            ..Default::default()
+        },
+    );
+    let Some(Command::Workspace {
+        epoch,
+        worker,
+        action,
+        ..
+    }) = harness.picker.workspace_tick(Instant::now())
+    else {
+        panic!("Inspect existing recovery host");
+    };
+    assert!(matches!(action, Action::Inspect));
+    harness.picker.update(Message::Workspace {
+        epoch,
+        worker,
+        action,
+        result: Ok(Reply {
+            snapshot: Snapshot {
+                records: vec![saved.record.clone()],
+                live: vec![],
+                recording: false,
+                pending_restarts: vec![],
+            },
+            restored: None,
+            detail: String::new(),
+        }),
+    });
+    harness.press(&["w", "enter"]);
+    let view = harness.rendered(80, 24);
+    assert!(
+        view.contains("Restart work") && view.contains("Cancel is default"),
+        "{view}"
+    );
+    harness.picker.clock = Some(Instant::now() + Duration::from_secs(30));
+    assert!(
+        harness
+            .picker
+            .key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+            .is_none()
+    );
+    assert!(harness.rendered(80, 24).contains("expired"));
+    assert!(!harness.picker.state.remember_workspaces);
+    assert!(harness.picker.state.workspace_recorders.is_empty());
+}
+
+#[test]
+fn continuity_pending_restart_never_replays_even_when_runtime_is_absent() {
+    let mut harness = workspace_harness();
+    let Some(Command::Workspace {
+        epoch,
+        worker,
+        action,
+        ..
+    }) = harness.picker.workspace_tick(Instant::now())
+    else {
+        panic!("scan");
+    };
+    let saved = saved_workspace_fixture();
+    harness.picker.update(Message::Workspace {
+        epoch,
+        worker,
+        action,
+        result: Ok(Reply {
+            snapshot: Snapshot {
+                records: vec![saved.record.clone()],
+                live: vec![],
+                recording: true,
+                pending_restarts: vec![saved.record.id.clone()],
+            },
+            restored: None,
+            detail: String::new(),
+        }),
+    });
+    harness.press(&["w", "enter", "y"]);
+    let view = harness.rendered(100, 30);
+    assert!(
+        view.contains("Uncertain restart") && view.contains("Cannot prove"),
+        "{view}"
+    );
+    assert!(harness.picker.workspace_ui.panel.is_none());
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn continuity_malformed_catalog_does_not_erase_pins_or_block_live_attach() {
+    let dir = crate::test_support::TempDir::new();
+    let path = dir
+        .path()
+        .join("continuity.json")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(&path, b"malformed").unwrap();
+    let computer = worker("local", "Laptop");
+    let live = session("$3", "project");
+    let mut harness = Harness::new(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![live.clone()])],
+    );
+    harness.picker.continuity.path = Some(path.clone());
+    harness.picker.observe_work(&computer, &[live]);
+    harness.press(&["f", "enter"]);
+    assert!(harness.picker.state.is_pinned("local", "project"));
+    assert_eq!(harness.launched().len(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), b"malformed");
+    assert!(!harness.picker.continuity.error.is_empty());
+}
+
+#[test]
+fn continuity_submitted_origin_is_saved_without_default_and_not_taken_from_mutable_form() {
+    let computer = worker("local", "Laptop");
+    let mut harness = Harness::new(vec![computer.clone()], vec![ready(&computer, vec![])]);
+    harness.press(&["n", "project", "up"]);
+    let Some(Command::Create { worker, .. }) = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    else {
+        panic!("create");
+    };
+    harness.picker.creation = None;
+    let live = session("$7", "project");
+    harness.picker.update(Message::Created {
+        worker,
+        result: Ok((live.clone(), vec![live])),
+    });
+    let origin = harness.picker.continuity.catalog.work[0]
+        .origin
+        .as_ref()
+        .unwrap();
+    assert_eq!(origin.mode, "Shell");
+    assert_eq!(origin.directory, "~");
+    assert_eq!(origin.submitted, NOW);
+    assert!(harness.picker.state.launcher.is_none());
+}
+
+#[test]
+fn continuity_resume_refocuses_owned_terminal_after_discovery_loss_without_new_attach() {
+    let _environment = crate::test_support::env_read();
+    let mut harness = terminal_harness(&["/bin/cat"]);
+    harness.picker.terminal_focused = false;
+    harness.press(&["i", "k", "esc"]);
+    let computer = harness.picker.entries[0].worker.clone();
+    let started = harness.picker.active.as_ref().unwrap().started;
+    refresh_failure(&mut harness, &computer);
+    harness.picker.clock = Some(Instant::now() + Duration::from_secs(60));
+    harness.press(&["w", "enter"]);
+    assert!(harness.picker.terminal_focused);
+    assert_eq!(harness.picker.active.as_ref().unwrap().started, started);
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn continuity_details_scroll_to_exact_omp_and_lineage_without_launching() {
+    let computer = worker("box", "box");
+    let mut saved = saved_workspace_fixture();
+    saved.record.windows[0].panes[0].omp = Some(crate::workspaces::Omp {
+        session_id: "conversation-123".into(),
+        session_file: "/home/user/history/conversation.jsonl".into(),
+        profile: "work".into(),
+        cwd: "/home/user/project".into(),
+    });
+    saved.record.lineage = Some(Box::new(crate::workspaces::Lineage {
+        previous: Identity {
+            created: 2,
+            ..saved.record.session.clone()
+        },
+        restored_at: NOW,
+    }));
+    let mut harness = Harness::with_state(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![])],
+        State {
+            workspaces: vec![saved],
+            ..Default::default()
+        },
+    );
+    harness.press(&["w", "i"]);
+    let first = harness.rendered(80, 24);
+    assert!(
+        first.contains("Immutable key") && first.contains("Task state"),
+        "{first}"
+    );
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+    let last = harness.rendered(80, 24);
+    assert!(
+        last.contains("conversation-123") && last.contains("Restored at Unix"),
+        "{last}"
+    );
+    assert!(harness.launched().is_empty());
+    assert!(harness.picker.creation_pending.is_none());
+}
+
+#[test]
+fn continuity_unresolved_startup_scope_never_projects_or_probes_saved_remote_work() {
+    let computer = remote("box", "Buildbox", "alice@box");
+    let mut harness = Harness::new(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![session("$3", "project")])],
+    );
+    harness.press(&["i", "k", "esc"]);
+    harness.picker.continuity.scope_initialized = false;
+    harness.picker.continuity.scope_valid = false;
+    harness.picker.entries.clear();
+    harness.picker.open_resume();
+    assert!(!harness.rendered(80, 24).contains("project"));
+    assert!(harness.picker.workspace_tick(Instant::now()).is_none());
+    assert!(harness.picker.resume_work(0).is_none());
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn continuity_confirmation_reloads_scope_after_config_edit() {
+    let dir = crate::test_support::TempDir::new();
+    let config = dir.path().join("cli.json").to_str().unwrap().to_owned();
+    std::fs::write(&config, b"{\"hosts\":{},\"ignore\":[]}").unwrap();
+    let mut harness = workspace_harness();
+    harness.picker.continuity.options = Some(crate::options::Options {
+        config_path: config.clone(),
+        ..Default::default()
+    });
+    deliver_workspace_scan(&mut harness, false);
+    harness.press(&["w", "enter"]);
+    assert!(harness.rendered(80, 24).contains("Cancel is default"));
+    std::fs::write(&config, b"{\"hosts\":{},\"ignore\":[\"box\"]}").unwrap();
+    assert!(
+        harness
+            .picker
+            .key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+            .is_none()
+    );
+    assert!(harness.rendered(80, 24).contains("configuration changed"));
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn continuity_removed_routes_stay_cached_without_becoming_probe_targets() {
+    let local = worker("local", "Laptop");
+    let old = remote("dev", "Old computer", "alice@box");
+    let renamed = remote("devbox", "Renamed computer", "alice@box");
+    for (replacement, warning, ignored) in [
+        (None, "", false),
+        (None, "Tailscale service unavailable", false),
+        (Some(renamed.clone()), "", false),
+        (None, "", true),
+    ] {
+        let live = session("$3", "cached-project");
+        let mut harness = Harness::new(vec![old.clone()], vec![ready(&old, vec![live.clone()])]);
+        harness.press(&["f", "i", "k", "esc"]);
+        let mut config = crate::workers::Config::default();
+        if let Some(worker) = &replacement {
+            config
+                .hosts
+                .insert(worker.key.clone(), worker.destination.clone().unwrap());
+        }
+        if ignored {
+            config.ignore.push(old.key.clone());
+        }
+        let mut workers = vec![local.clone()];
+        workers.extend(replacement);
+        let mut report = discovery(workers.clone(), warning.into());
+        report.scope = crate::workers::DiscoveryScope::new(&config, &Default::default()).unwrap();
+        let Command::Discover { generation, .. } = harness.picker.rescan(false) else {
+            unreachable!();
+        };
+        let Some(Command::Scan {
+            workers: targets, ..
+        }) = harness.picker.update(Message::Discovered {
+            generation,
+            result: Ok(report),
+        })
+        else {
+            panic!("fresh discovery targets must still be scanned");
+        };
+        assert_eq!(targets, workers);
+        assert!(!targets.iter().any(|worker| worker.key == old.key));
+        harness.picker.update(Message::Inventory {
+            generation,
+            inventory: Some(ready(&old, vec![live.clone()])),
+        });
+        harness.picker.update(Message::Inventory {
+            generation,
+            inventory: None,
+        });
+        let view = harness.rendered(120, 40);
+        if ignored {
+            assert!(!view.contains("cached-project"), "{view}");
+            assert!(!view.contains("Old computer"), "{view}");
+        } else {
+            assert!(
+                view.contains("cached-project") && view.contains("Cached"),
+                "{view}"
+            );
+            assert!(view.contains("Pinned"), "{view}");
+            let remembered = harness
+                .picker
+                .entries
+                .iter()
+                .find(|entry| entry.worker.key == old.key)
+                .unwrap();
+            assert_eq!(remembered.status(), Status::ProbeFailed);
+            assert!(remembered.sessions().is_empty());
+            harness.picker.selection = Selection::Computer(old.key.clone());
+            harness.picker.rebuild();
+            let view = harness.rendered(120, 40);
+            assert!(view.contains("has not accepted this route"), "{view}");
+            assert!(!view.contains("try connecting interactively"), "{view}");
+            assert!(!view.contains("enter connect"), "{view}");
+            assert!(harness.picker.activate().is_none());
+            assert!(harness.picker.input.is_none());
+        }
+        harness.press(&["w"]);
+        assert!(
+            harness
+                .picker
+                .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                .is_none()
+        );
+        assert!(harness.picker.workspace_tick(Instant::now()).is_none());
+        assert!(harness.launched().is_empty());
+        let next = harness
+            .picker
+            .update(Message::Checked(ready(&old, vec![live])));
+        assert!(matches!(next, Some(Command::Discover { .. })));
+        assert!(
+            harness
+                .picker
+                .entries
+                .iter()
+                .all(|entry| entry.sessions().is_empty())
+        );
+    }
+}
+
+#[test]
+fn continuity_explicit_scope_hides_unselected_cached_computers_without_probing_them() {
+    let old = remote("old", "Old computer", "alice@old");
+    let selected = remote("selected", "Selected computer", "alice@selected");
+    let mut harness = Harness::new(
+        vec![old.clone()],
+        vec![ready(&old, vec![session("$3", "old-project")])],
+    );
+    harness.press(&["f", "i", "k", "esc"]);
+    let config = crate::workers::Config {
+        hosts: [(selected.key.clone(), selected.destination.clone().unwrap())].into(),
+        ..Default::default()
+    };
+    let options = crate::options::Options {
+        hosts: vec![selected.key.clone()],
+        ..Default::default()
+    };
+    let mut report = discovery(vec![selected.clone()], String::new());
+    report.scope = crate::workers::DiscoveryScope::new(&config, &options).unwrap();
+    let Command::Discover { generation, .. } = harness.picker.rescan(false) else {
+        unreachable!();
+    };
+    let Some(Command::Scan { workers, .. }) = harness.picker.update(Message::Discovered {
+        generation,
+        result: Ok(report),
+    }) else {
+        panic!("explicit worker must be scanned");
+    };
+    assert_eq!(workers, vec![selected]);
+    assert!(!harness.rendered(120, 40).contains("old-project"));
+    assert!(harness.picker.state.is_pinned("old", "old-project"));
+    harness.press(&["w"]);
+    assert!(!harness.rendered(120, 40).contains("old-project"));
+}
+
+#[test]
+fn continuity_stale_running_resume_checks_then_attaches_exact_runtime() {
+    let computer = remote("box", "Buildbox", "alice@box");
+    let live = session("$3", "project");
+    let mut harness = Harness::new(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![live.clone(), session("$9", "other")])],
+    );
+    harness.press(&["i", "k", "esc", "w"]);
+    harness.picker.clock = Some(Instant::now() + Duration::from_secs(16));
+    let command = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(command, Some(Command::Discover { .. })));
+    let view = harness.rendered(100, 30);
+    assert!(view.contains("Checking this work"), "{view}");
+    assert!(!view.contains("Cannot prove"), "{view}");
+    assert!(harness.launched().is_empty());
+    harness.drive(command);
+    harness.press(&["enter"]);
+    let choices = harness.launched();
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0].worker, computer);
+    assert_eq!(choices[0].session.as_ref(), Some(&live));
+}
+
+#[test]
+fn continuity_discovery_removal_keeps_owned_terminal_refocusable() {
+    let _environment = crate::test_support::env_read();
+    let mut harness = terminal_harness(&["/bin/cat"]);
+    harness.picker.terminal_focused = false;
+    harness.press(&["i", "k", "esc"]);
+    let started = harness.picker.active.as_ref().unwrap().started;
+    let Command::Discover { generation, .. } = harness.picker.rescan(false) else {
+        unreachable!();
+    };
+    assert!(
+        harness
+            .picker
+            .update(Message::Discovered {
+                generation,
+                result: Ok(discovery(vec![], String::new())),
+            })
+            .is_none()
+    );
+    assert_eq!(harness.picker.entries[0].status(), Status::ProbeFailed);
+    harness.picker.clock = Some(Instant::now() + Duration::from_secs(60));
+    harness.press(&["w", "enter"]);
+    assert!(harness.picker.terminal_focused);
+    assert_eq!(harness.picker.active.as_ref().unwrap().started, started);
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn continuity_workspace_binding_rebuilds_cached_rows_and_preserves_exact_selection() {
+    let computer = worker("box", "box");
+    let restored = session("$8", "restored-work");
+    let target = session("$9", "exact-target");
+    for select_restored in [false, true] {
+        let mut harness = Harness::new(
+            vec![computer.clone()],
+            vec![ready(&computer, vec![restored.clone(), target.clone()])],
+        );
+        let mut saved = saved_workspace_fixture();
+        harness.picker.persist_state(StateChange::MergeWorkspaces {
+            host: &saved.host,
+            records: std::slice::from_ref(&saved.record),
+        });
+        harness.picker.seed_continuity();
+        harness
+            .picker
+            .update(Message::Checked(ready(&computer, vec![])));
+        let selected = if select_restored { &restored } else { &target };
+        harness.picker.selection = Selection::Cached(
+            saved.host.clone(),
+            WorkId::Runtime(Identity::from_session(selected)),
+            WorkSection::Computer,
+        );
+        harness.picker.rebuild();
+        let Some(Command::Workspace {
+            epoch,
+            worker,
+            action,
+            ..
+        }) = harness.picker.workspace_tick(Instant::now())
+        else {
+            panic!("inspect saved workspace");
+        };
+        assert!(matches!(action, Action::Inspect));
+        saved.record.lineage = Some(Box::new(crate::workspaces::Lineage {
+            previous: saved.record.session.clone(),
+            restored_at: NOW + 1,
+        }));
+        saved.record.session = Identity::from_session(&restored);
+        saved.record.name.clone_from(&restored.name);
+        saved.record.updated += 1;
+        assert!(
+            harness
+                .picker
+                .update(Message::Workspace {
+                    epoch,
+                    worker,
+                    action,
+                    result: Ok(Reply {
+                        snapshot: Snapshot {
+                            records: vec![saved.record.clone()],
+                            live: vec![],
+                            recording: false,
+                            pending_restarts: vec![],
+                        },
+                        restored: None,
+                        detail: String::new(),
+                    }),
+                })
+                .is_none()
+        );
+        let expected = Selection::Cached(
+            saved.host.clone(),
+            if select_restored {
+                WorkId::Workspace(saved.record.id.clone())
+            } else {
+                WorkId::Runtime(Identity::from_session(&target))
+            },
+            WorkSection::Computer,
+        );
+        assert_eq!(harness.picker.selection, expected);
+        assert_eq!(
+            harness
+                .picker
+                .selection_of(harness.picker.current_row().unwrap()),
+            expected
+        );
+        let view = harness.rendered(120, 40);
+        assert!(
+            view.contains("exact-target") && view.contains("restored-work"),
+            "{view}"
+        );
+        harness.press(&["i"]);
+        let details = harness.rendered(120, 40);
+        assert!(
+            details.contains(&format!("Work: {}", selected.name)),
+            "{details}"
+        );
+        assert!(
+            details.contains(&format!("Runtime: {}", selected.id)),
+            "{details}"
+        );
+        assert!(harness.launched().is_empty());
+    }
+}
+
+#[test]
+fn continuity_forget_local_observation_preserves_saved_state_and_owned_process() {
+    let _environment = crate::test_support::env_read();
+    let dir = crate::test_support::TempDir::new();
+    let path = dir
+        .path()
+        .join("continuity.json")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let mut harness = terminal_harness(&["/bin/cat"]);
+    harness.picker.terminal_focused = false;
+    let computer = harness.picker.active.as_ref().unwrap().worker.clone();
+    let live = harness
+        .picker
+        .active
+        .as_ref()
+        .unwrap()
+        .session
+        .clone()
+        .unwrap();
+    let started = harness.picker.active.as_ref().unwrap().started;
+    harness.picker.continuity.path = Some(path.clone());
+    harness
+        .picker
+        .observe_work(&computer, std::slice::from_ref(&live));
+    let saved = saved_workspace_fixture();
+    harness.picker.persist_state(StateChange::MergeWorkspaces {
+        host: &saved.host,
+        records: std::slice::from_ref(&saved.record),
+    });
+    harness.picker.seed_continuity();
+    harness.press(&["f", "m", "n", "Cleanup group", "enter", "esc"]);
+    harness.picker.show_session(&computer.key, &live.id);
+    harness.press(&["i", "k"]);
+    let state = harness.picker.state.clone();
+    assert!(state.is_pinned(&computer.key, &live.name));
+    assert!(state.groups.group_for(&computer.key, &live.name).is_some());
+    let before = crate::continuity::load(&path).unwrap();
+    assert!(
+        harness
+            .rendered(120, 40)
+            .contains("d Forget local observation")
+    );
+    harness.press(&["d", "enter"]);
+    let view = harness.rendered(120, 40);
+    assert!(view.contains("Forget local observation?"), "{view}");
+    assert!(
+        view.contains(
+            "Pins, groups, remote records, conversation history and processes are unchanged"
+        ),
+        "{view}"
+    );
+    assert!(
+        view.contains("Saved or live observations may return"),
+        "{view}"
+    );
+    assert_eq!(crate::continuity::load(&path).unwrap(), before);
+    harness.press(&["esc"]);
+    assert!(harness.rendered(120, 40).contains("Details"));
+    assert_eq!(crate::continuity::load(&path).unwrap(), before);
+    harness.press(&["d"]);
+    assert!(
+        harness
+            .picker
+            .key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+            .is_none()
+    );
+    assert!(crate::continuity::load(&path).unwrap().work.is_empty());
+    assert_eq!(harness.picker.state, state);
+    assert_eq!(harness.picker.active.as_ref().unwrap().started, started);
+    assert!(harness.picker.entries[0].sessions().contains(&live));
+    assert!(harness.picker.creation_pending.is_none());
+    assert!(harness.picker.ending_pending.is_none());
+    assert!(harness.launched().is_empty());
+    harness
+        .picker
+        .observe_work(&computer, std::slice::from_ref(&live));
+    let returned = crate::continuity::load(&path).unwrap();
+    assert_eq!(returned.work.len(), 1);
+    assert_eq!(returned.work[0].id, WorkId::Workspace(saved.record.id));
+    assert_eq!(returned.work[0].intent, Intent::Open);
+}
+
+#[test]
+fn continuity_forget_without_catalog_file_removes_only_captured_observation() {
+    let computer = worker("local", "Laptop");
+    let first = session("$1", "first");
+    let second = session("$2", "second");
+    let mut harness = Harness::new(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![first.clone(), second.clone()])],
+    );
+    harness.press(&["i", "d"]);
+    harness.picker.show_session(&computer.key, &second.id);
+    assert!(
+        harness
+            .picker
+            .key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+            .is_none()
+    );
+    let work = &harness.picker.continuity.catalog.work;
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].runtime, Identity::from_session(&second));
+    assert_eq!(harness.picker.entries[0].sessions(), &[first, second]);
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn continuity_diagnostics_shows_background_recovery_errors() {
+    let mut harness = workspace_harness();
+    let Some(Command::Workspace {
+        epoch,
+        worker,
+        action,
+        ..
+    }) = harness.picker.workspace_tick(Instant::now())
+    else {
+        panic!("workspace capture");
+    };
+    harness.picker.update(Message::Workspace {
+        epoch,
+        worker,
+        action,
+        result: Err("Python 3 is unavailable; capture failed".into()),
+    });
+    harness.picker.open_diagnostics();
+    let view = harness.rendered(120, 40);
+    assert!(
+        view.contains("Recovery: box: Python 3 is unavailable; capture failed"),
+        "{view}"
+    );
+}
+
+#[test]
+fn continuity_removed_discovery_route_cannot_launch_an_already_open_sign_in_form() {
+    let computer = remote("box", "Buildbox", "alice@box");
+    let mut harness = Harness::new(
+        vec![computer.clone()],
+        vec![failed(&computer, Status::AuthRequired, "Permission denied")],
+    );
+    harness.press(&["enter"]);
+    assert!(harness.picker.input.is_some());
+    let Command::Discover { generation, .. } = harness.picker.rescan(false) else {
+        unreachable!();
+    };
+    assert!(
+        harness
+            .picker
+            .update(Message::Discovered {
+                generation,
+                result: Ok(discovery(vec![], String::new())),
+            })
+            .is_none()
+    );
+    assert!(
+        harness
+            .picker
+            .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .is_none()
+    );
+    assert!(harness.picker.notice.contains("remembered only"));
+    assert!(harness.effects.borrow().mappings.is_empty());
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn continuity_explicit_username_change_authorizes_only_its_confirmed_route() {
+    let computer = remote("box", "Buildbox", "wrong@box");
+    let mut harness = Harness::new(
+        vec![computer.clone()],
+        vec![failed(&computer, Status::AuthRequired, "Permission denied")],
+    );
+    harness.press(&["enter"]);
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    harness.press(&["alice", "enter"]);
+    let signed_in = harness.launched()[0].worker.clone();
+    assert_eq!(signed_in.destination.as_deref(), Some("alice@box"));
+    let live = session("$4", "project");
+    assert!(
+        harness
+            .picker
+            .update(Message::Checked(ready(&signed_in, vec![live.clone()])))
+            .is_none()
+    );
+    assert_eq!(
+        harness.picker.selected_session(),
+        Some((signed_in.clone(), live.clone()))
+    );
+    harness.press(&["i", "k", "esc", "w"]);
+    let Some(Command::Launch(choice)) = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    else {
+        panic!("confirmed explicit route must remain resumable");
+    };
+    assert_eq!(choice.worker, signed_in);
+    assert_eq!(choice.session, Some(live));
+    assert!(matches!(
+        harness.picker.update(Message::Checked(ready(
+            &computer,
+            vec![session("$8", "stale")]
+        ))),
+        Some(Command::Discover { .. })
+    ));
+    assert_eq!(
+        harness.picker.entries[0].worker.destination.as_deref(),
+        Some("alice@box")
+    );
+}
+
+#[test]
+fn continuity_cached_selection_attaches_exact_runtime_in_its_browse_section() {
+    let computer = worker("local", "Laptop");
+    let target = session("$3", "project");
+    let other = session("$9", "different-work");
+    let mut harness = Harness::new(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![target.clone(), other.clone()])],
+    );
+    harness.picker.persist_group(GroupChange::Create {
+        name: "Project group",
+        sessions: &[SessionKey {
+            worker: "local".into(),
+            session: "project".into(),
+        }],
+    });
+    harness.picker.persist_state(StateChange::TogglePin {
+        worker: "local",
+        session: "project",
+    });
+    let group = harness.picker.state.groups.groups[0].id;
+    for section in [
+        WorkSection::Computer,
+        WorkSection::Pinned,
+        WorkSection::Group(group),
+    ] {
+        harness
+            .picker
+            .update(Message::Checked(ready(&computer, vec![])));
+        let selected = Selection::Cached(
+            WorkspaceHost::from_worker(&computer),
+            WorkId::Runtime(Identity::from_session(&target)),
+            section,
+        );
+        harness.picker.selection = selected.clone();
+        harness.picker.rebuild();
+        assert_eq!(
+            harness
+                .picker
+                .selection_of(harness.picker.current_row().unwrap()),
+            selected
+        );
+        harness.picker.update(Message::Checked(ready(
+            &computer,
+            vec![other.clone(), target.clone()],
+        )));
+        assert_eq!(harness.picker.selection, selected);
+        let expected = match section {
+            WorkSection::Computer => RowKind::Session,
+            WorkSection::Pinned => RowKind::Pinned,
+            WorkSection::Group(group) => RowKind::GroupSession(group),
+        };
+        assert!(harness.picker.current_row().unwrap().kind == expected);
+        let Some(Command::Launch(choice)) = harness
+            .picker
+            .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        else {
+            panic!("fresh exact cached target must become attachable");
+        };
+        assert_eq!(choice.worker, computer);
+        assert_eq!(choice.session, Some(target.clone()));
+    }
+}
+
+#[test]
+fn continuity_owned_sign_in_refocuses_after_its_route_leaves_discovery() {
+    let _environment = crate::test_support::env_read();
+    let mut harness = sign_in_harness();
+    let started = harness.picker.active.as_ref().unwrap().started;
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    let Command::Discover { generation, .. } = harness.picker.rescan(false) else {
+        unreachable!();
+    };
+    assert!(
+        harness
+            .picker
+            .update(Message::Discovered {
+                generation,
+                result: Ok(discovery(vec![], String::new())),
+            })
+            .is_none()
+    );
+    harness.press(&["enter"]);
+    assert!(harness.picker.terminal_focused);
+    assert_eq!(harness.picker.active.as_ref().unwrap().started, started);
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn continuity_pending_inspect_reports_completion_before_explicit_exact_attach() {
+    let computer = worker("box", "box");
+    let saved = saved_workspace_fixture();
+    let mut harness = Harness::with_state(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![])],
+        State {
+            workspaces: vec![saved.clone()],
+            ..Default::default()
+        },
+    );
+    harness.picker.save_continuity(Change::Intent {
+        host: &saved.host,
+        id: &WorkId::Workspace(saved.record.id.clone()),
+        intent: Intent::Kept,
+    });
+    harness.press(&["w"]);
+    let Some(Command::Workspace {
+        epoch,
+        worker,
+        action,
+        ..
+    }) = harness.picker.workspace_tick(Instant::now())
+    else {
+        panic!("inspect saved workspace");
+    };
+    assert!(matches!(action, Action::Inspect));
+    harness.press(&["enter"]);
+    let waiting = harness.rendered(120, 40);
+    assert_eq!(
+        waiting.matches("Workspace request in progress").count(),
+        1,
+        "{waiting}"
+    );
+    assert!(
+        waiting.contains("Press Enter again after completion"),
+        "{waiting}"
+    );
+    assert!(harness.launched().is_empty());
+    assert!(
+        harness
+            .picker
+            .update(Message::Workspace {
+                epoch,
+                worker,
+                action,
+                result: Ok(Reply {
+                    snapshot: Snapshot {
+                        records: vec![saved.record.clone()],
+                        live: vec![saved.record.session.clone()],
+                        recording: false,
+                        pending_restarts: vec![],
+                    },
+                    restored: None,
+                    detail: String::new(),
+                }),
+            })
+            .is_none()
+    );
+    let complete = harness.rendered(120, 40);
+    assert_eq!(
+        complete.matches("Check complete for box").count(),
+        1,
+        "{complete}"
+    );
+    assert!(
+        complete.contains("Press Enter to attach or review selected work"),
+        "{complete}"
+    );
+    assert!(!complete.contains("request in progress"), "{complete}");
+    assert!(harness.launched().is_empty());
+    let Some(Command::OpenWorkspace {
+        worker, identity, ..
+    }) = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    else {
+        panic!("explicit Enter must recheck the exact session");
+    };
+    assert_eq!(identity, saved.record.session);
+    let live = session("$0", "work");
+    let Some(Command::Launch(choice)) = harness.picker.update(Message::WorkspaceOpened {
+        inventory: ready(&worker, vec![session("$9", "other"), live.clone()]),
+        worker,
+        identity,
+    }) else {
+        panic!("fresh exact runtime must attach");
+    };
+    assert_eq!(choice.worker, computer);
+    assert_eq!(choice.session, Some(live));
+}
+
+#[test]
+fn continuity_pending_resume_keeps_workspace_errors_visible() {
+    let mut harness = workspace_harness();
+    harness.press(&["w"]);
+    let Some(Command::Workspace {
+        epoch,
+        worker,
+        action,
+        ..
+    }) = harness.picker.workspace_tick(Instant::now())
+    else {
+        panic!("workspace check");
+    };
+    harness.press(&["enter"]);
+    assert!(
+        harness
+            .picker
+            .update(Message::Workspace {
+                epoch,
+                worker,
+                action,
+                result: Err("Connection closed before workspace check completed".into()),
+            })
+            .is_none()
+    );
+    let failed = harness.rendered(120, 40);
+    assert_eq!(
+        failed
+            .matches("Connection closed before workspace check completed")
+            .count(),
+        1,
+        "{failed}"
+    );
+    assert!(!failed.contains("request in progress"), "{failed}");
+    assert!(!failed.contains("Check complete for"), "{failed}");
+    harness.picker.clock = Some(Instant::now() + Duration::from_secs(6));
+    assert!(matches!(
+        harness.picker.workspace_tick(harness.picker.clock.unwrap()),
+        Some(Command::Workspace { .. })
+    ));
+    harness.press(&["enter"]);
+    let retrying = harness.rendered(120, 40);
+    assert!(retrying.contains("request in progress"), "{retrying}");
+    assert_eq!(
+        retrying.matches("Connection closed").count(),
+        1,
+        "{retrying}"
+    );
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn continuity_pending_restart_is_not_overridden_by_more_resume_actions() {
+    let mut harness = workspace_harness();
+    deliver_workspace_scan(&mut harness, false);
+    harness.press(&["w", "enter"]);
+    let Some(Command::Workspace {
+        epoch,
+        worker,
+        action,
+        ..
+    }) = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+    else {
+        panic!("explicitly confirmed restart");
+    };
+    assert!(matches!(action, Action::Restart(_)));
+    for code in [KeyCode::Enter, KeyCode::Char('f'), KeyCode::Char('x')] {
+        assert!(
+            harness
+                .picker
+                .key(KeyEvent::new(code, KeyModifiers::NONE))
+                .is_none()
+        );
+    }
+    assert!(harness.rendered(120, 40).contains("request in progress"));
+    let mut record = saved_workspace_fixture().record;
+    record.lineage = Some(Box::new(crate::workspaces::Lineage {
+        previous: record.session.clone(),
+        restored_at: NOW + 1,
+    }));
+    record.session = Identity::from_session(&session("$8", "work"));
+    record.updated += 1;
+    let restored = record.session.clone();
+    let Some(Command::OpenWorkspace { identity, .. }) = harness.picker.update(Message::Workspace {
+        epoch,
+        worker,
+        action,
+        result: Ok(Reply {
+            snapshot: Snapshot {
+                records: vec![record],
+                live: vec![restored.clone()],
+                recording: true,
+                pending_restarts: vec![],
+            },
+            restored: Some(restored.clone()),
+            detail: "Restored explicitly requested workspace".into(),
+        }),
+    }) else {
+        panic!("original restart must retain its exact attachment request");
+    };
+    assert_eq!(identity, restored);
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn continuity_live_selection_does_not_return_to_an_old_cached_server_lifetime() {
+    let computer = worker("local", "Laptop");
+    let old = session("$3", "project");
+    let mut current = old.clone();
+    current.server_pid += 1;
+    let mut harness = Harness::new(vec![computer.clone()], vec![ready(&computer, vec![old])]);
+    harness.picker.show_session("local", "$3");
+    harness
+        .picker
+        .update(Message::Checked(ready(&computer, vec![current.clone()])));
+    assert_eq!(
+        Identity::from_session(&harness.picker.selected_session().unwrap().1),
+        Identity::from_session(&current)
+    );
+    harness.press(&["enter"]);
+    assert_eq!(harness.launched()[0].session, Some(current));
+}

@@ -58,6 +58,8 @@ delux attach dev-box project   # full-terminal attachment, without the picker
 
 LAN discovery works without Tailscale. Use `--local` to skip network discovery, or `--host` to use an explicit SSH destination instead of discovery. You can repeat `--host` and add `--no-local` to show only remote computers. See `delux --help` for all options.
 
+Explicit `--host` destinations still respect configured `ignore` rules; remove the matching exclusion to include one. A picker discovery or configuration error leaves the picker open with a warning and unverified computers rather than exiting. Repair the configuration or connection and press `r` to check again.
+
 Automatic Tailscale discovery includes only untagged, unshared computers whose known owner matches this computer's known owner. Add other computers explicitly with configured `hosts` or `--host`.
 
 An unambiguous LAN advertisement is paired with an existing computer rather than added as a duplicate. Names only nominate routes: an alternate LAN connection must verify the original SSH host identity before authentication. The CLI spends at most three seconds selecting a LAN route before falling back to the normal destination. Existing connections stay on their current route; failed session commands are never replayed on another route.
@@ -83,7 +85,9 @@ Press `s` in Attention to **Set up reporting**. Delux checks native support and 
 | `tab` | Open the highlighted session, reusing its connection if already attached |
 | `shift-tab` | Return to the list without disconnecting |
 | `F2` | Settings, including experimental workspace recovery |
-| `w` | Saved workspaces, when Remember workspaces is enabled |
+| `w` | Resume work, including when remote recording is off |
+| `i` | Computer or work details, with Keep, Complete, and Reopen |
+| `d` | Discovery, connection, and storage diagnostics |
 | `1`–`9` | Open the numbered Needs input session (sidebar focus only) |
 | `v` | View all Attention / return to Browse |
 | `space` | Mark or unmark a session for bulk group assignment |
@@ -109,7 +113,7 @@ The machine running Delux appears under its operating-system hostname, with a tr
 
 **Session groups.** Select **Create new group…** in Browse and press Enter to name an empty group. Press `m` on a session to assign it to a named group, such as Multiples or Parity. Press `space` on several sessions to mark them, then `m` to assign them together. Marking the same session in its group and computer rows selects it only once. The same group can contain sessions from different computers. In the group menu, choose a group and press Enter to assign it, or choose Ungrouped to remove the assignment. Press `n` in that menu to create a group. Choose a named group and press `r` to rename it, or `d` and then `y` to delete it. Deleting a group removes its assignments but never ends sessions.
 
-Groups appears above Computers in the same Browse list, with the computer beside every grouped session. Enter on a group heading collapses or expands its children without hiding their computer rows. Search matches group, computer, and session names; matching children remain visible during a search even if their group is collapsed. There is no layout switch. Pins and Attention keep their existing behavior. Grouping never moves sessions, attaches to a computer, or disconnects the active terminal. Unavailable sessions retain their assignments; a successful scan that confirms a session is gone hides that session until it returns.
+Groups appears above Computers in the same Browse list, with the computer beside every grouped session. Enter on a group heading collapses or expands its children without hiding their computer rows. Search matches group, computer, and session names; matching children remain visible during a search even if their group is collapsed. There is no layout switch. Grouping never moves sessions, attaches to a computer, or disconnects the active terminal. Previously observed work remains as a **Cached** row after a failed or empty inventory. Pins and group assignments remain available, but cached rows cannot impersonate a live session.
 
 Group names, assignments, and collapsed headings are saved locally in `state.json.groups.json` beside the picker state file. Group-only changes do not rewrite the older preferences schema, and older released Delux versions ignore the sidecar. Catalogs from the earlier Groups preview retain their memberships and named-group collapse state; their layout preference no longer applies. Membership uses the stable computer key and exact session name, not the display name or temporary tmux ID. A recreated session with the same computer key and name inherits its group; a session renamed outside Delux needs reassignment. These preferences do not synchronize between Delux installations.
 
@@ -141,13 +145,31 @@ Long directory matches use their actual wrapped height. When the suggestions exc
 
 **End session:** with the list focused, press `x`. Check the session and computer in the confirmation: ending a session closes all its windows and panes and can terminate running programs or agents, losing unsaved work. **Cancel** is selected initially; use Tab or an arrow key to select **End session**, then Enter. Esc cancels. Delux verifies the captured session identity before ending it; a replacement is never selected by name. If the connection fails, the operation may already have happened: Delux rescans without automatically retrying. Detach and quit still leave sessions running.
 
+### Remembered work and diagnostics
+
+Delux remembers computer labels and observed work locally, independently of remote workspace recording. Discovery loss does not remove known work or disconnect an active terminal. Browse, Pins, and Groups distinguish cached observations from live sessions and show their age. `delux list` remains a fresh live inventory.
+
+Press **i** for details. Details show the computer's immutable key and SSH destination, exact tmux lifetime, observed directory and program, last observation, and recovery fidelity. Work launched by Delux also records the submitted launcher, profile, and directory, even when you do not save launcher defaults. Raw launch commands, terminal output, and transcripts are not stored in this catalog. Use the arrow and Page keys to scroll.
+
+In Details, **k** keeps work for later, **c** marks it complete, and **o** reopens it. These are your task states. They never stop processes and never follow agent idle, done, or error status.
+
+Details **d** reviews forgetting only the local observation; **y** confirms and Esc cancels. This leaves processes, pins, Groups, remote recovery records, and conversation history untouched. Live or saved work may appear again after a fresh observation.
+
+Press **w** for **Resume work**. It includes kept work and non-completed saved work that is not confirmed running. Press **c** there to include completed work. Enter attaches to confirmed running work, or reviews recovery of saved work confirmed absent. Unknown, unreachable, stale, changed, or uncertain work cannot authorize a restart. Running work must be kept before it appears in Resume.
+
+Press **d** for diagnostics and **r** to refresh. Diagnostics distinguish missing Tailscale, a stopped service, login requirements, service failures, malformed responses, timeouts, LAN discovery failures, and SSH access problems. Suggested actions are manual. Delux never starts Tailscale, signs you in, or bypasses SSH host-key checks.
+
+Friendly names prefer explicit configuration, then a previously accepted label, then current discovery. Labels never change routing identity. A fresh exact peer ID can fill a missing configured display name without replacing its destination. Scope flags and ignored computers apply to remembered rows and recovery requests.
+
+The private local `state.json.continuity.json` catalog has its own lock and an 8 MiB budget, with at most 256 computers and 1024 work records. It is separate from preferences, Groups, and remote recovery payloads. A malformed or full catalog reports an error rather than overwriting or silently discarding work. Forget local observations in Details to free catalog space. Live browsing remains available.
+
 ### Experimental workspaces
 
-With the sidebar focused, press **F2 → Remember workspaces** to opt in. The setting is **off by default**. Press **w** for saved workspaces. Python 3.9+ and tmux 3.2+ are required on each computer using this experiment; it covers the default tmux server only. No daemon or remote Delux installation is required.
+With the sidebar focused, press **F2**, then **Remember workspaces**, to opt in to remote recording. The setting is **off by default**. Python 3.9+ and tmux 3.2+ are required on each computer using recovery. Recording discovers the default tmux server. No daemon or remote Delux installation is required.
 
 While enabled, Delux periodically records discovered tmux sessions, including sessions started outside Delux: windows, pane layouts, directories, and exact OMP conversation identities where the optional recorder has reported them. Metadata is saved on the session's computer under `$XDG_STATE_HOME/delux/workspaces/` (normally `~/.local/state/delux/workspaces/`). A separate local catalog beside picker state (`state.json.workspaces.json`, bounded to 8 MiB/1024 records) keeps recovery metadata out of the 64 KiB preferences budget; old embedded records migrate on the next update. Each computer retains at most 128 records and 768 KiB of metadata: explicitly forget unused workspaces to make room. Nothing is restarted automatically, and arbitrary shell commands are never replayed.
 
-The workspace list distinguishes **Running**, **Missing**, **Checking**, **Unavailable**, and **Unknown**. Missing means a successful recent check found that exact runtime absent; an SSH error or unreachable computer is not proof that a session stopped. Delux does not infer an OOM kill or reboot as the cause.
+Resume distinguishes **Running**, **Missing**, **Checking**, **Unavailable**, **Unknown**, and uncertain restart outcomes. Missing means a successful recent check found that exact runtime absent on its recorded socket. An SSH error or unreachable computer is not proof that a session stopped. Delux does not infer an OOM kill or reboot as the cause.
 
 - **Enter / Tab:** open a running workspace, or review a restart of one confirmed missing.
 - **x:** review stopping a running workspace. Delux records its structure before ending that exact tmux session. This frees process memory, but is not hibernation: unsaved data and in-flight work can be lost.
@@ -156,11 +178,13 @@ The workspace list distinguishes **Running**, **Missing**, **Checking**, **Unava
 
 Restart recreates the saved windows and panes and lets them resize to the attached terminal. Ordinary panes open fresh `/bin/sh` shells in their saved directories; arbitrary programs, shell variables, and unsaved process memory are not restored. Recorded OMP panes resume their exact saved conversations, not whichever conversation was most recent. A failed OMP launch keeps its pane, diagnostic scrollback and conversation identity for inspection. OMP must be installed and available in the computer's noninteractive PATH, with authentication usable in that environment. Missing history or conflicting live sessions stop recovery. An interrupted request may already have changed the computer: refresh before trying again; Delux never automatically retries a restart.
 
-A partially interrupted restart retains a durable uncertainty marker and refuses replay, even if its SSH process died. Inspect the computer first. Forget permanently abandons that saved recovery record; it does not offer a retry, and the existing runtime stays excluded from recording. OMP history is retained for manual resume in a newly created session. Successfully completed restarts retain the original workspace ID.
+A partially interrupted restart retains a durable uncertainty marker and refuses replay, even if its SSH process died. Inspect the computer manually. Forget permanently abandons that saved recovery record. It does not offer a retry, and the existing runtime stays excluded from recording. OMP history remains available for manual resume in a newly created session. Successful restarts retain the original workspace ID. Details show the previous runtime and restore time when recorded.
 
 For exact OMP recovery, open **F2**, choose **Computer** with Left/Right, then **Set up exact OMP recovery**. Enter the OMP profile (blank for default), review the installation and press **y**. This installs a separate `delux-workspaces.ts` extension in that profile; enabling the experiment alone installs nothing. Restart/resume an already-running OMP yourself at a safe point so it loads the extension. The recorder tracks the main conversation as it starts, switches or branches, including OMP launched manually inside tmux while Delux is closed. Subagents do not replace the main conversation. A conversation is only recoverable after OMP has actually persisted it.
 
-Disabling the experiment retains records and OMP history, hides the workspace browser, and queues recorder shutdowns for previously enabled computers in the current discovery scope. **An offline or out-of-scope computer can keep recording until Delux reaches it again**; Settings shows pending shutdowns. Merely quitting Delux does not disable a previously enabled worker recorder. Recovery is not backup: deleting a computer's OMP history or losing its disk cannot be repaired from the workspace metadata.
+Explicitly reinstall an older OMP recorder through the same setup flow to preserve restored lineage during later captures. Delux does not replace installed recorders automatically. Missing lineage is shown as unknown rather than reconstructed from a session name.
+
+Disabling recording retains saved work and OMP history. Resume remains available. Delux inspects existing recovery hosts without enabling recording, capturing new records, or creating a missing remote store. Disabling queues recorder shutdowns for previously enabled computers in the current scope. **An offline or out-of-scope computer can keep recording until Delux reaches it again.** Settings shows pending shutdowns. Quitting Delux does not disable a previously enabled recorder. Recovery is not backup. Deleted OMP history or a lost disk cannot be repaired from workspace metadata.
 
 **Before enabling recovery, back up your Delux state file.** Enabling it writes fields that Delux 0.3.0 and older reject. For a downgrade, first disable recovery and let reachable computers acknowledge recorder shutdown, then preserve a copy of the current state and workspace catalog and restore your pre-experiment state backup. Offline computers can keep recording until reached; downgrading does not stop them. Do not delete OMP history to reset Delux settings.
 

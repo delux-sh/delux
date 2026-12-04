@@ -20,6 +20,9 @@ impl Picker {
             return None;
         }
         self.show_scroll_hint = false;
+        if self.continuity.panel.is_some() {
+            return self.continuity_key(key);
+        }
         if self.workspace_ui.panel.is_some() {
             return self.workspace_key(key);
         }
@@ -130,7 +133,9 @@ impl Picker {
         }
         match key.code {
             KeyCode::F(2) => self.open_workspace_settings(),
-            KeyCode::Char('w') if self.state.remember_workspaces => self.open_workspaces(),
+            KeyCode::Char('w') => self.open_resume(),
+            KeyCode::Char('i') => self.open_details(),
+            KeyCode::Char('d') => self.open_diagnostics(),
             KeyCode::Char(ch @ '1'..='9') if key.modifiers.is_empty() => {
                 if let Some(index) = self
                     .rows
@@ -323,6 +328,7 @@ impl Picker {
                     return None;
                 }
                 let worker = form.worker.clone();
+                self.continuity.submitted = Some(form.submitted_origin((self.services.now)()));
                 self.stop_launcher_lookup();
                 let cancel = self.cancel.child();
                 self.creation_pending = Some(cancel.clone());
@@ -685,6 +691,21 @@ impl Picker {
     }
 
     fn input_key(&mut self, key: KeyEvent) -> Option<Command> {
+        if key.code == KeyCode::Enter
+            && let Some(input) = self.input.as_ref().filter(|input| input.connect)
+        {
+            let Some(entry) = self.entries.iter().find(|entry| {
+                entry.worker.key == input.key
+                    && entry.worker.destination.as_deref() == Some(input.destination.as_str())
+            }) else {
+                self.notice = "Computer configuration changed; cancel and try again.".into();
+                return None;
+            };
+            if let Err(error) = self.validate_current_scope(&entry.worker) {
+                self.notice = error;
+                return None;
+            }
+        }
         let input = self.input.as_mut()?;
         match key.code {
             KeyCode::Esc => {
@@ -745,12 +766,19 @@ impl Picker {
                 let input = self.input.take()?;
                 if let Some(index) = entry_index {
                     let entry = &mut self.entries[index];
+                    let accepted = self
+                        .continuity
+                        .probe_targets
+                        .iter_mut()
+                        .find(|host| host.matches(&entry.worker))
+                        .expect("validated sign-in target");
                     entry.worker.destination = Some(destination);
                     if let Some(inventory) = &mut entry.inventory {
                         inventory.worker = entry.worker.clone();
                         inventory.sessions.clear();
                     }
                     let worker = entry.worker.clone();
+                    *accepted = crate::state::WorkspaceHost::from_worker(&worker);
                     self.previews.retain(|(key, _), _| *key != worker.key);
                     self.notice = format!(
                         "Signing in as {}. Verify any host fingerprint through a trusted channel.",

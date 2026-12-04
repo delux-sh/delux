@@ -279,6 +279,7 @@ impl Picker {
                 | Selection::Group(_)
                 | Selection::Grouped { .. }
                 | Selection::Pinned(_)
+                | Selection::Cached(_, _, _)
                 | Selection::CreateSession(_)
                 | Selection::CreateGroup => false,
             };

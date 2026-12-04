@@ -23,6 +23,7 @@ use crate::workers::Worker;
 
 mod attention;
 mod confirmation;
+mod continuity;
 mod drawing;
 mod groups;
 mod input;
@@ -48,7 +49,8 @@ const STATUS_REFRESH: Duration = Duration::from_secs(5);
 /// How long the preview shows static after the selection changes.
 const SELECTION_STATIC: Duration = Duration::from_millis(150);
 
-type Discover = Arc<dyn Fn(&Cancel) -> Result<(Vec<Worker>, String), String> + Send + Sync>;
+type Discover =
+    Arc<dyn Fn(&Cancel) -> Result<crate::workers::DiscoveryReport, String> + Send + Sync>;
 type Scan = Arc<dyn Fn(&Cancel, Vec<Worker>) -> mpsc::Receiver<Inventory> + Send + Sync>;
 type Preview = Arc<
     dyn Fn(&Cancel, &Worker, &Session) -> Result<crate::tmux::Preview, (Status, String)>
@@ -85,6 +87,13 @@ struct Services {
     now: Box<dyn Fn() -> i64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkSection {
+    Computer,
+    Pinned,
+    Group(GroupId),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowKind {
     PinnedHeader,
@@ -100,6 +109,7 @@ enum RowKind {
     CreateGroup,
     CreateSession,
     Unavailable(usize),
+    Cached(usize, WorkSection),
     Session,
     Computer,
     AttentionSession,
@@ -142,6 +152,11 @@ enum Selection {
     Pinned(SessionKey),
     CreateGroup,
     CreateSession(String),
+    Cached(
+        crate::state::WorkspaceHost,
+        crate::continuity::WorkId,
+        WorkSection,
+    ),
     Attention(attention::Identity),
     Session {
         worker: String,
@@ -319,7 +334,7 @@ enum Message {
     },
     Discovered {
         generation: u64,
-        result: Result<(Vec<Worker>, String), String>,
+        result: Result<crate::workers::DiscoveryReport, String>,
     },
     Inventory {
         generation: u64,
@@ -449,6 +464,7 @@ struct Picker {
     setup_epoch: u64,
     reporting_setup: Option<reporting_setup::Setup>,
     workspace_ui: workspaces::WorkspaceUi,
+    continuity: continuity::ContinuityUi,
     filtering: bool,
     input: Option<UserInput>,
     creation: Option<SessionForm>,
@@ -498,7 +514,10 @@ impl Picker {
     fn new(cancel: Cancel, services: Services, state: Result<State, String>) -> Self {
         let state_writable = state.is_ok();
         let (state, state_error) = match state {
-            Ok(state) => (state, String::new()),
+            Ok(state) => {
+                let error = state.storage_errors.join("\n");
+                (state, error)
+            }
             Err(error) => (State::default(), error),
         };
         Self {
@@ -531,6 +550,7 @@ impl Picker {
             setup_epoch: 0,
             reporting_setup: None,
             workspace_ui: workspaces::WorkspaceUi::default(),
+            continuity: continuity::ContinuityUi::default(),
             filtering: false,
             input: None,
             creation: None,
@@ -718,24 +738,66 @@ impl Picker {
                 if generation != self.generation {
                     return None;
                 }
-                let (workers, warning) = match result {
-                    Ok(result) => result,
+                let report = match result {
+                    Ok(report) => report,
                     Err(error) => {
-                        self.code = 1;
-                        self.error = Some(error);
-                        self.quit();
+                        self.warning = error;
+                        self.continuity.scope_valid = false;
+                        self.continuity.probe_targets.clear();
+                        self.scanning = false;
+                        self.pending.clear();
+                        for entry in &mut self.entries {
+                            entry.inventory = Some(Inventory {
+                                worker: entry.worker.clone(),
+                                sessions: Vec::new(),
+                                status: Status::ProbeFailed,
+                                detail: "Discovery unavailable; reconnect to check this computer."
+                                    .into(),
+                            });
+                        }
+                        self.rebuild();
                         return None;
                     }
                 };
-                self.warning = warning;
+                self.warning = report.warning();
+                if self.continuity.scope != report.scope {
+                    self.notice.clear();
+                }
+                self.continuity.scope_initialized = true;
+                self.continuity.scope_valid = true;
+                self.continuity.scope = report.scope;
+                self.continuity.diagnostics = report.diagnostics;
+                let mut workers = report.workers;
+                self.remember_computers(&mut workers);
                 self.pending = workers.iter().map(|worker| worker.key.clone()).collect();
                 let mut discovered: HashMap<&str, &Worker> = workers
                     .iter()
                     .map(|worker| (worker.key.as_str(), worker))
                     .collect();
+                let remembered: Vec<_> = self
+                    .continuity
+                    .catalog
+                    .hosts
+                    .iter()
+                    .filter(|known| {
+                        self.host_in_scope(&known.host.worker())
+                            && !workers.iter().any(|worker| worker.key == known.host.key)
+                    })
+                    .map(|known| &known.host)
+                    .collect();
                 self.entries.retain_mut(|entry| {
                     let Some(worker) = discovered.remove(entry.worker.key.as_str()) else {
-                        return false;
+                        if !remembered.iter().any(|host| host.matches(&entry.worker)) {
+                            return false;
+                        }
+                        self.status_errors.remove(&entry.worker.key);
+                        entry.inventory = Some(Inventory {
+                            worker: entry.worker.clone(),
+                            sessions: Vec::new(),
+                            status: Status::ProbeFailed,
+                            detail: "Remembered computer; current discovery has not accepted this route. Availability is unknown.".into(),
+                        });
+                        return true;
                     };
                     if entry.worker.destination != worker.destination {
                         self.status_errors.remove(&entry.worker.key);
@@ -753,6 +815,25 @@ impl Picker {
                             inventory: None,
                         }),
                 );
+                for known in &self.continuity.catalog.hosts {
+                    let worker = known.host.worker();
+                    if self.host_in_scope(&worker)
+                        && !self
+                            .entries
+                            .iter()
+                            .any(|entry| entry.worker.key == worker.key)
+                    {
+                        self.entries.push(Entry {
+                            inventory: Some(Inventory {
+                                worker: worker.clone(),
+                                sessions: Vec::new(),
+                                status: Status::ProbeFailed,
+                                detail: "Remembered computer; current discovery has not accepted this route. Availability is unknown.".into(),
+                            }),
+                            worker,
+                        });
+                    }
+                }
                 if let Some(destination) = self.select_added.take() {
                     if self.view == View::Attention {
                         self.switch_view();
@@ -806,6 +887,18 @@ impl Picker {
                     self.rebuild();
                     return None;
                 };
+                if !self
+                    .continuity
+                    .probe_targets
+                    .iter()
+                    .any(|host| host.matches(&inventory.worker))
+                {
+                    return None;
+                }
+                if inventory.status == Status::Ready && self.pending.contains(&inventory.worker.key)
+                {
+                    self.observe_work(&inventory.worker, &inventory.sessions);
+                }
                 if self.pending.remove(&inventory.worker.key)
                     && let Some(entry) = self.entries.iter_mut().find(|entry| {
                         entry.worker.key == inventory.worker.key
@@ -939,6 +1032,11 @@ impl Picker {
                     self.notice = "Creation stopped; it may already exist. Rescanning.".into();
                     return Some(self.rescan(false));
                 }
+                if let Err(error) = self.validate_current_scope(&worker) {
+                    self.creation = None;
+                    self.notice = error;
+                    return Some(self.rescan(false));
+                }
                 let Some(entry) = self.entries.iter_mut().find(|entry| {
                     entry.worker.key == worker.key && entry.worker.destination == worker.destination
                 }) else {
@@ -961,6 +1059,16 @@ impl Picker {
                             },
                             false,
                         );
+                        self.observe_work(&worker, std::slice::from_ref(&session));
+                        if let Some(origin) = self.continuity.submitted.take() {
+                            let host = crate::state::WorkspaceHost::from_worker(&worker);
+                            let runtime = crate::workspaces::Identity::from_session(&session);
+                            self.save_continuity(crate::continuity::Change::Origin {
+                                host: &host,
+                                runtime: &runtime,
+                                origin: &origin,
+                            });
+                        }
                         let launcher = self
                             .creation
                             .take()
@@ -1093,9 +1201,17 @@ impl Picker {
                 if !self.entries.iter().any(|entry| {
                     entry.worker.key == inventory.worker.key
                         && entry.worker.destination == inventory.worker.destination
-                }) {
+                }) || !self
+                    .continuity
+                    .probe_targets
+                    .iter()
+                    .any(|host| host.matches(&inventory.worker))
+                {
                     self.notice = "Computer configuration changed; rescanning.".into();
                     return Some(self.rescan(false));
+                }
+                if inventory.status == Status::Ready {
+                    self.observe_work(&inventory.worker, &inventory.sessions);
                 }
                 let name = display(&inventory.worker.name, 80);
                 let session = (inventory.status == Status::Ready)
@@ -1285,6 +1401,15 @@ impl Picker {
         let Some(row) = self.current_row() else {
             return;
         };
+        if let RowKind::Cached(index, _) = row.kind {
+            let work = self.continuity.catalog.work[index].clone();
+            self.persist_state(StateChange::TogglePin {
+                worker: &work.host.key,
+                session: &work.name,
+            });
+            self.rebuild();
+            return;
+        }
         let Some(session) = self.session(row).cloned() else {
             return;
         };
@@ -1313,7 +1438,7 @@ impl Picker {
         match (self.services.update_state)(change) {
             Ok(state) => {
                 self.state = state;
-                self.state_error.clear();
+                self.state_error = self.state.storage_errors.join("\n");
             }
             Err(error) => {
                 self.state_error = match self.state.apply(change) {
@@ -1346,6 +1471,7 @@ impl Picker {
                 | RowKind::Computer
                 | RowKind::GroupHeader(_)
                 | RowKind::Unavailable(_)
+                | RowKind::Cached(_, _)
         )
     }
 
@@ -1403,6 +1529,10 @@ impl Picker {
 
     fn selection_of(&self, row: Row) -> Selection {
         match row.kind {
+            RowKind::Cached(index, section) => {
+                let work = &self.continuity.catalog.work[index];
+                return Selection::Cached(work.host.clone(), work.id.clone(), section);
+            }
             RowKind::GroupHeader(group) => return Selection::Group(group),
             RowKind::CreateGroup => return Selection::CreateGroup,
             RowKind::Unavailable(index) => {
@@ -1466,6 +1596,85 @@ impl Picker {
         })
     }
 
+    fn restore_work_selection(&mut self) -> bool {
+        let cached = match &self.selection {
+            Selection::Grouped { group, key }
+                if self.resolve(&key.worker, &key.session).is_none() =>
+            {
+                self.cached_named(&key.worker, &key.session)
+                    .map(|index| (index, WorkSection::Group(*group)))
+            }
+            Selection::Pinned(key) if self.resolve(&key.worker, &key.session).is_none() => self
+                .cached_named(&key.worker, &key.session)
+                .map(|index| (index, WorkSection::Pinned)),
+            Selection::Session { worker, session }
+                if !self.entries.iter().any(|entry| {
+                    entry.worker.key == *worker
+                        && entry
+                            .sessions()
+                            .iter()
+                            .any(|current| current.id == *session)
+                }) =>
+            {
+                self.continuity
+                    .catalog
+                    .work
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, work)| {
+                        work.host.key == *worker
+                            && work.runtime.id == *session
+                            && self.work_is_cached(work)
+                    })
+                    .max_by_key(|(_, work)| work.last_seen)
+                    .map(|(index, _)| (index, WorkSection::Computer))
+            }
+            _ => None,
+        };
+        if let Some((index, section)) = cached {
+            let work = &self.continuity.catalog.work[index];
+            self.selection = Selection::Cached(work.host.clone(), work.id.clone(), section);
+        }
+        let Selection::Cached(host, id, section) = &self.selection else {
+            return false;
+        };
+        self.cursor = self
+            .continuity
+            .catalog
+            .work
+            .iter()
+            .position(|work| {
+                work.host.key == host.key
+                    && work.host.destination == host.destination
+                    && work.id == *id
+            })
+            .and_then(|index| {
+                let work = &self.continuity.catalog.work[index];
+                self.rows.iter().position(|row| {
+                    if let RowKind::Cached(current, current_section) = row.kind {
+                        return current == index && current_section == *section;
+                    }
+                    let expected = match section {
+                        WorkSection::Computer => RowKind::Session,
+                        WorkSection::Pinned => RowKind::Pinned,
+                        WorkSection::Group(group) => RowKind::GroupSession(*group),
+                    };
+                    if row.kind != expected {
+                        return false;
+                    }
+                    self.session(*row).is_some_and(|session| {
+                        work.host.matches(&self.entries[row.entry].worker)
+                            && work.runtime.id == session.id
+                            && work.runtime.server_pid == session.server_pid
+                            && work.runtime.server_start == session.server_start
+                            && work.runtime.socket_path == session.socket_path
+                            && work.runtime.created == session.created
+                    })
+                })
+            });
+        true
+    }
+
     fn rebuild(&mut self) {
         self.update_attention_order();
         if self.view == View::Attention {
@@ -1485,6 +1694,12 @@ impl Picker {
                     && seen.insert(found)
                 {
                     pinned.push(Row::new(RowKind::Pinned, found.0, found.1));
+                } else if let Some(index) = self.cached_named(&pin.worker, &pin.session) {
+                    pinned.push(Row::new(
+                        RowKind::Cached(index, WorkSection::Pinned),
+                        usize::MAX,
+                        0,
+                    ));
                 }
             }
             if !pinned.is_empty() {
@@ -1524,11 +1739,22 @@ impl Picker {
                                 .is_some_and(|group| matches(&group.name))
                     })
                     .peekable();
-                if sessions.is_empty() {
-                    if !worker_match {
-                        continue;
-                    }
-                } else if visible.peek().is_none() {
+                let cached_match = self.continuity.catalog.work.iter().any(|work| {
+                    work.host.matches(&entry.worker)
+                        && self.work_is_cached(work)
+                        && (worker_match
+                            || matches(&work.name)
+                            || self
+                                .state
+                                .groups
+                                .group_for(&work.host.key, &work.name)
+                                .and_then(|id| self.state.groups.group(id))
+                                .is_some_and(|group| matches(&group.name)))
+                });
+                if !cached_match
+                    && ((sessions.is_empty() && !worker_match)
+                        || (!sessions.is_empty() && visible.peek().is_none()))
+                {
                     continue;
                 }
                 if !heading_added {
@@ -1554,7 +1780,29 @@ impl Picker {
                 }
                 self.rows
                     .extend(visible.map(|j| Row::new(RowKind::Session, i, j)));
+                for (index, work) in self.continuity.catalog.work.iter().enumerate() {
+                    if work.host.matches(&entry.worker)
+                        && self.work_is_cached(work)
+                        && (worker_match
+                            || matches(&work.name)
+                            || self
+                                .state
+                                .groups
+                                .group_for(&work.host.key, &work.name)
+                                .and_then(|id| self.state.groups.group(id))
+                                .is_some_and(|group| matches(&group.name)))
+                    {
+                        self.rows.push(Row::new(
+                            RowKind::Cached(index, WorkSection::Computer),
+                            i,
+                            0,
+                        ));
+                    }
+                }
             }
+        }
+        if self.restore_work_selection() {
+            return;
         }
         for (i, row) in self.rows.iter().copied().enumerate() {
             if Self::selectable(row) && self.selection_of(row) == self.selection {
@@ -1562,8 +1810,6 @@ impl Picker {
                 return;
             }
         }
-        // A computer becoming ready may reveal its first session. A vanished
-        // session keeps its identity without activating another row.
         if let Selection::Computer(worker) = &self.selection
             && let Some(index) = self.rows.iter().position(|row| {
                 row.kind == RowKind::Session && self.entries[row.entry].worker.key == *worker
@@ -1596,6 +1842,7 @@ impl Picker {
             }
             Selection::Group(group) => self.state.groups.group(*group).is_some(),
             Selection::Attention(identity) => self.attention_order.contains(identity),
+            Selection::Cached(_, _, _) => false,
             Selection::CreateGroup => true,
             Selection::CreateSession(worker) => self
                 .entries
@@ -1622,6 +1869,7 @@ impl Picker {
     fn activate(&mut self) -> Option<Command> {
         let row = self.current_row()?;
         match row.kind {
+            RowKind::Cached(index, _) => return self.resume_work(index),
             RowKind::CreateSession => return self.start_creation(),
             RowKind::CreateGroup => {
                 self.group_dialog = Some(groups::Dialog::Name {
@@ -1661,6 +1909,18 @@ impl Picker {
                 session: Some(session),
             }));
         }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.matches(&worker, None))
+        {
+            self.terminal_focused = true;
+            return None;
+        }
+        if let Err(error) = self.validate_current_scope(&worker) {
+            self.notice = error;
+            return None;
+        }
         if self.status_errors.contains_key(&worker.key) {
             return Some(self.rescan(false));
         }
@@ -1671,14 +1931,6 @@ impl Picker {
                 return self.start_creation();
             }
             _ if worker.destination.is_some() => {
-                if self
-                    .active
-                    .as_ref()
-                    .is_some_and(|active| active.matches(&worker, None))
-                {
-                    self.terminal_focused = true;
-                    return None;
-                }
                 return self.start_user_input(true);
             }
             _ => {

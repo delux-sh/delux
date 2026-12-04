@@ -1,5 +1,33 @@
 # Verification record
 
+## Session continuity through discovery outages
+
+Known computers and work remain visible, but cached-only observations never make a computer eligible for probing or a session live. Details expose identity, origin, observation age and recovery lineage; Resume separates explicit Keep/Complete/Reopen intent from process and agent status. These controls coexist with unified Browse and its per-computer creation actions.
+
+Final focused verification passed:
+
+- Formatting, Clippy with warnings denied, and the native debug build.
+- 325 Rust tests covering continuity, discovery, CLI callers, independent stores, Groups, session forms and picker actions; two existing subprocess entry points remain ignored and are exercised by their parent tests. Run serially because discovery fixtures change process-wide environment variables.
+- 13 Python recovery regressions covering read-only inspection, disabled and missing stores, exact identity, no shell-command replay, partial/interrupted restart intent, preserved lineage, OMP launch arguments and shell metacharacters.
+- Real isolated local/loopback-SSH picker journeys: outage while an existing terminal stays usable; cached work, names, pins, Groups and intent after relaunch; reconnect without replacing the runtime; Complete/Reopen; scope exclusions without SSH; confirmed local-only forgetting without changing sessions or membership.
+- Real shell stop/recreation with explicit confirmation, stable saved-work identity, previous-runtime lineage, attached-shell input, retained lineage after relaunch and recording remaining disabled.
+- Unified Groups, per-computer creation, pin/restart/unpin, CLI inventory, and terminal input/focus/detach journeys. Every final fixture reported successful cleanup.
+
+Retention is explicitly bounded to 1024 work records and 256 computer identities within 8 MiB. There is no automatic pruning. Details offers confirmed, per-item Forget to free work-record capacity; that action does not remove retained computer identities.
+
+Reproduce the continuity journeys after building:
+
+```sh
+python3 scripts/smoke-continuity.py "$PWD/target/debug/delux" \
+  --evidence /tmp/delux-continuity-proof --feature continuity
+python3 scripts/smoke-continuity.py "$PWD/target/debug/delux" \
+  --evidence /tmp/delux-recovery-proof --feature recovery
+```
+
+Each evidence directory must be new. Fixtures use private HOME/XDG/tmux directories and a loopback SSH listener, never user sessions. The outage stops that listener and rejects new fixture SSH clients while retaining the established client. Tailscale backend states are covered by protocol tests, not by stopping the user's daemon. Physical reboot, separate-machine recovery and a fresh real-OMP conversation recovery were not exercised here.
+
+The older raw-byte pins helper timed out on its label assertion; the captured-screen Groups journey independently passed the complete pin/restart/unpin flow. No installed binary, active configuration, Tailscale service or user session was changed.
+
 ## CLI 0.4.2 release preparation (December 4, 2026)
 
 The patch release includes the `vt100` emoji crash fix from PR #28 and the reporter and reporting-setup changes from PR #29. `cargo clippy --all-targets --locked -- -D warnings` passed after updating the package and lockfile to 0.4.2.

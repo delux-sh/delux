@@ -172,7 +172,12 @@ class Journey:
                      "new-session", "-d", "-s", "picker", "-x", "120", "-y", "40", *command)
             self.picker_started = True
         self.wait("live picker inventory", lambda: all(name in self.screen() for name in ("beta", "gamma")))
+        self.wait("picker discovery settled", self.inventory_settled)
         self.snapshot("ready")
+
+    def inventory_settled(self):
+        screen = self.screen().lower()
+        return "probing" not in screen and "discovering" not in screen
 
     def screen(self):
         return self.control(self.viewer, "capture-pane", "-p", "-t", "picker:0.0").stdout

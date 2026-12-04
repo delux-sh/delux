@@ -12,9 +12,27 @@ use ratatui::style::Modifier;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+#[path = "continuity_tests.rs"]
+mod continuity;
 #[path = "group_tests.rs"]
 mod groups;
 const NOW: i64 = 1_000_000;
+
+fn discovery(workers: Vec<Worker>, warning: String) -> crate::workers::DiscoveryReport {
+    crate::workers::DiscoveryReport {
+        workers,
+        diagnostics: if warning.is_empty() {
+            vec![]
+        } else {
+            vec![crate::workers::DiscoveryDiagnostic {
+                code: crate::workers::DiscoveryCode::TailscaleFailed,
+                detail: warning,
+                action: String::new(),
+            }]
+        },
+        scope: crate::workers::DiscoveryScope::default(),
+    }
+}
 
 fn worker(key: &str, name: &str) -> Worker {
     Worker {
@@ -102,7 +120,7 @@ impl Harness {
         let additions = effects.clone();
         let mut saved_state = state.as_ref().cloned().unwrap_or_default();
         let services = Services {
-            discover: Arc::new(move |_| Ok((workers.clone(), String::new()))),
+            discover: Arc::new(move |_| Ok(discovery(workers.clone(), String::new()))),
             scan: Arc::new(move |_, _| {
                 let (sender, receiver) = mpsc::channel();
                 for inventory in &inventories {
@@ -584,7 +602,7 @@ fn successful_end_closes_only_its_client_and_invalidates_older_scans() {
         };
         harness.picker.update(Message::Discovered {
             generation,
-            result: Ok((vec![worker.clone()], String::new())),
+            result: Ok(discovery(vec![worker.clone()], String::new())),
         });
         let command = harness.picker.update(Message::Ended {
             worker: worker.clone(),
@@ -779,7 +797,10 @@ fn creation_success_rejects_an_older_inflight_scan() {
     };
     let result = harness.picker.update(Message::Discovered {
         generation,
-        result: Ok((vec![computer.clone(), other.clone()], String::new())),
+        result: Ok(discovery(
+            vec![computer.clone(), other.clone()],
+            String::new(),
+        )),
     });
     assert!(matches!(result, Some(Command::Scan { .. })));
     let created = session("$2", "new-work");
@@ -1140,10 +1161,19 @@ fn sign_in_harness() -> Harness {
     active.session = None;
     active.worker.destination = Some("sign-in.example".into());
     let worker = active.worker.clone();
-    harness.picker.entries[0] = Entry {
+    let generation = harness.picker.generation;
+    harness.picker.update(Message::Discovered {
+        generation,
+        result: Ok(discovery(vec![worker.clone()], String::new())),
+    });
+    harness.picker.update(Message::Inventory {
+        generation,
         inventory: Some(failed(&worker, Status::AuthRequired, "Permission denied")),
-        worker,
-    };
+    });
+    harness.picker.update(Message::Inventory {
+        generation,
+        inventory: None,
+    });
     harness.picker.selection = Selection::Computer("box".into());
     harness.picker.rebuild();
     harness
@@ -1541,7 +1571,7 @@ fn sidebar_groups_unavailable_computers_and_skips_the_divider() {
     let _ = harness.picker.rescan(true);
     harness.picker.update(Message::Discovered {
         generation: harness.picker.generation,
-        result: Ok((workers, String::new())),
+        result: Ok(discovery(workers, String::new())),
     });
     for inventory in inventories {
         harness.picker.update(Message::Inventory {
@@ -1615,14 +1645,21 @@ fn sidebar_status_moves_keep_the_selected_computer() {
     );
     assert!(!harness.rendered(100, 20).contains("Other computers"));
     harness.press(&["down"]);
-    let selected = harness.picker.selection.clone();
+    let selected =
+        crate::workspaces::Identity::from_session(&harness.picker.selected_session().unwrap().1);
     harness.picker.update(Message::Checked(failed(
         &recovering,
         Status::Unreachable,
         "Connection lost",
     )));
-    assert!(harness.picker.current_row().is_none());
-    assert_eq!(harness.picker.selection, selected);
+    assert!(matches!(
+        harness.picker.current_row().unwrap().kind,
+        RowKind::Cached(_, WorkSection::Computer)
+    ));
+    assert!(
+        matches!(&harness.picker.selection, Selection::Cached(host, id, WorkSection::Computer)
+        if host.key == "recovering" && *id == crate::continuity::WorkId::Runtime(selected.clone()))
+    );
     harness.press(&["enter"]);
     assert!(harness.picker.input.is_none());
     assert!(harness.launched().is_empty());
@@ -1630,7 +1667,10 @@ fn sidebar_status_moves_keep_the_selected_computer() {
         &recovering,
         vec![session("$1", "first"), session("$2", "recovered")],
     )));
-    assert_eq!(harness.picker.selection, selected);
+    assert_eq!(
+        crate::workspaces::Identity::from_session(&harness.picker.selected_session().unwrap().1),
+        selected
+    );
     assert_eq!(
         harness.picker.selected_session().unwrap().1.name,
         "recovered"
@@ -1912,7 +1952,8 @@ fn refresh_detach_and_filter_keep_order_until_explicit_rescan() {
         ready(&beta, vec![]),
         ready(&alpha, vec![added, newest, second, first]),
     ];
-    harness.picker.services.discover = Arc::new(move |_| Ok((workers.clone(), String::new())));
+    harness.picker.services.discover =
+        Arc::new(move |_| Ok(discovery(workers.clone(), String::new())));
     harness.picker.services.scan = Arc::new(move |_, _| {
         let (sender, receiver) = mpsc::channel();
         for inventory in &inventories {
@@ -1928,12 +1969,12 @@ fn refresh_detach_and_filter_keep_order_until_explicit_rescan() {
     assert_order(
         &mut harness,
         &[
-            "alpha", "first", "second", "newest", "added", "beta", "delta",
+            "alpha", "first", "second", "newest", "added", "removed", "beta", "gamma", "delta",
         ],
     );
     let view = harness.rendered(60, 24);
     assert!(
-        !view.contains("gamma") && !view.contains("removed"),
+        view.contains("gamma") && view.contains("removed") && view.contains("Cached"),
         "{view}"
     );
     assert_eq!(harness.picker.selection, selection);
@@ -1941,7 +1982,7 @@ fn refresh_detach_and_filter_keep_order_until_explicit_rescan() {
     assert_order(
         &mut harness,
         &[
-            "alpha", "newest", "second", "added", "first", "beta", "delta",
+            "alpha", "newest", "second", "added", "first", "removed", "beta", "delta", "gamma",
         ],
     );
     assert_eq!(harness.picker.selection, selection);
@@ -2029,16 +2070,16 @@ fn escapes_remote_control_sequences() {
 }
 
 #[test]
-fn discovery_failure_and_interrupt_set_exit_codes() {
+fn discovery_failure_preserves_picker_and_interrupt_sets_exit_code() {
     let mut harness = Harness::new(vec![], vec![]);
     let picker = &mut harness.picker;
     picker.update(Message::Discovered {
         generation: picker.generation,
         result: Err("discovery failed".into()),
     });
-    assert!(picker.quit);
-    assert_eq!(picker.code, 1);
-    assert_eq!(picker.error.as_deref(), Some("discovery failed"));
+    assert!(!picker.quit);
+    assert!(!picker.scanning);
+    assert_eq!(picker.warning, "discovery failed");
     let mut harness = Harness::new(vec![], vec![]);
     harness.picker.update(Message::Key(KeyEvent::new(
         KeyCode::Char('c'),
@@ -2471,7 +2512,7 @@ fn adding_saves_mapping_rescans_without_reordering_and_selects_new_computer() {
                 &load_config(&discovery_path)?,
                 &HashSet::new(),
             ));
-            Ok((workers, String::new()))
+            Ok(discovery(workers, String::new()))
         });
         let mut inventory = failed(&added, status, "probe result");
         if has_sessions {
@@ -3964,7 +4005,10 @@ fn attention_coverage_distinguishes_unreported_failed_check_and_discovery() {
     assert!(harness.picker.coverage().discovery_incomplete);
     harness.picker.update(Message::Discovered {
         generation: harness.picker.generation,
-        result: Ok((vec![good.clone(), bad.clone()], "discovery partial".into())),
+        result: Ok(discovery(
+            vec![good.clone(), bad.clone()],
+            "discovery partial".into(),
+        )),
     });
     assert_eq!(harness.picker.coverage().checking, 2);
     harness.picker.update(Message::Inventory {
@@ -5138,7 +5182,7 @@ fn failed_creation_resumes_cancelled_launcher_discovery_in_the_same_form() {
         assert!(matches!(
             harness.picker.update(Message::Discovered {
                 generation,
-                result: Ok((vec![computer.clone()], String::new())),
+                result: Ok(discovery(vec![computer.clone()], String::new())),
             }),
             Some(Command::Scan { .. })
         ));
@@ -5256,7 +5300,7 @@ fn suspended_launcher_discovery_requires_an_unchanged_ready_computer() {
         };
         harness.picker.update(Message::Discovered {
             generation,
-            result: Ok((discovered, String::new())),
+            result: Ok(discovery(discovered, String::new())),
         });
         if !matches!(boundary, "missing-inventory" | "removed") {
             harness.picker.update(Message::Inventory {
@@ -5562,13 +5606,14 @@ fn saved_workspace_fixture() -> crate::state::SavedWorkspace {
                 }],
             }],
             updated: NOW,
+            lineage: None,
         },
     }
 }
 
 fn workspace_harness() -> Harness {
     let computer = worker("box", "box");
-    Harness::with_state(
+    let mut harness = Harness::with_state(
         vec![computer.clone()],
         vec![ready(&computer, vec![])],
         State {
@@ -5576,7 +5621,16 @@ fn workspace_harness() -> Harness {
             workspaces: vec![saved_workspace_fixture()],
             ..State::default()
         },
-    )
+    );
+    let saved = saved_workspace_fixture();
+    harness
+        .picker
+        .save_continuity(crate::continuity::Change::Intent {
+            host: &saved.host,
+            id: &crate::continuity::WorkId::Workspace(saved.record.id),
+            intent: crate::continuity::Intent::Kept,
+        });
+    harness
 }
 
 fn deliver_workspace_scan(harness: &mut Harness, live: bool) {
@@ -5600,6 +5654,7 @@ fn deliver_workspace_scan(harness: &mut Harness, live: bool) {
             },
             records: vec![record],
             recording: true,
+            pending_restarts: vec![],
         },
         restored: None,
         detail: String::new(),
@@ -5660,7 +5715,7 @@ fn workspace_missing_requires_confirmation_and_unknown_never_restarts() {
     deliver_workspace_scan(&mut harness, false);
     let view = harness.rendered(110, 25);
     assert!(
-        view.contains("Missing") && view.contains("terminal structure only"),
+        view.contains("Missing") && view.contains("Saved recovery record"),
         "{view}"
     );
     harness.press(&["enter", "enter"]);
@@ -5743,6 +5798,7 @@ fn workspace_disable_keeps_records_and_retries_remote_shutdown_after_restart() {
                 records: vec![],
                 live: vec![],
                 recording: false,
+                pending_restarts: vec![],
             },
             restored: None,
             detail: String::new(),

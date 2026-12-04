@@ -38,6 +38,12 @@ impl Picker {
         self.list_area = Rect::default();
         self.view_area = Rect::default();
         self.setup_area = Rect::default();
+        if self.continuity.panel.is_some() {
+            self.preview_visible = false;
+            self.list_height = 0;
+            self.render_continuity(frame, area);
+            return;
+        }
         if self.group_dialog.is_some() {
             self.preview_visible = false;
             self.list_height = 0;
@@ -114,7 +120,7 @@ impl Picker {
                 Span::styled(if self.filtering { "▏" } else { "" }, tint.accent()),
             ]));
         }
-        for warning in [&self.warning, &self.state_error] {
+        for warning in [&self.warning, &self.state_error, &self.continuity.error] {
             if !warning.is_empty() {
                 status_lines.push(Line::styled(
                     format!("! {}", display(warning, 600)),
@@ -549,6 +555,18 @@ impl Picker {
             .is_some_and(|row| matches!(row.kind, RowKind::Unavailable(_)))
         {
             &[("r", "rescan"), ("n", "new session"), ("q", "quit")]
+        } else if self.current_row().is_some_and(|row| {
+            row.kind == RowKind::Computer
+                && self
+                    .row_entry(row)
+                    .is_some_and(|entry| !self.can_probe(&entry.worker))
+        }) {
+            &[
+                ("r", "rediscover"),
+                ("a", "add computer"),
+                ("u", "ssh user"),
+                ("q", "quit"),
+            ]
         } else if self
             .current_row()
             .is_some_and(|row| row.kind == RowKind::Computer)
@@ -614,20 +632,23 @@ impl Picker {
                 .is_some_and(|row| matches!(row.kind, RowKind::GroupHeader(_))))
         .then_some(("n", "new session"));
         let mark_hint = browsing.then_some(("space", "select"));
-        let workspace_hint =
-            (browsing && self.state.remember_workspaces).then_some(("w", "workspaces"));
+        let workspace_hint = browsing.then_some(("w", "Resume"));
+        let details_hint = browsing.then_some(("i", "details"));
+        let diagnostics_hint = browsing.then_some(("d", "diagnostics"));
         // Hints are priority ordered. Never leave a partial key or description.
         // The open/connect action stays ahead of the digit shortcuts on narrow footers.
         let (primary, rest) = hints.split_at(usize::from(!hints.is_empty()));
         for (key, description) in setup_hint
             .iter()
             .chain(focus.iter())
+            .chain(details_hint.iter())
+            .chain(diagnostics_hint.iter())
+            .chain(workspace_hint.iter())
             .chain(groups_hint.iter())
             .chain(primary.iter())
             .chain(group_creation_hint.iter())
             .chain(mark_hint.iter())
             .chain(shortcut_hint.iter())
-            .chain(workspace_hint.iter())
             .chain(settings_hint.iter())
             .chain(rest.iter())
         {
@@ -718,6 +739,26 @@ impl Picker {
 
     fn computer_screen(&self, entry: &Entry) -> Screen {
         let status = entry.status();
+        if !self.can_probe(&entry.worker) {
+            return Screen {
+                label: format!("{} · availability unknown", entry.worker.name),
+                detail: entry
+                    .worker
+                    .destination
+                    .clone()
+                    .unwrap_or_else(|| "local".into()),
+                lines: vec![
+                    Line::raw(
+                        "Remembered computer. Current discovery has not accepted this route.",
+                    ),
+                    Line::styled(
+                        "Press r to rediscover, or configure this computer before reconnecting.",
+                        theme::muted(),
+                    ),
+                ],
+                signal: Signal::Lost,
+            };
+        }
         if let Some(error) = self.status_errors.get(&entry.worker.key) {
             return Screen {
                 label: format!("{} · status unavailable", entry.worker.name),
@@ -821,8 +862,14 @@ impl Picker {
                 RowKind::Session => name_width,
                 _ => return None,
             };
-            self.session(row)
-                .map(|session| fit_name(&session.name, width))
+            self.session(row).map(|session| {
+                let annotation = self.work_annotation(row);
+                if annotation.is_empty() {
+                    fit_name(&session.name, width)
+                } else {
+                    fit_name(&format!("{} [{annotation}]", session.name), width)
+                }
+            })
         };
         let mut widths: HashMap<usize, usize> = HashMap::new();
         for row in self.rows.iter().copied() {
@@ -848,6 +895,18 @@ impl Picker {
             .iter()
             .copied()
             .map(|row| {
+                if let RowKind::Cached(index, _) = row.kind {
+                    let work = &self.continuity.catalog.work[index];
+                    let age = work
+                        .last_seen
+                        .map_or("unknown".into(), |at| short_age(now, at));
+                    let annotation = self.work_annotation(row);
+                    let label = format!(
+                        "Cached · {} · {} · {age} {annotation}",
+                        work.name, work.host.name
+                    );
+                    return ListItem::new(Line::styled(fit_name(&label, content_width), secondary));
+                }
                 if let Some(item) = self.render_group_row(row, content_width, inactive) {
                     return item;
                 }
@@ -999,6 +1058,7 @@ impl Picker {
                     | RowKind::CreateGroup
                     | RowKind::CreateSession
                     | RowKind::GroupHeader(_)
+                    | RowKind::Cached(_, _)
                     | RowKind::GroupSession(_)
                     | RowKind::Unavailable(_) => {
                         unreachable!(

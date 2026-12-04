@@ -156,6 +156,19 @@ pub struct SessionForm {
 }
 
 impl SessionForm {
+    pub(crate) fn submitted_origin(&self, submitted: i64) -> crate::continuity::Origin {
+        crate::continuity::Origin {
+            mode: mode_label(self.launcher.mode).into(),
+            profile: if matches!(self.launcher.mode, LaunchMode::Omp | LaunchMode::ResumeOmp) {
+                self.launcher.profile.clone()
+            } else {
+                String::new()
+            },
+            directory: self.directory.clone(),
+            submitted,
+        }
+    }
+
     /// `launcher` seeds the Start choice (the saved default, or Shell); the
     /// Use-as-default checkbox always starts unchecked.
     pub fn new(worker: Worker, directory: String, launcher: Launcher) -> Self {
