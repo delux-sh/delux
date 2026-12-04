@@ -25,9 +25,11 @@ enum CredentialStore {
     }
 
     static func password(for id: UUID) throws -> String {
-        guard let data = try load(account(id, "password")),
-              let password = String(data: data, encoding: .utf8) else {
-            throw SSHTransportError.message("No password saved for this computer.")
+        guard let data = try load(account(id, "password")) else {
+            throw SSHAuthenticationError.missingPassword
+        }
+        guard let password = String(data: data, encoding: .utf8) else {
+            throw KeychainError(status: errSecDecode)
         }
         return password
     }

@@ -74,6 +74,8 @@ enum AccessibilityID {
     static func computerRefresh(_ id: UUID) -> String { "computer.\(id.uuidString).refresh" }
     static func computerNewSession(_ id: UUID) -> String { "computer.\(id.uuidString).newSession" }
     static func computerVerifyHostKey(_ id: UUID) -> String { "computer.\(id.uuidString).verifyHostKey" }
+    static func computerSignIn(_ id: UUID) -> String { "computer.\(id.uuidString).signIn" }
+    static func browseNearbyComputer(_ id: String) -> String { "dashboard.nearby.\(id)" }
     static func sessionRow(computer: UUID, session: String) -> String { "session.\(computer.uuidString).\(session)" }
     static func sessionEnd(computer: UUID, session: String) -> String { "session.\(computer.uuidString).\(session).end" }
     static let endSessionCancel = "endSession.cancel"
@@ -113,6 +115,13 @@ enum AccessibilityID {
     static let formForgetHostKey = "computerForm.forgetHostKey"
     static let formError = "computerForm.error"
 
+    static let signInUsername = "signIn.username"
+    static let signInPassword = "signIn.password"
+    static let signInConnect = "signIn.connect"
+    static let signInCancel = "signIn.cancel"
+    static let signInAdvanced = "signIn.advanced"
+    static let signInError = "signIn.error"
+
     static let hostKeyFingerprint = "hostKey.fingerprint"
     static let hostKeyTrust = "hostKey.trust"
     static let hostKeyCancel = "hostKey.cancel"
@@ -129,6 +138,7 @@ enum AccessibilityID {
     static let terminalStatus = "terminal.status"
     static let terminalReconnect = "terminal.reconnect"
     static let terminalVerifyHostKey = "terminal.verifyHostKey"
+    static let terminalSignIn = "terminal.signIn"
     static let terminalKeyboard = "terminal.keyboard"
     static let terminalMenu = "terminal.menu"
     static let terminalEndSession = "terminal.endSession"

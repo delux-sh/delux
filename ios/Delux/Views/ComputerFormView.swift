@@ -18,7 +18,6 @@ struct ComputerFormView: View {
     @State private var copied = false
     @State private var confirmDelete = false
     @State private var confirmForgetHostKey = false
-    @State private var nearby = NearbyComputers()
     @State private var lanHostname = ""
     @State private var lanPortText = "22"
     @State private var pairing: Computer?
@@ -31,6 +30,10 @@ struct ComputerFormView: View {
             original = nil
             _draft = State(initialValue: Computer(name: "", hostname: "", username: ""))
             _portText = State(initialValue: "22")
+        case .discovered(let computer):
+            original = nil
+            _draft = State(initialValue: computer)
+            _portText = State(initialValue: String(computer.port))
         case .edit(let computer):
             original = computer
             _draft = State(initialValue: computer)
@@ -105,8 +108,6 @@ struct ComputerFormView: View {
             .onChange(of: draft.authentication, initial: true) { _, kind in
                 if kind == .key { loadPublicKey() }
             }
-            .onAppear { nearby.start() }
-            .onDisappear { nearby.stop() }
         }
         .interactiveDismissDisabled()
     }
@@ -162,13 +163,13 @@ struct ComputerFormView: View {
 
     private var nearbySection: some View {
         Section {
-            if let error = nearby.error {
+            if let error = model.nearby.error {
                 Text(error).foregroundStyle(.secondary)
-            } else if nearby.computers.isEmpty {
+            } else if model.nearby.computers.isEmpty {
                 Text("Looking for nearby SSH computers…")
                     .foregroundStyle(.secondary)
             }
-            ForEach(nearby.computers) { computer in
+            ForEach(model.nearby.computers) { computer in
                 Menu {
                     Button(isNew ? "Use as Primary Address" : "Use as LAN Address") {
                         if isNew {

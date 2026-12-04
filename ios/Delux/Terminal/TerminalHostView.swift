@@ -27,6 +27,9 @@ struct TerminalHostView: UIViewRepresentable {
         controller.attachOutput { [weak view] data in
             view?.feed(byteArray: ArraySlice(data))
         }
+        controller.attachPasteMode { [weak view] in
+            view?.getTerminal().bracketedPasteMode ?? false
+        }
         let container = TerminalContainerView(terminal: view)
         context.coordinator.observeKeyboard(for: container)
         return container

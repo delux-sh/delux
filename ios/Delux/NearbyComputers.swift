@@ -5,6 +5,19 @@ struct NearbyComputer: Identifiable, Equatable {
     let id: String
     let name: String
     let address: SSHAddress
+
+    static func unsaved(_ candidates: [NearbyComputer], among saved: [Computer]) -> [NearbyComputer] {
+        func endpoint(_ address: SSHAddress) -> SSHAddress {
+            SSHAddress(hostname: address.hostname.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+                       port: address.port)
+        }
+        var endpoints = Set<SSHAddress>()
+        for computer in saved {
+            endpoints.insert(endpoint(SSHAddress(hostname: computer.hostname, port: computer.port)))
+            if let lan = computer.lanAddress { endpoints.insert(endpoint(lan)) }
+        }
+        return candidates.filter { !endpoints.contains(endpoint($0.address)) }
+    }
 }
 
 /// Advertisements are suggestions, not proof of a computer's identity.
