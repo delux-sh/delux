@@ -38,6 +38,12 @@ impl Picker {
         self.list_area = Rect::default();
         self.view_area = Rect::default();
         self.setup_area = Rect::default();
+        if self.group_dialog.is_some() {
+            self.preview_visible = false;
+            self.list_height = 0;
+            self.render_group_dialog(frame, area);
+            return;
+        }
         if self.workspace_ui.panel.is_some() {
             self.preview_visible = false;
             self.list_height = 0;
@@ -169,6 +175,14 @@ impl Picker {
             self.rows.len(),
             self.active.is_some(),
             signing_in || creating || (self.active.is_some() && self.terminal_focused),
+            if self.view == View::Browse
+                && self.state.groups.layout == crate::groups::Layout::Groups
+                && body.width >= 90
+            {
+                42
+            } else {
+                32
+            },
         );
         let show_terminal = !signing_in && !creating && self.shows_terminal();
         self.preview_visible = !signing_in && !creating && !show_terminal && preview_area.is_some();
@@ -186,7 +200,11 @@ impl Picker {
             .title(Line::from(vec![
                 Span::styled(
                     if self.view == View::Browse {
-                        " Browse "
+                        if self.state.groups.layout == crate::groups::Layout::Groups {
+                            " Groups · b Computers "
+                        } else {
+                            " Computers · b Groups "
+                        }
                     } else {
                         " Attention "
                     },
@@ -438,6 +456,12 @@ impl Picker {
                 theme::warning(),
             ));
         }
+        if !self.marked.is_empty() {
+            spans.push(Span::styled(
+                format!(" · {} selected", self.marked.len()),
+                self.tint.accent(),
+            ));
+        }
         if self.scanning {
             let probed = self.entries.len().saturating_sub(self.pending.len());
             spans.push(Span::styled(
@@ -504,6 +528,26 @@ impl Picker {
             ]
         } else if self
             .current_row()
+            .is_some_and(|row| matches!(row.kind, RowKind::GroupHeader(_)))
+        {
+            &[
+                ("enter", "collapse/expand"),
+                ("/", "filter"),
+                ("r", "rescan"),
+                ("q", "quit"),
+            ]
+        } else if self
+            .current_row()
+            .is_some_and(|row| matches!(row.kind, RowKind::Unavailable(_)))
+        {
+            &[
+                ("b", "computer access"),
+                ("r", "rescan"),
+                ("n", "new session"),
+                ("q", "quit"),
+            ]
+        } else if self
+            .current_row()
             .is_some_and(|row| row.kind == RowKind::Computer)
         {
             &[
@@ -560,6 +604,14 @@ impl Picker {
         let shortcut_hint = (browsing && self.rows.iter().any(|row| row.shortcut.is_some()))
             .then_some(("1–9", "needs input"));
         let settings_hint = browsing.then_some(("f2", "settings"));
+        let groups_hint = browsing.then_some(("m", "groups"));
+        let group_creation_hint = (browsing
+            && self
+                .current_row()
+                .is_some_and(|row| matches!(row.kind, RowKind::GroupHeader(_))))
+        .then_some(("n", "new session"));
+        let layout_hint = (browsing && self.view == View::Browse).then_some(("b", "layout"));
+        let mark_hint = browsing.then_some(("space", "select"));
         let workspace_hint =
             (browsing && self.state.remember_workspaces).then_some(("w", "workspaces"));
         // Hints are priority ordered. Never leave a partial key or description.
@@ -568,7 +620,11 @@ impl Picker {
         for (key, description) in setup_hint
             .iter()
             .chain(focus.iter())
+            .chain(groups_hint.iter())
             .chain(primary.iter())
+            .chain(group_creation_hint.iter())
+            .chain(layout_hint.iter())
+            .chain(mark_hint.iter())
             .chain(shortcut_hint.iter())
             .chain(workspace_hint.iter())
             .chain(settings_hint.iter())
@@ -596,7 +652,7 @@ impl Picker {
         } else if self.scanning {
             "Discovering computers…".into()
         } else {
-            "No computers found.".into()
+            "No computers found. m manage groups · b switch layout · a add computer".into()
         }
     }
 
@@ -618,6 +674,9 @@ impl Picker {
                 signal: Signal::Standby,
             };
         };
+        if let Some(screen) = self.group_screen(row) {
+            return screen;
+        }
         let entry = &self.entries[row.entry];
         if let Some(session) = self.session(row) {
             let key = (entry.worker.key.clone(), session.id.clone());
@@ -788,6 +847,9 @@ impl Picker {
             .iter()
             .copied()
             .map(|row| {
+                if let Some(item) = self.render_group_row(row, content_width, inactive) {
+                    return item;
+                }
                 match row.kind {
                     RowKind::NeedsInputHeader => {
                         return ListItem::new(Line::styled("Needs input", secondary));
@@ -822,14 +884,14 @@ impl Picker {
                     RowKind::Separator => Vec::new(),
                     RowKind::ComputersHeader => vec![Span::styled("Computers", secondary)],
                     RowKind::OtherHeader => vec![Span::styled("Other computers", secondary)],
-                    RowKind::Group => vec![Span::styled(
+                    RowKind::ComputerHeading => vec![Span::styled(
                         fit_name(&entry.worker.name, content_width),
                         secondary,
                     )],
                     RowKind::Pinned => {
                         let mut spans = vec![
                             marker(row),
-                            Span::styled(" ★ ", heading),
+                            Span::styled(if self.row_marked(row) { " + " } else { " ★ " }, heading),
                             Span::styled(padded(row), text),
                         ];
                         let detail = self.session(row).map(|session| {
@@ -847,7 +909,16 @@ impl Picker {
                         });
                         let mut spans = vec![
                             marker(row),
-                            Span::styled(if pinned { " ★ " } else { "   " }, heading),
+                            Span::styled(
+                                if self.row_marked(row) {
+                                    " + "
+                                } else if pinned {
+                                    " ★ "
+                                } else {
+                                    "   "
+                                },
+                                heading,
+                            ),
                             Span::styled(padded(row), text),
                         ];
                         if let Some(session) = session {
@@ -863,7 +934,7 @@ impl Picker {
                             .min(content_width.saturating_sub(name_width + 4));
                         vec![
                             marker(row),
-                            Span::raw(" "),
+                            Span::raw(if self.row_marked(row) { "+" } else { " " }),
                             Span::styled(
                                 fit_name(
                                     &session.name,
@@ -921,7 +992,9 @@ impl Picker {
                     RowKind::AttentionEmpty
                     | RowKind::ErrorsHeader
                     | RowKind::CoverageHeader
-                    | RowKind::NeedsInputHeader => {
+                    | RowKind::NeedsInputHeader
+                    | RowKind::GroupHeader(_)
+                    | RowKind::Unavailable(_) => {
                         unreachable!("attention headings are rendered before computer lookup")
                     }
                 };
@@ -932,7 +1005,7 @@ impl Picker {
 }
 
 /// Keep the action or age visible even beside wide Unicode names.
-fn fit_name(value: &str, width: usize) -> String {
+pub(super) fn fit_name(value: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
@@ -961,7 +1034,12 @@ fn visible_agent(session: &Session, now: i64) -> Option<AgentStatus> {
 }
 
 /// Status column: `?` waiting, `●` working, `✓` done, `✗` error.
-fn agent_marker(session: &Session, now: i64, tint: theme::Tint, inactive: bool) -> Span<'static> {
+pub(super) fn agent_marker(
+    session: &Session,
+    now: i64,
+    tint: theme::Tint,
+    inactive: bool,
+) -> Span<'static> {
     let state = visible_agent(session, now).map(|agent| agent.state);
     let style = match state {
         Some(AgentState::Waiting) => attention_style(),
@@ -1053,7 +1131,7 @@ fn age(now: i64, then: i64) -> String {
 }
 
 /// The shortest relative age, for list rows: "now", "45s", "12m", "3h", "2d".
-fn short_age(now: i64, then: i64) -> String {
+pub(super) fn short_age(now: i64, then: i64) -> String {
     let seconds = now.saturating_sub(then).max(0);
     match seconds {
         0..5 => "now".to_owned(),

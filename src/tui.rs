@@ -14,6 +14,7 @@ use crate::cancel::Cancel;
 use crate::display::display;
 use crate::embedded::EmbeddedTerminal;
 use crate::exit_codes;
+use crate::groups::{Change as GroupChange, GroupId, Layout as GroupLayout, SessionKey};
 use crate::session_form::SessionForm;
 use crate::state::{State, StateChange};
 use crate::theme::Tint;
@@ -23,6 +24,7 @@ use crate::workers::Worker;
 mod attention;
 mod confirmation;
 mod drawing;
+mod groups;
 mod input;
 mod layout;
 mod reporting_setup;
@@ -91,7 +93,9 @@ enum RowKind {
     OtherHeader,
     Pinned,
     /// A computer's heading above its sessions.
-    Group,
+    ComputerHeading,
+    GroupHeader(Option<GroupId>),
+    Unavailable(usize),
     Session,
     Computer,
     AttentionSession,
@@ -126,6 +130,10 @@ enum Selection {
     #[default]
     None,
     Computer(String),
+    Group(Option<GroupId>),
+    Grouped(SessionKey),
+    GroupPinned(SessionKey),
+    Unavailable(SessionKey),
     Attention(attention::Identity),
     Session {
         worker: String,
@@ -437,6 +445,10 @@ struct Picker {
     filtering: bool,
     input: Option<UserInput>,
     creation: Option<SessionForm>,
+    creation_group: Option<Option<GroupId>>,
+    group_dialog: Option<groups::Dialog>,
+    marked: HashSet<SessionKey>,
+    unavailable: Vec<SessionKey>,
     creation_pending: Option<Cancel>,
     directory_completion_epoch: u64,
     directory_completion_pending: Option<Cancel>,
@@ -515,6 +527,10 @@ impl Picker {
             filtering: false,
             input: None,
             creation: None,
+            creation_group: None,
+            group_dialog: None,
+            marked: HashSet::new(),
+            unavailable: Vec::new(),
             creation_pending: None,
             directory_completion_epoch: 0,
             directory_completion_pending: None,
@@ -734,6 +750,9 @@ impl Picker {
                     if self.view == View::Attention {
                         self.switch_view();
                     }
+                    if self.state.groups.layout == GroupLayout::Groups {
+                        self.persist_group(GroupChange::SetLayout(GroupLayout::Computers));
+                    }
                     if let Some(entry) = self.entries.iter().find(|entry| {
                         entry.worker.destination.as_deref() == Some(destination.as_str())
                     }) {
@@ -945,7 +964,20 @@ impl Picker {
                         if let Some(launcher) = launcher {
                             self.persist_state(StateChange::SetLauncher(&launcher));
                         }
+                        let assigned = self.creation_group.take().is_none_or(|group| {
+                            self.persist_group(GroupChange::Assign {
+                                sessions: &[SessionKey {
+                                    worker: worker.key.clone(),
+                                    session: session.name.clone(),
+                                }],
+                                group,
+                            })
+                        });
                         self.show_session(&worker.key, &session.id);
+                        if !assigned {
+                            self.notice = "Session created, but its group could not be saved. The session is still available.".into();
+                            return None;
+                        }
                         self.notice.clear();
                         return Some(Command::Launch(Choice {
                             worker,
@@ -1106,6 +1138,28 @@ impl Picker {
             session: session.to_owned(),
             pinned: false,
         };
+        if self.state.groups.layout == GroupLayout::Groups
+            && let Some(key) = self
+                .entries
+                .iter()
+                .find(|entry| entry.worker.key == worker)
+                .and_then(|entry| {
+                    entry
+                        .sessions()
+                        .iter()
+                        .find(|current| current.id == session)
+                })
+                .map(|current| SessionKey {
+                    worker: worker.to_owned(),
+                    session: current.name.clone(),
+                })
+        {
+            let group = self.state.groups.group_for(&key.worker, &key.session);
+            if self.group_collapsed(group) {
+                self.persist_group(GroupChange::ToggleCollapsed(group));
+            }
+            self.selection = Selection::Grouped(key);
+        }
         self.filter.clear();
         self.filtering = false;
         self.rebuild();
@@ -1270,7 +1324,9 @@ impl Picker {
 
     fn persist_state(&mut self, change: StateChange<'_>) {
         if !self.state_writable {
-            self.state.apply(change);
+            if let Err(error) = self.state.apply(change) {
+                self.state_error = error;
+            }
             return;
         }
         match (self.services.update_state)(change) {
@@ -1279,8 +1335,12 @@ impl Picker {
                 self.state_error.clear();
             }
             Err(error) => {
-                self.state.apply(change);
-                self.state_error = format!("Could not save picker preferences: {error}");
+                self.state_error = match self.state.apply(change) {
+                    Ok(()) => format!("Could not save picker preferences: {error}"),
+                    Err(apply_error) => {
+                        format!("Could not save picker preferences: {error}; {apply_error}")
+                    }
+                };
             }
         }
     }
@@ -1296,7 +1356,12 @@ impl Picker {
     fn selectable(row: Row) -> bool {
         matches!(
             row.kind,
-            RowKind::Session | RowKind::Pinned | RowKind::AttentionSession | RowKind::Computer
+            RowKind::Session
+                | RowKind::Pinned
+                | RowKind::AttentionSession
+                | RowKind::Computer
+                | RowKind::GroupHeader(_)
+                | RowKind::Unavailable(_)
         )
     }
 
@@ -1321,7 +1386,8 @@ impl Picker {
             self.terminal_focused
                 || self.current_row().is_none()
                 || self.current_row().is_some_and(|row| {
-                    active.matches(&self.entries[row.entry].worker, self.session(row))
+                    self.row_entry(row)
+                        .is_some_and(|entry| active.matches(&entry.worker, self.session(row)))
                 })
         })
     }
@@ -1349,7 +1415,27 @@ impl Picker {
     }
 
     fn selection_of(&self, row: Row) -> Selection {
-        let worker = &self.entries[row.entry].worker;
+        match row.kind {
+            RowKind::GroupHeader(group) => return Selection::Group(group),
+            RowKind::Unavailable(index) => {
+                return Selection::Unavailable(self.unavailable[index].clone());
+            }
+            RowKind::Pinned if self.state.groups.layout == GroupLayout::Groups => {
+                return self
+                    .session_key(row)
+                    .map_or(Selection::None, Selection::GroupPinned);
+            }
+            RowKind::Session if self.state.groups.layout == GroupLayout::Groups => {
+                return self
+                    .session_key(row)
+                    .map_or(Selection::None, Selection::Grouped);
+            }
+            _ => {}
+        }
+        let Some(entry) = self.row_entry(row) else {
+            return Selection::None;
+        };
+        let worker = &entry.worker;
         match row.kind {
             RowKind::Computer => Selection::Computer(worker.key.clone()),
             RowKind::AttentionSession => self.session(row).map_or(Selection::None, |session| {
@@ -1414,6 +1500,11 @@ impl Picker {
                 self.rows.extend(pinned);
             }
         }
+        if self.state.groups.layout == GroupLayout::Groups {
+            self.append_group_rows(&query);
+            self.restore_group_selection();
+            return;
+        }
         // Keep discovery/rescan order within each section. Only availability
         // moves a computer across the divider during background updates.
         for other in [false, true] {
@@ -1431,8 +1522,16 @@ impl Picker {
                     || matches(&entry.worker.name)
                     || entry.worker.destination.as_deref().is_some_and(matches);
                 let sessions = entry.sessions();
+                let groups = &self.state.groups;
                 let mut visible = (0..sessions.len())
-                    .filter(|&j| worker_match || matches(&sessions[j].name))
+                    .filter(|&j| {
+                        worker_match
+                            || matches(&sessions[j].name)
+                            || groups
+                                .group_for(&entry.worker.key, &sessions[j].name)
+                                .and_then(|id| groups.group(id))
+                                .is_some_and(|group| matches(&group.name))
+                    })
                     .peekable();
                 if sessions.is_empty() {
                     if !worker_match {
@@ -1456,7 +1555,7 @@ impl Picker {
                 if sessions.is_empty() {
                     self.rows.push(Row::new(RowKind::Computer, i, 0));
                 } else {
-                    self.rows.push(Row::new(RowKind::Group, i, 0));
+                    self.rows.push(Row::new(RowKind::ComputerHeading, i, 0));
                     self.rows
                         .extend(visible.map(|j| Row::new(RowKind::Session, i, j)));
                 }
@@ -1479,7 +1578,12 @@ impl Picker {
         let replacement = match &self.selection {
             Selection::Computer(worker) => Some((worker, RowKind::Session)),
             Selection::Session { worker, .. } => Some((worker, RowKind::Computer)),
-            Selection::None | Selection::Attention(_) => None,
+            Selection::None
+            | Selection::Attention(_)
+            | Selection::Group(_)
+            | Selection::Grouped(_)
+            | Selection::GroupPinned(_)
+            | Selection::Unavailable(_) => None,
         };
         if let Some((worker, kind)) = replacement
             && let Some(index) = self
@@ -1514,6 +1618,19 @@ impl Picker {
 
     fn activate(&mut self) -> Option<Command> {
         let row = self.current_row()?;
+        match row.kind {
+            RowKind::GroupHeader(group) => {
+                if self.persist_group(GroupChange::ToggleCollapsed(group)) {
+                    self.rebuild();
+                }
+                return None;
+            }
+            RowKind::Unavailable(_) => {
+                self.notice = "Session unavailable. Its group is saved. Use b for computer access or r to rescan.".into();
+                return None;
+            }
+            _ => {}
+        }
         let entry = &self.entries[row.entry];
         let worker = entry.worker.clone();
         if let Some(session) = self.session(row).cloned() {

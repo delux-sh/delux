@@ -28,6 +28,28 @@ Live D3vbox verification before PR integration used a temporary real OMP 19.4.2 
 
 This establishes installed-OMP reporting and live coverage, not upstream native reply support. Remote forms and suggested replies still require the separate unreleased OMP APIs described below. The two remaining user agents were not restarted: omarchy-mobile had an active background recovery job and vox-webrtc an unanswered Ask. This review did not send input to either session or upgrade the shared local OMP daemon.
 
+## Cross-computer session groups
+
+Groups organize exact session names across stable computer keys. The separate catalog preserves legacy preferences, pins, and workspace records. Group deletion removes assignments without ending sessions. Unreachable computers retain unavailable assignments; a successful scan hides sessions confirmed missing until they return.
+
+Verification passed:
+
+- `cargo fmt --all -- --check`.
+- `RUSTC_WRAPPER= cargo clippy --all-targets --locked -- -D warnings`.
+- Focused `groups::tests::`, `state::tests::`, `tui::tests::`, and `session_form::tests::` filters, run serially with a private HOME, daemon directory, runtime directory, and tmux directory. 215 passed. The two ignored subprocess entry points are exercised by their parent concurrency tests.
+- `RUSTC_WRAPPER= cargo build --locked --bin delux`.
+- The real picker with isolated local and loopback-SSH tmux servers. Bulk assignment distinguishes same-named sessions on different computers. Layout and collapse survive restart; search exposes collapsed matches without saving expansion. Rename preserves membership; deletion preserves original tmux identities. New-session creation preselects the group, requires computer confirmation, and assigns the successfully created session. The 80-column view retains its preview.
+- Existing isolated saved-pin and embedded-terminal journeys, including terminal input, focus, and detach.
+
+Reproduce the real grouping journey from the repository root:
+
+```sh
+python3 scripts/smoke-groups.py "$PWD/target/debug/delux" \
+  --evidence /tmp/delux-groups-proof
+```
+
+The evidence directory must be new. The fixture requires Python 3, tmux, and OpenSSH including `/usr/sbin/sshd`. It uses private HOME/XDG/tmux/daemon directories, an ephemeral loopback SSH listener, and generated keys. It records commands, input events, actual terminal captures, the tested binary hash, and cleanup results. It never writes group state directly or uses user tmux sessions.
+
 ## CLI 0.4.1 release preparation (December 3, 2026)
 
 The patch release includes the merged persistent-display-name fix from PR #26. `cargo clippy --all-targets --locked -- -D warnings` passed after updating the package and lockfile to 0.4.1.

@@ -32,6 +32,9 @@ impl Picker {
         if self.creation.is_some() {
             return self.creation_key(key);
         }
+        if self.group_dialog.is_some() {
+            return self.group_key(key);
+        }
         if key.code == KeyCode::BackTab
             || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
         {
@@ -156,6 +159,9 @@ impl Picker {
                 }
             }
             KeyCode::Char('v') => self.switch_view(),
+            KeyCode::Char('b') if self.view == View::Browse => self.switch_layout(),
+            KeyCode::Char(' ') => self.toggle_mark(),
+            KeyCode::Char('m') => self.open_group_management(),
             KeyCode::Char('s') if self.view == View::Attention => {
                 return Some(self.start_reporting_setup());
             }
@@ -172,6 +178,9 @@ impl Picker {
                 if !self.filter.is_empty() {
                     self.filter.clear();
                     self.rebuild();
+                } else if !self.marked.is_empty() {
+                    self.marked.clear();
+                    self.notice = "Selection cleared.".into();
                 }
             }
             KeyCode::Char('f') => self.toggle_pin(),
@@ -222,11 +231,34 @@ impl Picker {
             self.notice = "Waiting for the previous creation request to stop…".into();
             return None;
         }
+        if self.state.groups.layout == crate::groups::Layout::Groups
+            || !self.state.groups.groups.is_empty()
+        {
+            self.start_group_creation();
+            return None;
+        }
         let Some(row) = self.current_row() else {
             self.notice = "Select a computer before creating a session.".into();
             return None;
         };
-        let entry = &self.entries[row.entry];
+        let directory = self
+            .session(row)
+            .map_or("", |session| session.path.as_str())
+            .to_owned();
+        let entry = self.row_entry(row)?;
+        let worker = entry.worker.clone();
+        self.creation_group = None;
+        self.create_on(worker, directory)
+    }
+
+    pub(super) fn create_on(
+        &mut self,
+        worker: crate::workers::Worker,
+        directory: String,
+    ) -> Option<Command> {
+        let entry = self.entries.iter().find(|entry| {
+            entry.worker.key == worker.key && entry.worker.destination == worker.destination
+        })?;
         if entry.status() != Status::Ready {
             self.notice = if entry.worker.destination.is_some() {
                 "Connect to this computer with Enter before creating a session.".into()
@@ -235,10 +267,6 @@ impl Picker {
             };
             return None;
         }
-        let directory = self
-            .session(row)
-            .map_or("", |session| session.path.as_str());
-        let directory = directory.to_owned();
         let worker = entry.worker.clone();
         self.stop_directory_completion();
         self.stop_launcher_lookup();
@@ -262,6 +290,7 @@ impl Picker {
                 self.stop_directory_completion();
                 self.stop_launcher_lookup();
                 self.creation = None;
+                self.creation_group = None;
                 if let Some(cancel) = &self.creation_pending {
                     cancel.cancel();
                     self.notice =
@@ -413,6 +442,9 @@ impl Picker {
 
     pub(super) fn mouse(&mut self, event: MouseEvent) -> Option<Command> {
         self.show_scroll_hint = false;
+        if self.group_dialog.is_some() {
+            return None;
+        }
         if self.workspace_ui.panel.is_some() {
             self.workspace_mouse(event);
             return None;
@@ -516,6 +548,7 @@ impl Picker {
             || self.ending.is_some()
             || self.add_input.is_some()
             || self.filtering
+            || self.group_dialog.is_some()
         {
             return None;
         }
@@ -538,6 +571,10 @@ impl Picker {
     }
 
     pub(super) fn paste(&mut self, text: &str) -> Option<Command> {
+        if self.group_dialog.is_some() {
+            self.group_paste(text);
+            return None;
+        }
         if self.workspace_ui.panel.is_some() {
             self.workspace_paste(text);
             return None;

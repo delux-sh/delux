@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""Exercise session groups through a real picker and two isolated tmux servers.
+
+One computer is local and one uses a private loopback OpenSSH server. Application
+state is only read by this driver; all grouping changes use actual picker keys.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+class Journey:
+    def __init__(self, binary, evidence, root):
+        self.binary, self.evidence, self.root = binary, evidence, root
+        self.tmux = shutil.which("tmux")
+        require(self.tmux, "tmux must be installed")
+        self.sshd = None
+        self.events = (evidence / "events.jsonl").open("w")
+        self.viewer = root / "viewer.sock"
+        self.remote = root / "remote"
+        self.local = root / "local"
+        self.bin = root / "bin"
+        for directory in (self.local, self.remote, self.bin):
+            directory.mkdir()
+        for base in (self.local, self.remote):
+            for name in ("home", "config", "state", "cache", "tmp"):
+                (base / name).mkdir()
+        self.env = self.environment(self.local)
+        self.remote_env = self.environment(self.remote)
+        self.sockets = [base / f"tmux-{os.getuid()}" / "default"
+                        for base in (self.local, self.remote)]
+        for socket_path in self.sockets:
+            socket_path.parent.mkdir(mode=0o700)
+        self.config = root / "tmux.conf"
+        self.config.write_text('set -g default-shell /bin/sh\nset -g default-command /bin/sh\n'
+                               'set -g update-environment ""\nset -g status off\n'
+                               'set-window-option -g automatic-rename off\n'
+                               'set-window-option -g remain-on-exit on\n')
+        self.group_path = self.local / "state/delux/state.json.groups.json"
+        self.state_path = self.local / "state/delux/state.json"
+        self.picker_started = False
+        self.record("binary", path=str(binary), sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
+
+    def environment(self, base):
+        return {
+            "HOME": str(base / "home"), "XDG_CONFIG_HOME": str(base / "config"),
+            "XDG_STATE_HOME": str(base / "state"), "XDG_CACHE_HOME": str(base / "cache"),
+            "XDG_RUNTIME_DIR": str(base), "OMP_DAEMON_DIR": str(base / "daemon"),
+            "TMUX_TMPDIR": str(base), "TMPDIR": str(base / "tmp"),
+            "PATH": f"{self.bin}:{Path(self.tmux).parent}:/usr/bin:/bin:/usr/sbin:/sbin",
+            "SHELL": "/bin/sh", "TERM": "xterm-256color", "LC_ALL": "C",
+            "ZDOTDIR": str(base / "home"), "ENV": "/dev/null", "BASH_ENV": "/dev/null",
+        }
+
+    def record(self, event, **fields):
+        self.events.write(json.dumps({"time": time.time(), "event": event, **fields}) + "\n")
+        self.events.flush()
+
+    def run(self, *args, env=None, check=True):
+        args = [str(arg) for arg in args]
+        result = subprocess.run(args, env=env or self.env, cwd=self.root,
+                                capture_output=True, text=True, timeout=10)
+        self.record("command", argv=args, stdout=result.stdout, stderr=result.stderr,
+                    exit_code=result.returncode)
+        if check:
+            result.check_returncode()
+        return result
+
+    def control(self, server, *args, check=True):
+        return self.run(self.tmux, "-N", "-S", server, *args, check=check)
+
+    def wait(self, label, condition):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if condition():
+                self.record("condition-passed", label=label)
+                return
+            time.sleep(0.05)
+        self.snapshot("failure")
+        raise RuntimeError(f"timed out waiting for {label}")
+
+    def seed(self):
+        self.record("version", output=self.run(self.binary, "--version").stdout.strip())
+        for index, names in enumerate((("alpha", "beta"), ("alpha", "gamma"))):
+            env = self.env if index == 0 else self.remote_env
+            for name in names:
+                self.run(self.tmux, "-S", self.sockets[index], "-f", self.config,
+                         "new-session", "-d", "-s", name, "-x", "120", "-y", "40", "/bin/sh", env=env)
+        self.original = self.identities()
+        self.start_ssh()
+        data = json.loads(self.run(self.binary, "list", "--host", "group-fixture", "--json").stdout)
+        computers = {computer["computer"]["key"]: computer for computer in data["computers"]}
+        require(set(computers) == {"local", "group-fixture"}, f"wrong computers: {computers}")
+        for key, names in (("local", {"alpha", "beta"}), ("group-fixture", {"alpha", "gamma"})):
+            require({session["name"] for session in computers[key]["sessions"]} == names,
+                    f"wrong live inventory for {key}: {computers[key]}")
+        self.record("two-computer-inventory", inventory=data)
+
+    def start_ssh(self):
+        require(Path("/usr/sbin/sshd").exists(), "loopback proof requires /usr/sbin/sshd")
+        for name in ("host-key", "client-key"):
+            self.run("/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", self.root / name)
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        user = self.run("/usr/bin/id", "-un").stdout.strip()
+        force = self.root / "remote-command"
+        assignments = " ".join(shlex.quote(f"{key}={value}") for key, value in self.remote_env.items())
+        force.write_text(f'#!/bin/sh\nexec /usr/bin/env -i {assignments} /bin/sh -c "$SSH_ORIGINAL_COMMAND"\n')
+        force.chmod(0o700)
+        config = self.root / "sshd_config"
+        config.write_text(
+            f"Port {port}\nListenAddress 127.0.0.1\nHostKey {self.root}/host-key\n"
+            f"PidFile {self.root}/sshd.pid\nAuthorizedKeysFile {self.root}/client-key.pub\n"
+            f"AllowUsers {user}\nForceCommand {force}\nStrictModes no\nUsePAM no\n"
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitUserRC no\n"
+            "AllowAgentForwarding no\nAllowTcpForwarding no\nX11Forwarding no\n"
+            f"SetEnv HOME={self.remote}/home ZDOTDIR={self.remote}/home ENV=/dev/null BASH_ENV=/dev/null\n")
+        host_key = (self.root / "host-key.pub").read_text()
+        (self.root / "known_hosts").write_text(f"[127.0.0.1]:{port} {host_key}")
+        client_config = self.root / "ssh_config"
+        client_config.write_text(
+            f"Host group-fixture\n ProxyCommand none\n HostName 127.0.0.1\n Port {port}\n User {user}\n"
+            f" IdentityFile {self.root}/client-key\n UserKnownHostsFile {self.root}/known_hosts\n"
+            " GlobalKnownHostsFile /dev/null\n IdentityAgent none\n IdentitiesOnly yes\n"
+            " StrictHostKeyChecking yes\n BatchMode yes\n ForwardAgent no\n"
+            "Host *\n ProxyCommand /usr/bin/false\n")
+        wrapper = self.bin / "ssh"
+        wrapper.write_text(f'#!/bin/sh\nexec /usr/bin/ssh -F {shlex.quote(str(client_config))} "$@"\n')
+        wrapper.chmod(0o700)
+        log = (self.evidence / "sshd.log").open("w")
+        self.sshd = subprocess.Popen(["/usr/sbin/sshd", "-D", "-e", "-f", str(config)],
+                                     env=self.remote_env, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=log)
+        log.close()
+        def listening():
+            require(self.sshd.poll() is None, "private sshd exited; inspect sshd.log")
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    return True
+            except OSError:
+                return False
+        self.wait("private loopback SSH listener", listening)
+
+    def identities(self):
+        return [self.control(server, "list-panes", "-a", "-F",
+                             "#{session_name}:#{session_id}:#{pane_id}:#{pane_pid}:#{pane_dead}").stdout
+                for server in self.sockets]
+
+    def launch(self):
+        command = ["/usr/bin/env", "-u", "TMUX", "-u", "TMUX_PANE",
+                   str(self.binary), "--host", "group-fixture"]
+        if self.picker_started:
+            self.control(self.viewer, "respawn-pane", "-k", "-t", "picker:0.0", *command)
+        else:
+            self.run(self.tmux, "-S", self.viewer, "-f", self.config,
+                     "new-session", "-d", "-s", "picker", "-x", "120", "-y", "40", *command)
+            self.picker_started = True
+        self.wait("live picker inventory", lambda: all(name in self.screen() for name in ("beta", "gamma")))
+        self.snapshot("ready")
+
+    def screen(self):
+        return self.control(self.viewer, "capture-pane", "-p", "-t", "picker:0.0").stdout
+
+    def snapshot(self, name):
+        if self.picker_started:
+            result = self.control(self.viewer, "capture-pane", "-p", "-t", "picker:0.0", check=False)
+            (self.evidence / f"{name}.txt").write_text(result.stdout)
+            ansi = self.control(self.viewer, "capture-pane", "-p", "-e", "-t", "picker:0.0", check=False)
+            (self.evidence / f"{name}.ansi").write_text(ansi.stdout)
+
+    def keys(self, *keys):
+        self.record("keys", keys=keys)
+        for key in keys:
+            self.control(self.viewer, "send-keys", "-t", "picker:0.0", key)
+            if key == "Escape":
+                # A following byte in the same escape sequence becomes an Alt key.
+                time.sleep(0.05)
+
+    def text(self, text):
+        self.record("text-input", text=text)
+        self.control(self.viewer, "send-keys", "-t", "picker:0.0", "-l", text)
+
+    def catalog(self):
+        return json.loads(self.group_path.read_text()) if self.group_path.exists() else {}
+
+    def find(self, query):
+        self.keys("Escape", "/")
+        self.wait("filter input focused", lambda: "type to filter" in self.screen())
+        self.text(query)
+        self.keys("Enter", "Home")
+
+    def select_session(self, name):
+        self.find(name)
+        if self.catalog().get("layout", "").lower() == "groups":
+            self.keys("Down")
+
+    def group_id(self, name):
+        return next(group["id"] for group in self.catalog().get("groups", []) if group["name"] == name)
+
+    def assigned(self, computer, session):
+        return self.catalog().get("memberships", {}).get(computer, {}).get(session)
+
+    def exercise_groups(self):
+        original_preferences = self.state_path.read_bytes() if self.state_path.exists() else None
+        self.select_session("alpha")
+        self.keys("Space", "Down", "Space", "m", "n")
+        self.wait("new group name input", lambda:
+                  "Create group" in self.screen() and "Name:" in self.screen())
+        self.text("Multiples")
+        self.keys("Enter")
+        self.wait("cross-computer bulk assignment", lambda:
+                  self.assigned("local", "alpha") is not None and
+                  self.assigned("local", "alpha") == self.assigned("group-fixture", "alpha"))
+        multiples = self.group_id("Multiples")
+        self.select_session("beta")
+        self.keys("m", "n")
+        self.wait("second group name input", lambda:
+                  "Create group" in self.screen() and "Name:" in self.screen())
+        self.text("Parity")
+        self.keys("Enter")
+        self.wait("second group created", lambda: self.assigned("local", "beta") is not None)
+        parity = self.group_id("Parity")
+        require(parity != multiples, "different groups reused an identity")
+        self.select_session("gamma")
+        self.keys("m", "Home", "Down", "Down", "Enter")
+        self.wait("remote session assigned to existing group", lambda:
+                  self.assigned("group-fixture", "gamma") == parity)
+        self.keys("Escape")
+        self.wait("both groups visible", lambda: all(value in self.screen()
+                  for value in ("Multiples", "Parity", "alpha", "beta", "gamma")))
+        self.snapshot("cross-computer-groups")
+        self.keys("Home", "Enter")
+        self.wait("collapse preference saved", lambda: multiples in self.catalog()["collapsed"])
+        self.snapshot("collapsed")
+        self.find("Multiples")
+        self.wait("group-name search reveals collapsed children", lambda: "alpha" in self.screen())
+        require(multiples in self.catalog()["collapsed"], "filter changed collapse preference")
+        self.snapshot("group-search")
+        self.keys("Escape")
+        self.quit()
+        self.launch()
+        require(multiples in self.catalog()["collapsed"], "restart lost collapse preference")
+        require(self.assigned("local", "alpha") == multiples and
+                self.assigned("group-fixture", "alpha") == multiples, "restart lost membership")
+        self.snapshot("restart-groups")
+        self.keys("Home", "Enter")
+        self.wait("group expanded", lambda: multiples not in self.catalog()["collapsed"])
+        self.select_session("beta")
+        self.keys("m", "Home", "Down", "Down", "r", "C-u")
+        self.wait("rename input focused", lambda: "Rename group" in self.screen())
+        self.text("Parity labs")
+        self.keys("Enter")
+        self.wait("rename saved", lambda: any(group["name"] == "Parity labs"
+                  for group in self.catalog()["groups"]))
+        require(self.group_id("Parity labs") == parity, "rename changed group identity")
+        require(self.assigned("group-fixture", "gamma") == parity, "rename lost remote membership")
+        self.keys("Escape", "b")
+        self.wait("Computers preference saved", lambda: self.catalog()["layout"].lower() == "computers")
+        self.snapshot("computers-layout")
+        self.quit()
+        self.launch()
+        require(self.catalog()["layout"].lower() == "computers", "restart lost layout preference")
+        self.keys("b")
+        self.wait("Groups preference restored", lambda: self.catalog()["layout"].lower() == "groups")
+        self.select_session("beta")
+        self.keys("n")
+        self.wait("creation offers group choice", lambda: "Parity labs" in self.screen() and
+                  "Ungrouped" in self.screen())
+        self.snapshot("creation-group-choice")
+        self.keys("Enter")
+        self.wait("creation requires explicit computer", lambda:
+                  "New session · Parity labs · choose computer" in self.screen())
+        self.snapshot("creation-computer-choice")
+        self.keys("Home", "Enter")
+        self.wait("creation form", lambda: "Directory" in self.screen() and "Start" in self.screen())
+        self.text("group-created")
+        self.keys("Enter", "C-u")
+        self.text(str(self.local / "home"))
+        self.keys("Enter", "Enter", "Down", "Enter")
+        self.wait("created session assigned to selected group", lambda:
+                  self.assigned("local", "group-created") == parity)
+        require("group-created:" in self.identities()[0], "created session is not on chosen computer")
+        self.wait("created session attached", lambda: self.control(
+            self.sockets[0], "display-message", "-p", "-t", "group-created",
+            "#{session_attached}").stdout.strip() == "1")
+        self.keys("BTab")
+        self.snapshot("created-session")
+        self.keys("Escape")
+        self.select_session("beta")
+        self.keys("m", "Home", "Down", "Down", "d")
+        self.snapshot("delete-confirmation")
+        self.keys("y")
+        self.wait("group deleted without sessions", lambda:
+                  all(group["id"] != parity for group in self.catalog()["groups"]))
+        require(self.assigned("local", "beta") is None and
+                self.assigned("group-fixture", "gamma") is None and
+                self.assigned("local", "group-created") is None, "delete retained memberships")
+        self.keys("Escape")
+        self.snapshot("deleted-group")
+        self.control(self.viewer, "resize-window", "-t", "picker:0", "-x", "80", "-y", "24")
+        self.wait("narrow picker redraw", lambda: len(self.screen().splitlines()) == 24)
+        self.snapshot("narrow-groups")
+        self.quit()
+        current_preferences = self.state_path.read_bytes() if self.state_path.exists() else None
+        require(current_preferences == original_preferences, "group changes rewrote legacy preferences")
+        shutil.copyfile(self.group_path, self.evidence / "final-groups.json")
+        self.record("group-journey-passed", group_ids=[multiples, parity])
+
+    def quit(self):
+        self.keys("q")
+        self.wait("clean picker exit", lambda: self.control(
+            self.viewer, "display-message", "-p", "-t", "picker:0.0", "#{pane_dead}:#{pane_dead_status}").stdout.strip() == "1:0")
+        for before, after in zip(self.original, self.identities()):
+            require(set(before.splitlines()) <= set(after.splitlines()),
+                    "group operations changed an original fixture session")
+
+    def cleanup(self):
+        if self.picker_started:
+            self.snapshot("cleanup")
+        for server in [self.viewer, *self.sockets]:
+            self.control(server, "kill-server", check=False)
+        for control in (self.local / "delux").glob("*/*"):
+            if control.is_socket():
+                self.run(self.bin / "ssh", "-S", control, "-O", "exit", "group-fixture", check=False)
+        if self.sshd is not None:
+            self.sshd.terminate()
+            self.sshd.wait(timeout=5)
+        for server in [self.viewer, *self.sockets]:
+            with socket.socket(socket.AF_UNIX) as connection:
+                require(connection.connect_ex(str(server)) != 0, f"private server survived: {server}")
+        self.events.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--evidence", type=Path, required=True)
+    args = parser.parse_args()
+    binary = args.binary.resolve()
+    evidence = args.evidence.resolve()
+    require(binary.is_file(), "build Delux before running this journey")
+    evidence.mkdir(parents=True, exist_ok=False)
+    root = Path(tempfile.mkdtemp(prefix="dg-", dir="/tmp"))
+    journey = None
+    summary = {"passed": False, "cleanup_passed": False, "scratch": str(root), "binary": str(binary)}
+    def interrupted(signum, _frame):
+        raise RuntimeError(f"interrupted by signal {signum}")
+    for sig in (signal.SIGALRM, signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, interrupted)
+    signal.alarm(180)
+    try:
+        journey = Journey(binary, evidence, root)
+        journey.seed()
+        journey.launch()
+        journey.exercise_groups()
+        summary["passed"] = True
+    finally:
+        signal.alarm(0)
+        try:
+            if journey is not None:
+                journey.cleanup()
+            shutil.rmtree(root)
+            summary["cleanup_passed"] = True
+        finally:
+            (evidence / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+            print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()

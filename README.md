@@ -79,19 +79,22 @@ Press `s` in Attention to **Set up reporting**. Delux checks native support and 
 | Key | Action |
 | --- | --- |
 | ↑ / ↓ or `j` / `k` | Move |
-| `enter` | Open a session, sign in, or create on an empty ready computer |
+| `enter` | Open a session, sign in, create on an empty ready computer, or collapse/expand a group |
 | `tab` | Open the highlighted session, reusing its connection if already attached |
 | `shift-tab` | Return to the list without disconnecting |
 | `F2` | Settings, including experimental workspace recovery |
 | `w` | Saved workspaces, when Remember workspaces is enabled |
 | `1`–`9` | Open the numbered Needs input session (sidebar focus only) |
 | `v` | View all Attention / return to Browse |
+| `b` | Switch Browse between Groups and Computers |
+| `space` | Mark or unmark a session for bulk group assignment |
+| `m` | Assign sessions to a group, or create, rename, and delete groups |
 | `e` | Expand or collapse errors in Attention |
 | `c` | Expand or collapse computer checks in Attention |
 | `s` | Inspect and set up reporting in Attention |
-| `n` | Create a session on the selected computer |
+| `n` | Create a session; with groups configured, choose its group and computer first |
 | `x` | End the selected session, after confirmation |
-| `/` | Filter computers and sessions |
+| `/` | Filter groups, computers, and sessions |
 | `f` | Pin a session |
 | `p` | Cycle the session tint |
 | `u` | Set the SSH user |
@@ -99,11 +102,19 @@ Press `s` in Attention to **Set up reporting**. Delux checks native support and 
 | `r` | Rescan |
 | `q` | Quit |
 
-The **Browse** sidebar has **Needs input**, **Pinned sessions** (shortcuts labeled with their computer), **Computers** (ready or still probing, with sessions nested beneath), and **Other computers** (sign-in, host-key, missing-tool, and connection failures). Nonempty sections have one blank line between them; empty sections are hidden. Pinning adds a shortcut without removing the session from its computer. Status and pin indicators occupy separate columns. Status rows remain selectable; filtering searches computers and sessions, including the inline queue. Status changes move a computer between sections without changing which computer you have selected. A selected session is remembered across a failed probe and restored if it returns.
+With **Group by Computers**, the **Browse** sidebar has **Needs input**, **Pinned sessions** (shortcuts labeled with their computer), **Computers** (ready or still probing, with sessions nested beneath), and **Other computers** (sign-in, host-key, missing-tool, and connection failures). Nonempty sections have one blank line between them; empty sections are hidden. Pinning adds a shortcut without removing the session from its computer. Status and pin indicators occupy separate columns. Status rows remain selectable; filtering searches computers and sessions, including the inline queue. Status changes move a computer between sections without changing which computer you have selected. A selected session is remembered across a failed probe and restored if it returns.
 
 Computers already reported offline start in **Other computers**, before probing finishes. A successful probe moves them into **Computers** even if Tailscale still reports them offline.
 
 The machine running Delux appears under its operating-system hostname, with a trailing `.local` suffix omitted. Its CLI/configuration identifier remains `local`, so existing pins and mappings keep working. The plain-text `delux list` heading includes both, for example `laptop — local`; use `local` with `delux attach`.
+
+**Session groups.** Press `m` on a session to assign it to a named group, such as Multiples or Parity. Press `space` on several sessions to mark them, then `m` to assign them together. The same group can contain sessions from different computers. In the group menu, choose a group and press Enter to assign it, or choose Ungrouped to remove the assignment. Press `n` in that menu to create a group. Choose a named group and press `r` to rename it, or `d` and then `y` to delete it. Deleting a group removes its assignments but never ends sessions.
+
+Press `b` to switch between **Groups** and **Computers**. Groups shows a flat list under each group heading, with the computer beside every session. Enter on a heading collapses or expands it. Search matches group, computer, and session names; matching children remain visible during a search even if their group is collapsed. Pins and Attention keep their existing behavior. Grouping never moves sessions, attaches to a computer, or disconnects the active terminal. Unavailable sessions retain their assignments; a successful scan that confirms a session is gone hides that session until it returns.
+
+Group names, assignments, layout, and collapsed headings are saved locally in `state.json.groups.json` beside the picker state file. Group-only changes do not rewrite the older preferences schema, and older Delux versions ignore the sidecar. Membership uses the stable computer key and exact session name, not the display name or temporary tmux ID. A recreated session with the same computer key and name inherits its group; a session renamed outside Delux needs reassignment. These preferences do not synchronize between Delux installations.
+
+When creating a session with groups configured, the group choice starts at the current group. Confirm or change it, then choose a computer explicitly. Delux assigns the new session only after creation succeeds. If saving the assignment fails, the session remains running and Delux reports the error.
 
 When the terminal has focus, the sidebar turns gray and typing goes to the session. Use `shift-tab` or click inside Browse to restore list focus; click inside a connected terminal to type there again. Clicking a session preview attaches to that session, just like Enter or Tab, including right after launch. Clicking Browse only changes focus—it does not select or open another session. Browsing other rows previews them without disconnecting the open session. Detach with your tmux prefix followed by `d` (usually Ctrl-B, then `d`). Detaching or quitting Delux leaves sessions running.
 

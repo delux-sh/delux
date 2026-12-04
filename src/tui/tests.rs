@@ -12,6 +12,8 @@ use ratatui::style::Modifier;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+#[path = "group_tests.rs"]
+mod groups;
 const NOW: i64 = 1_000_000;
 
 fn worker(key: &str, name: &str) -> Worker {
@@ -140,7 +142,7 @@ impl Harness {
             }),
             add_computer_unavailable: None,
             update_state: Box::new(move |change| {
-                saved_state.apply(change);
+                saved_state.apply(change)?;
                 states.borrow_mut().states.push(saved_state.clone());
                 Ok(saved_state.clone())
             }),
@@ -2420,22 +2422,30 @@ fn moving_away_cancels_an_inflight_preview() {
 
 #[test]
 fn adding_saves_mapping_rescans_without_reordering_and_selects_new_computer() {
-    for (status, has_sessions) in [
+    for (status, has_sessions, layout) in [
         (Status::Ready, true),
         (Status::Ready, false),
         (Status::AuthRequired, false),
         (Status::HostTrust, false),
         (Status::Unreachable, false),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|(status, has_sessions)| {
+        [GroupLayout::Computers, GroupLayout::Groups]
+            .map(move |layout| (status, has_sessions, layout))
+    }) {
         let root = crate::test_support::TempDir::new();
         let path = root.path().join("custom-cli.json");
         let path = path.to_str().unwrap().to_owned();
         let alpha = remote("alpha", "alpha", "alpha");
         let beta = remote("beta", "beta", "beta");
         let added = remote("alice@build-box", "alice@build-box", "alice@build-box");
-        let mut harness = Harness::new(
+        let mut state = State::default();
+        state.groups.layout = layout;
+        let mut harness = Harness::with_state(
             vec![alpha.clone(), beta.clone()],
             vec![ready(&alpha, vec![]), ready(&beta, vec![])],
+            state,
         );
         let saved_path = path.clone();
         let effects = harness.effects.clone();
