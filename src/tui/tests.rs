@@ -7,7 +7,7 @@ use crate::workers::{load_config, local_worker, save_host_mapping};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{self, KeyCode, KeyModifiers, MouseEventKind};
+use ratatui::crossterm::event::{self, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use ratatui::style::Modifier;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -687,6 +687,278 @@ fn name_enter_leaves_directory_editable_until_create_is_activated() {
     };
     assert_eq!(request.name, "new-work");
     assert_eq!(request.directory, "/srv/project");
+    assert!(!request.create_directory);
+}
+
+#[test]
+fn missing_directory_confirmation_defaults_to_cancel_and_preserves_editable_form() {
+    for cancel_key in [KeyCode::Enter, KeyCode::Esc] {
+        let computer = remote("box", "box", "alice@box");
+        let mut harness = Harness::new(vec![computer.clone()], vec![ready(&computer, vec![])]);
+        harness.press(&["n", "new-work", "up"]);
+        let Some(Command::Create {
+            worker, request, ..
+        }) = harness
+            .picker
+            .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        else {
+            panic!("expected ordinary creation");
+        };
+        assert!(!request.create_directory);
+        assert!(
+            harness
+                .picker
+                .update(Message::Created {
+                    worker,
+                    result: Err(CreateError::MissingDirectory),
+                })
+                .is_none()
+        );
+        assert!(!harness.picker.scanning);
+        assert_eq!(harness.picker.entries[0].status(), Status::Ready);
+        assert!(harness.picker.creation_pending.is_none());
+        assert!(
+            harness
+                .picker
+                .creation
+                .as_ref()
+                .unwrap()
+                .confirming_directory()
+        );
+        assert!(
+            harness
+                .picker
+                .key(KeyEvent::new(cancel_key, KeyModifiers::NONE))
+                .is_none()
+        );
+        let form = harness.picker.creation.as_ref().unwrap();
+        assert!(!form.confirming_directory());
+        assert!(!form.busy);
+        harness
+            .picker
+            .key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        harness.press(&["/srv/edited", "up", "up"]);
+        let Some(Command::Create {
+            request: edited, ..
+        }) = harness
+            .picker
+            .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        else {
+            panic!("cancel returns to editable directory");
+        };
+        assert_eq!(edited.name, request.name);
+        assert_eq!(edited.directory, "/srv/edited");
+        assert!(!edited.create_directory);
+        assert!(harness.effects.borrow().states.is_empty());
+        assert!(harness.launched().is_empty());
+    }
+}
+
+#[test]
+fn missing_directory_confirmation_submits_exact_request_once_after_showing_target() {
+    let computer = remote("box", "Remote box", "alice@box");
+    let mut harness = Harness::with_state(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![])],
+        State {
+            launcher: Some(crate::launcher::Launcher {
+                mode: crate::launcher::LaunchMode::Custom,
+                command: "printf '%s' 'original command'".into(),
+                ..crate::launcher::Launcher::default()
+            }),
+            ..State::default()
+        },
+    );
+    harness.press(&["n", "new-work", "enter"]);
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    harness.press(&["/srv/project with spaces", "up", "up"]);
+    let Some(Command::Create {
+        worker,
+        request: original,
+        ..
+    }) = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    else {
+        panic!("expected ordinary creation");
+    };
+    assert!(!original.create_directory);
+    assert!(
+        harness
+            .picker
+            .update(Message::Created {
+                worker: worker.clone(),
+                result: Err(CreateError::MissingDirectory),
+            })
+            .is_none()
+    );
+    let text = harness.rendered(80, 24);
+    assert!(text.contains("Computer: Remote box"));
+    assert!(text.contains("Destination: alice@box"));
+    assert!(text.contains("Directory: /srv/project with spaces"));
+    assert!(text.contains("Create directory and session"));
+    harness
+        .picker
+        .creation
+        .as_mut()
+        .unwrap()
+        .paste("must not change the request");
+    assert!(
+        harness
+            .picker
+            .key(KeyEvent::new_with_kind(
+                KeyCode::Tab,
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat,
+            ))
+            .is_none()
+    );
+    harness.press(&["tab"]);
+    assert!(
+        harness
+            .picker
+            .key(KeyEvent::new_with_kind(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat,
+            ))
+            .is_none()
+    );
+    let Some(Command::Create {
+        worker: confirmed_worker,
+        request,
+        ..
+    }) = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    else {
+        panic!("explicit confirmation submits");
+    };
+    assert_eq!(confirmed_worker, worker);
+    assert_eq!(request.name, original.name);
+    assert_eq!(request.directory, original.directory);
+    assert_eq!(request.command, original.command);
+    assert!(request.create_directory);
+    for kind in [KeyEventKind::Press, KeyEventKind::Repeat] {
+        assert!(
+            harness
+                .picker
+                .key(KeyEvent::new_with_kind(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                    kind,
+                ))
+                .is_none()
+        );
+    }
+    assert!(harness.picker.creation.as_ref().unwrap().busy);
+    assert!(
+        harness
+            .picker
+            .update(Message::Created {
+                worker,
+                result: Err(CreateError::Failed {
+                    status: Status::ProbeFailed,
+                    detail: "Permission denied".into(),
+                    uncertain: false,
+                }),
+            })
+            .is_none()
+    );
+    let Some(Command::Create { request, .. }) = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    else {
+        panic!("a retry needs fresh directory consent");
+    };
+    assert!(!request.create_directory);
+}
+
+#[test]
+fn missing_directory_confirmation_cannot_accept_a_clipped_target() {
+    let computer = remote("box", "box", "alice@box");
+    let mut harness = Harness::new(vec![computer.clone()], vec![ready(&computer, vec![])]);
+    harness.press(&["n", "new-work", "up"]);
+    let Some(Command::Create { worker, .. }) = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    else {
+        panic!("expected ordinary creation");
+    };
+    harness.picker.update(Message::Created {
+        worker,
+        result: Err(CreateError::MissingDirectory),
+    });
+    harness.rendered(80, 24);
+    let text = harness.rendered(24, 5);
+    assert!(text.contains("Enlarge terminal"));
+    harness.press(&["tab", "enter"]);
+    assert!(harness.picker.creation_pending.is_none());
+    assert!(
+        harness
+            .picker
+            .creation
+            .as_ref()
+            .unwrap()
+            .confirming_directory()
+    );
+    harness.press(&["esc"]);
+    assert!(
+        !harness
+            .picker
+            .creation
+            .as_ref()
+            .unwrap()
+            .confirming_directory()
+    );
+}
+
+#[test]
+fn creation_rejection_preserves_ready_inventory_without_rescanning() {
+    for cancelled in [false, true] {
+        let computer = remote("box", "box", "alice@box");
+        let existing = session("$0", "existing");
+        let mut harness = Harness::new(
+            vec![computer.clone()],
+            vec![ready(&computer, vec![existing.clone()])],
+        );
+        harness.press(&["n", "new-work", "up"]);
+        let Some(Command::Create { worker, .. }) = harness
+            .picker
+            .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        else {
+            panic!("expected ordinary creation");
+        };
+        if cancelled {
+            harness.press(&["esc"]);
+        }
+        assert!(
+            harness
+                .picker
+                .update(Message::Created {
+                    worker,
+                    result: Err(CreateError::Failed {
+                        status: Status::ProbeFailed,
+                        detail: "Requested path is not a directory".into(),
+                        uncertain: false,
+                    }),
+                })
+                .is_none()
+        );
+        assert!(!harness.picker.scanning);
+        assert!(harness.picker.creation_pending.is_none());
+        assert_eq!(harness.picker.entries[0].status(), Status::Ready);
+        assert_eq!(harness.picker.entries[0].sessions(), &[existing]);
+        if !cancelled {
+            let form = harness.picker.creation.as_ref().unwrap();
+            assert!(!form.busy);
+            assert!(form.error.contains("not a directory"));
+            assert!(!form.error.contains("Rescan"));
+        }
+        assert!(harness.launched().is_empty());
+    }
 }
 
 #[test]
@@ -888,7 +1160,11 @@ fn creation_failure_rescans_without_retrying_or_replacing_the_client() {
     };
     let result = harness.picker.update(Message::Created {
         worker,
-        result: Err((Status::ProbeFailed, "Command timed out after 12s".into())),
+        result: Err(CreateError::Failed {
+            status: Status::ProbeFailed,
+            detail: "Command timed out after 12s. Rescan before retrying: the session may have been created.".into(),
+            uncertain: true,
+        }),
     });
     assert!(matches!(result, Some(Command::Discover { .. })));
     assert!(!harness.picker.reorder_on_scan);
@@ -6067,7 +6343,11 @@ fn launcher_default_is_not_saved_after_failure_or_cancelled_late_success() {
             let created = session("$1", "first");
             Ok((created.clone(), vec![created]))
         } else {
-            Err((Status::ProbeFailed, "Connection lost".into()))
+            Err(CreateError::Failed {
+                status: Status::ProbeFailed,
+                detail: "Connection lost".into(),
+                uncertain: true,
+            })
         };
         assert!(matches!(
             harness.picker.update(Message::Created { worker, result }),
@@ -6361,7 +6641,11 @@ fn failed_creation_resumes_cancelled_launcher_discovery_in_the_same_form() {
         assert!(harness.picker.update(Message::Tick(now)).is_none());
         let Some(Command::Discover { generation, .. }) = harness.picker.update(Message::Created {
             worker: worker.clone(),
-            result: Err((Status::ProbeFailed, "Connection lost".into())),
+            result: Err(CreateError::Failed {
+                status: Status::ProbeFailed,
+                detail: "Connection lost".into(),
+                uncertain: true,
+            }),
         }) else {
             panic!("uncertain creation must still rescan");
         };
@@ -6473,7 +6757,11 @@ fn suspended_launcher_discovery_requires_an_unchanged_ready_computer() {
         };
         let Some(Command::Discover { generation, .. }) = harness.picker.update(Message::Created {
             worker,
-            result: Err((Status::ProbeFailed, "Connection lost".into())),
+            result: Err(CreateError::Failed {
+                status: Status::ProbeFailed,
+                detail: "Connection lost".into(),
+                uncertain: true,
+            }),
         }) else {
             panic!("expected uncertainty rescan");
         };
@@ -6554,7 +6842,11 @@ fn cancelling_suspended_launcher_discovery_does_not_authorize_a_reopened_form() 
         }
         let next = harness.picker.update(Message::Created {
             worker: worker.clone(),
-            result: Err((Status::ProbeFailed, "Connection lost".into())),
+            result: Err(CreateError::Failed {
+                status: Status::ProbeFailed,
+                detail: "Connection lost".into(),
+                uncertain: true,
+            }),
         });
         assert!(matches!(next, Some(Command::Discover { .. })));
         if boundary == "rescan" {

@@ -136,6 +136,12 @@ enum Completion {
     Done(DirectoryCompletion),
 }
 
+struct DirectoryConfirmation {
+    request: NewSession,
+    create_selected: bool,
+    can_confirm: bool,
+}
+
 pub struct SessionForm {
     pub worker: Worker,
     pub busy: bool,
@@ -153,6 +159,8 @@ pub struct SessionForm {
     /// What the caller learned about the tools installed there; the form
     /// opens before the answer, so Start fills in as it arrives.
     available: Availability,
+    submitted: Option<NewSession>,
+    directory_confirmation: Option<DirectoryConfirmation>,
 }
 
 impl SessionForm {
@@ -175,6 +183,8 @@ impl SessionForm {
             field: Field::Name,
             completion: Completion::Idle,
             available: Availability::Checking,
+            submitted: None,
+            directory_confirmation: None,
         }
     }
 
@@ -211,6 +221,9 @@ impl SessionForm {
     pub fn key(&mut self, key: KeyEvent) -> Option<FormAction> {
         if key.kind == KeyEventKind::Release {
             return None;
+        }
+        if self.directory_confirmation.is_some() {
+            return self.confirm_directory_key(key);
         }
         if matches!(key.code, KeyCode::Esc | KeyCode::BackTab)
             || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
@@ -256,6 +269,7 @@ impl SessionForm {
                     name: self.name.clone(),
                     directory: self.directory.clone(),
                     command,
+                    create_directory: false,
                 });
                 match session.and_then(|session| session.validate().map(|()| session)) {
                     Ok(session) => {
@@ -264,6 +278,7 @@ impl SessionForm {
                         // A reply landing after submission must not rewrite
                         // the directory the request already captured.
                         self.completion = Completion::Idle;
+                        self.submitted = Some(session.clone());
                         return Some(FormAction::Submit(session));
                     }
                     Err(error) => self.error = error,
@@ -291,6 +306,72 @@ impl SessionForm {
                 }
             }
             KeyCode::Char(character) => self.paste(character.encode_utf8(&mut [0; 4])),
+            _ => {}
+        }
+        None
+    }
+
+    /// Only a proven missing-directory reply may offer creation, using the
+    /// captured request rather than rebuilding it from editable fields.
+    pub fn confirm_missing_directory(&mut self) {
+        self.busy = false;
+        self.error.clear();
+        self.directory_confirmation = self.submitted.take().map(|request| DirectoryConfirmation {
+            request,
+            create_selected: false,
+            can_confirm: false,
+        });
+    }
+
+    pub fn confirming_directory(&self) -> bool {
+        self.directory_confirmation.is_some()
+    }
+
+    fn confirm_directory_key(&mut self, key: KeyEvent) -> Option<FormAction> {
+        if key.kind == KeyEventKind::Repeat {
+            return None;
+        }
+        if key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            self.directory_confirmation = None;
+            self.error.clear();
+            self.field = Field::Directory;
+            return None;
+        }
+        if key.modifiers.intersects(
+            KeyModifiers::CONTROL
+                | KeyModifiers::ALT
+                | KeyModifiers::SUPER
+                | KeyModifiers::HYPER
+                | KeyModifiers::META,
+        ) {
+            return None;
+        }
+        let confirmation = self.directory_confirmation.as_mut()?;
+        match key.code {
+            KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down => confirmation.create_selected = !confirmation.create_selected,
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if !confirmation.create_selected {
+                    self.directory_confirmation = None;
+                    self.error.clear();
+                    self.field = Field::Directory;
+                } else if confirmation.can_confirm {
+                    let mut request = self.directory_confirmation.take()?.request;
+                    request.create_directory = true;
+                    self.submitted = Some(request.clone());
+                    self.error.clear();
+                    self.busy = true;
+                    return Some(FormAction::Submit(request));
+                } else {
+                    self.error = "Enlarge the terminal to view the full confirmation.".into();
+                }
+            }
             _ => {}
         }
         None
@@ -338,7 +419,7 @@ impl SessionForm {
     /// Text typed or pasted goes into the focused input; the Start choice and
     /// the checkbox never react to it.
     pub fn paste(&mut self, text: &str) {
-        if self.busy {
+        if self.busy || self.confirming_directory() {
             return;
         }
         let Some((value, limit)) = self.text_mut() else {
@@ -372,6 +453,7 @@ impl SessionForm {
 
     fn edited(&mut self) {
         self.error.clear();
+        self.submitted = None;
         if self.field == Field::Directory {
             self.completion = Completion::Idle;
         }
@@ -727,6 +809,82 @@ impl SessionForm {
         }
     }
 
+    pub fn render_directory_confirmation(&mut self, frame: &mut Frame, area: Rect, tint: Tint) {
+        let Some(confirmation) = &mut self.directory_confirmation else {
+            return;
+        };
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .title(" Create missing directory? ")
+            .border_style(theme::warning())
+            .style(tint.text());
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        confirmation.can_confirm = false;
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let lines = vec![
+            Line::styled(
+                format!("Computer: {}", display(&self.worker.name, usize::MAX)),
+                tint.heading(),
+            ),
+            Line::raw(format!(
+                "Destination: {}",
+                display(
+                    self.worker
+                        .destination
+                        .as_deref()
+                        .unwrap_or("local computer"),
+                    usize::MAX
+                )
+            )),
+            Line::raw(format!(
+                "Directory: {}",
+                display(&confirmation.request.directory, usize::MAX)
+            )),
+            Line::raw(format!(
+                "Session: {}",
+                display(&confirmation.request.name, usize::MAX)
+            )),
+            Line::raw(""),
+            Line::raw(
+                "This directory does not exist. Create it and any missing parent directories, then create the session?",
+            ),
+            Line::raw(""),
+            Line::styled(
+                "[ Cancel ]",
+                if confirmation.create_selected {
+                    tint.text()
+                } else {
+                    tint.selected()
+                },
+            ),
+            Line::styled(
+                "[ Create directory and session ]",
+                if confirmation.create_selected {
+                    tint.selected()
+                } else {
+                    tint.text()
+                },
+            ),
+            Line::styled(display(&self.error, 600), theme::error()),
+            Line::styled(
+                "Tab/arrows choose · Enter selects · Esc returns to the form",
+                tint.secondary(),
+            ),
+        ];
+        let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+        confirmation.can_confirm = paragraph.line_count(inner.width) <= usize::from(inner.height);
+        frame.render_widget(paragraph, inner);
+        if !confirmation.can_confirm {
+            frame.render_widget(
+                Paragraph::new("Enlarge terminal; Esc returns to form.").style(theme::warning()),
+                Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
+            );
+        }
+    }
+
     pub fn render(&self, frame: &mut Frame, area: Rect, tint: Tint) {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
@@ -1066,6 +1224,7 @@ mod tests {
         assert_eq!(session.name, "work");
         assert_eq!(session.directory, "~");
         assert_eq!(session.command, "");
+        assert!(!session.create_directory);
         assert_eq!(form.launcher_to_save(), None);
     }
 
