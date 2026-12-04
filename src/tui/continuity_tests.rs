@@ -640,6 +640,8 @@ fn continuity_workspace_binding_rebuilds_cached_rows_and_preserves_exact_selecti
         harness
             .picker
             .update(Message::Checked(ready(&computer, vec![])));
+        harness.select_history("box");
+        harness.press(&["enter"]);
         let selected = if select_restored { &restored } else { &target };
         harness.picker.selection = Selection::Cached(
             saved.host.clone(),
@@ -961,6 +963,10 @@ fn continuity_cached_selection_attaches_exact_runtime_in_its_browse_section() {
         harness
             .picker
             .update(Message::Checked(ready(&computer, vec![])));
+        if section == WorkSection::Computer {
+            harness.select_history("local");
+            harness.press(&["enter"]);
+        }
         let selected = Selection::Cached(
             WorkspaceHost::from_worker(&computer),
             WorkId::Runtime(Identity::from_session(&target)),
@@ -1238,4 +1244,268 @@ fn continuity_live_selection_does_not_return_to_an_old_cached_server_lifetime() 
     );
     harness.press(&["enter"]);
     assert_eq!(harness.launched()[0].session, Some(current));
+}
+
+#[test]
+fn session_history_collapses_by_default_and_keyboard_and_click_toggle_without_saving() {
+    let computer = worker("box", "Laptop");
+    let mut harness = Harness::new(
+        vec![computer.clone()],
+        vec![ready(
+            &computer,
+            vec![session("$1", "old-alpha"), session("$2", "old-beta")],
+        )],
+    );
+    harness
+        .picker
+        .update(Message::Checked(ready(&computer, vec![])));
+    harness.select_history("box");
+    let catalog = harness.picker.continuity.catalog.clone();
+    let state = harness.picker.state.clone();
+    let collapsed = harness.rendered(160, 40);
+    assert!(collapsed.contains("Session history (2)"), "{collapsed}");
+    assert!(
+        !collapsed.contains("old-alpha") && !collapsed.contains("old-beta"),
+        "{collapsed}"
+    );
+    harness.press(&["enter"]);
+    let expanded = harness.rendered(160, 40);
+    assert!(
+        expanded.contains("old-alpha") && expanded.contains("old-beta"),
+        "{expanded}"
+    );
+    harness.press(&["enter"]);
+    assert!(!harness.rendered(160, 40).contains("old-alpha"));
+    for expanded in [true, false] {
+        harness.buffer(160, 40);
+        let area = harness.picker.list_area;
+        let y = harness.picker.cursor.unwrap() - harness.picker.list_state.offset();
+        let command = harness.picker.mouse(wheel(
+            MouseEventKind::Down(event::MouseButton::Left),
+            area.x,
+            area.y + y as u16,
+        ));
+        harness.drive(command);
+        let view = harness.rendered(160, 40);
+        assert_eq!(view.contains("old-alpha"), expanded, "{view}");
+        assert_eq!(view.contains("old-beta"), expanded, "{view}");
+    }
+    assert_eq!(harness.picker.continuity.catalog, catalog);
+    assert_eq!(harness.picker.state, state);
+    assert!(harness.effects.borrow().states.is_empty());
+    assert!(harness.launched().is_empty());
+    harness.press(&["enter"]);
+    let mut reopened = Harness::with_state(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![])],
+        state,
+    );
+    reopened.picker.continuity.catalog = catalog;
+    reopened.picker.rebuild();
+    reopened.select_history("box");
+    let view = reopened.rendered(160, 40);
+    assert!(
+        view.contains("Session history (2)") && !view.contains("old-alpha"),
+        "{view}"
+    );
+}
+
+#[test]
+fn session_history_filter_exposes_matches_temporarily_and_enter_opens_details() {
+    let computer = worker("box", "Laptop");
+    let mut harness = Harness::new(
+        vec![computer.clone()],
+        vec![ready(
+            &computer,
+            vec![
+                session("$1", "needle-history"),
+                session("$2", "other-history"),
+            ],
+        )],
+    );
+    harness
+        .picker
+        .update(Message::Checked(ready(&computer, vec![])));
+    harness.select_history("box");
+    harness.press(&["/", "needle-history"]);
+    let view = harness.rendered(160, 40);
+    assert!(
+        view.contains("needle-history") && !view.contains("other-history"),
+        "{view}"
+    );
+    assert!(!view.contains("Session history"), "{view}");
+    harness.press(&["enter", "G"]);
+    let view = harness.rendered(180, 40);
+    assert!(view.contains("enter details"), "{view}");
+    assert!(!view.contains("end session"), "{view}");
+    harness.press(&["x"]);
+    assert!(harness.picker.ending.is_none());
+    harness.press(&["enter"]);
+    let details = harness.rendered(180, 40);
+    assert!(details.contains("Work: needle-history"), "{details}");
+    assert!(details.contains("no saved recovery payload"), "{details}");
+    assert!(
+        details.contains("Cached observation; not confirmed live"),
+        "{details}"
+    );
+    assert!(!details.contains("Cannot prove"), "{details}");
+    harness.press(&["esc", "esc"]);
+    let collapsed = harness.rendered(160, 40);
+    assert!(collapsed.contains("Session history (2)"), "{collapsed}");
+    assert!(!collapsed.contains("Cached ·"), "{collapsed}");
+    assert!(harness.picker.current_row().is_none());
+    let footer = collapsed.lines().last().unwrap();
+    assert!(footer.contains("↑↓ select"), "{footer}");
+    assert!(
+        !footer.contains("enter") && !footer.contains("end session"),
+        "{footer}"
+    );
+    assert!(
+        !footer.contains("i details") && !footer.contains("space select"),
+        "{footer}"
+    );
+    harness.press(&["enter"]);
+    assert!(harness.picker.continuity.panel.is_none());
+    assert!(harness.picker.creation.is_none());
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn session_history_keeps_computer_selection_across_status_moves_and_disappearance() {
+    let left = worker("left", "Left");
+    let right = worker("right", "Right");
+    let original = session("$1", "same-name");
+    let mut harness = Harness::new(
+        vec![left.clone(), right.clone()],
+        vec![
+            ready(&left, vec![original.clone()]),
+            ready(&right, vec![original.clone()]),
+        ],
+    );
+    harness
+        .picker
+        .update(Message::Checked(ready(&left, vec![])));
+    harness
+        .picker
+        .update(Message::Checked(ready(&right, vec![])));
+    harness.select_history("left");
+    harness.picker.update(Message::Checked(failed(
+        &left,
+        Status::Unreachable,
+        "offline",
+    )));
+    harness.press(&["enter", "down", "enter"]);
+    let details = harness.rendered(180, 40);
+    assert!(details.contains("Computer: Left"), "{details}");
+    assert!(details.contains("Work: same-name"), "{details}");
+    harness.press(&["esc"]);
+    harness.select_history("left");
+    harness
+        .picker
+        .update(Message::Checked(ready(&left, vec![original.clone()])));
+    assert!(harness.picker.current_row().is_none());
+    harness.press(&["enter", "n"]);
+    assert!(harness.picker.creation.is_none());
+    assert!(harness.launched().is_empty());
+    harness
+        .picker
+        .update(Message::Checked(ready(&left, vec![])));
+    harness.press(&["enter"]);
+    let collapsed = harness.rendered(180, 40);
+    assert!(!collapsed.contains("Cached ·"), "{collapsed}");
+    harness.press(&["enter", "down", "enter"]);
+    assert!(harness.rendered(180, 40).contains("Computer: Left"));
+}
+
+#[test]
+fn cached_history_selection_never_retargets_a_reused_runtime_or_another_computer() {
+    let left = worker("left", "Left");
+    let right = worker("right", "Right");
+    let original = session("$1", "same-name");
+    let mut replacement = original.clone();
+    replacement.server_pid = 42;
+    let mut harness = Harness::new(
+        vec![left.clone(), right.clone()],
+        vec![
+            ready(&left, vec![original.clone()]),
+            ready(&right, vec![original.clone()]),
+        ],
+    );
+    harness
+        .picker
+        .update(Message::Checked(ready(&left, vec![])));
+    harness.select_history("left");
+    harness.press(&["enter", "down"]);
+    harness
+        .picker
+        .update(Message::Checked(ready(&left, vec![replacement])));
+    harness.press(&["enter"]);
+    let details = harness.rendered(180, 40);
+    assert!(details.contains("Computer: Left"), "{details}");
+    assert!(details.contains("Runtime: $1 pid 1 "), "{details}");
+    assert!(harness.launched().is_empty());
+    harness.press(&["esc"]);
+    let host = WorkspaceHost::from_worker(&left);
+    harness.picker.save_continuity(Change::Forget {
+        host: &host,
+        id: &WorkId::Runtime(Identity::from_session(&original)),
+    });
+    assert!(harness.picker.current_row().is_none());
+    harness.press(&["enter", "x"]);
+    assert!(harness.picker.ending.is_none());
+    assert!(harness.picker.creation.is_none());
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn cached_history_saved_payload_enters_recovery_review_without_restarting() {
+    let mut harness = workspace_harness();
+    deliver_workspace_scan(&mut harness, false);
+    harness.select_history("box");
+    harness.press(&["enter", "down"]);
+    let browse = harness.rendered(180, 40);
+    assert!(browse.contains("enter review recovery"), "{browse}");
+    assert!(!browse.contains("end session"), "{browse}");
+    harness.press(&["enter"]);
+    let review = harness.rendered(180, 40);
+    assert!(
+        review.contains("Restart work") && review.contains("Cancel is default"),
+        "{review}"
+    );
+    assert!(harness.launched().is_empty());
+    harness.press(&["enter"]);
+    assert!(harness.picker.workspace_ui.progress().is_none());
+    harness.press(&["esc"]);
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn cached_observation_enter_opens_details_while_resume_keeps_owned_terminal_refocus() {
+    let _environment = crate::test_support::env_read();
+    let mut harness = terminal_harness(&["/bin/cat"]);
+    harness.picker.terminal_focused = false;
+    let active = harness.picker.active.as_ref().unwrap();
+    let computer = active.worker.clone();
+    let live = active.session.clone().unwrap();
+    let started = active.started;
+    harness
+        .picker
+        .update(Message::Checked(ready(&computer, vec![])));
+    harness.select_history(&computer.key);
+    harness.press(&["enter", "down"]);
+    let browse = harness.rendered(80, 24);
+    assert!(browse.contains("enter details"), "{browse}");
+    assert!(!browse.contains("end session"), "{browse}");
+    harness.press(&["enter"]);
+    let details = harness.rendered(120, 40);
+    assert!(
+        details.contains(&format!("Work: {}", live.name)),
+        "{details}"
+    );
+    assert!(!harness.picker.terminal_focused);
+    assert_eq!(harness.picker.active.as_ref().unwrap().started, started);
+    harness.press(&["k", "esc", "w", "enter"]);
+    assert!(harness.picker.terminal_focused);
+    assert_eq!(harness.picker.active.as_ref().unwrap().started, started);
+    assert!(harness.launched().is_empty());
 }

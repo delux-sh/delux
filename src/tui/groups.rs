@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
 
 use super::{
     Command, Entry, GroupChange, GroupId, Picker, Row, RowKind, Selection, SessionKey, StateChange,
-    Status, View, WorkSection, Worker,
+    Status, View, WorkSection,
 };
 use crate::crt::{Screen, Signal};
 use crate::display::display;
@@ -25,21 +25,11 @@ pub(super) enum Dialog {
         sessions: Vec<SessionKey>,
     },
     Delete(GroupId),
-    CreationGroup {
-        cursor: usize,
-        target: CreationTarget,
-        directory: String,
-    },
     Computer {
         worker: Option<String>,
         group: Option<GroupId>,
         directory: String,
     },
-}
-
-pub(super) enum CreationTarget {
-    ChooseComputer(Option<String>),
-    Computer(Worker),
 }
 
 impl Picker {
@@ -54,6 +44,7 @@ impl Picker {
             RowKind::Computer
             | RowKind::ComputerHeading
             | RowKind::CreateSession
+            | RowKind::SessionHistory(_)
             | RowKind::Session
             | RowKind::GroupSession(_)
             | RowKind::Pinned
@@ -306,32 +297,6 @@ impl Picker {
         self.notice.clear();
     }
 
-    pub(super) fn start_group_creation(&mut self) {
-        let row = self.current_row();
-        let entry = row
-            .and_then(|row| self.row_entry(row))
-            .or_else(|| self.entries.first());
-        let target = match (row, entry) {
-            (
-                Some(Row {
-                    kind: RowKind::CreateSession,
-                    ..
-                }),
-                Some(entry),
-            ) => CreationTarget::Computer(entry.worker.clone()),
-            _ => CreationTarget::ChooseComputer(entry.map(|entry| entry.worker.key.clone())),
-        };
-        let directory = row
-            .and_then(|row| self.session(row))
-            .map_or_else(String::new, |session| session.path.clone());
-        self.group_dialog = Some(Dialog::CreationGroup {
-            cursor: self.group_cursor(),
-            target,
-            directory,
-        });
-        self.notice.clear();
-    }
-
     pub(super) fn group_paste(&mut self, value: &str) {
         if let Some(Dialog::Name { text, .. }) = &mut self.group_dialog {
             text.extend(value.chars().filter(|ch| !ch.is_control()));
@@ -461,32 +426,6 @@ impl Picker {
                     return None;
                 }
             }
-            Dialog::CreationGroup {
-                cursor,
-                target,
-                directory,
-            } => {
-                move_choice(cursor, self.state.groups.groups.len() + 1, key.code);
-                if key.code == KeyCode::Enter {
-                    let group = cursor
-                        .checked_sub(1)
-                        .and_then(|index| self.state.groups.groups.get(index))
-                        .map(|group| group.id);
-                    match target {
-                        CreationTarget::ChooseComputer(worker) => {
-                            dialog = Dialog::Computer {
-                                worker: worker.take(),
-                                group,
-                                directory: std::mem::take(directory),
-                            };
-                        }
-                        CreationTarget::Computer(worker) => {
-                            self.creation_group = Some(group);
-                            return self.create_on(worker.clone(), std::mem::take(directory));
-                        }
-                    }
-                }
-            }
             Dialog::Computer {
                 worker,
                 group,
@@ -518,8 +457,7 @@ impl Picker {
                     {
                         if entry.status() == Status::Ready {
                             let worker = entry.worker.clone();
-                            self.creation_group = Some(*group);
-                            return self.create_on(worker, std::mem::take(directory));
+                            return self.create_on(worker, std::mem::take(directory), *group);
                         }
                         self.notice = "Computer is not ready. Esc, then select it below and press Enter to connect, or r to rescan.".into();
                     } else {
@@ -541,30 +479,39 @@ impl Picker {
                 (
                     display(&work.name, 160),
                     format!("{} · Cached observation", display(&work.host.name, 120)),
-                    "i details · w Resume · r refresh. Cached work never authorizes a restart.",
+                    if self.saved_work(work).is_some() {
+                        "Enter: review recovery · i: details"
+                    } else {
+                        "Not confirmed live. Enter: details."
+                    },
                 )
             }
+            RowKind::SessionHistory(count) => (
+                format!("Session history ({count})"),
+                display(&self.entries[row.entry].worker.name, 160),
+                "Enter or click: expand/collapse history.",
+            ),
             RowKind::CreateSession => (
                 "Create session".into(),
                 display(&self.entries[row.entry].worker.name, 160),
-                "Enter, Tab, or n to create a session on this computer.",
+                "Enter, Tab or n: new session here.",
             ),
             RowKind::GroupHeader(group) => (
                 display(self.group_name(Some(group)), 160),
                 "Session group".into(),
-                "Enter collapse/expand · n new session (choose computer) · m manage groups",
+                "Enter: expand/collapse · n: new session",
             ),
             RowKind::CreateGroup => (
                 "Create new group".into(),
                 "Organize sessions across computers".into(),
-                "Enter to name a group. No session will be created or attached. Computers remain available below.",
+                "Enter: name a group. No session is created.",
             ),
             RowKind::Unavailable(index) => {
                 let key = &self.unavailable[index];
                 (
                     display(&key.session, 160),
                     self.unavailable_detail(key),
-                    "Membership is saved. r rescan · m move group. Select its computer below to connect. This row cannot attach.",
+                    "Unavailable. r refresh · m move group.",
                 )
             }
             _ => return None,
@@ -601,6 +548,23 @@ impl Picker {
         };
         let fit = super::drawing::fit_name;
         match row.kind {
+            RowKind::SessionHistory(count) => Some(ListItem::new(Line::styled(
+                fit(
+                    &format!(
+                        "{} Session history ({count})",
+                        if self
+                            .expanded_history
+                            .contains(&self.entries[row.entry].worker.key)
+                        {
+                            "▾"
+                        } else {
+                            "▸"
+                        }
+                    ),
+                    width,
+                ),
+                style,
+            ))),
             RowKind::CreateSession => Some(ListItem::new(Line::styled(
                 fit("Create session…", width),
                 style,
@@ -705,28 +669,6 @@ impl Picker {
                 (
                     format!("Groups · {} selected", sessions.len()),
                     "↑↓ move · Enter assign · n new · r rename · d delete · Esc back",
-                    Some(*cursor),
-                )
-            }
-            Dialog::CreationGroup { cursor, target, .. } => {
-                items.push(ListItem::new("Ungrouped"));
-                items.extend(
-                    self.state
-                        .groups
-                        .groups
-                        .iter()
-                        .map(|group| ListItem::new(display(&group.name, 160))),
-                );
-                (
-                    "New session · choose group".into(),
-                    match target {
-                        CreationTarget::ChooseComputer(_) => {
-                            "↑↓ choose group · Enter choose computer · Esc back"
-                        }
-                        CreationTarget::Computer(_) => {
-                            "↑↓ choose group · Enter continue · Esc back"
-                        }
-                    },
                     Some(*cursor),
                 )
             }

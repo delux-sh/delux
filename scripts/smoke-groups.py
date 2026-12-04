@@ -198,6 +198,15 @@ class Journey:
         self.record("text-input", text=text)
         self.control(self.viewer, "send-keys", "-t", "picker:0.0", "-l", text)
 
+    def click_sidebar(self, label, occurrence=0):
+        rows = [index for index, line in enumerate(self.screen().splitlines(), 1)
+                if "│" in line and label in line.split("│", 2)[1]]
+        require(len(rows) > occurrence, f"no visible sidebar action {label}")
+        row = rows[occurrence]
+        self.record("mouse-click", label=label, column=5, row=row)
+        self.control(self.viewer, "send-keys", "-t", "picker:0.0", "-l",
+                     f"\x1b[<0;5;{row}M\x1b[<0;5;{row}m")
+
     def catalog(self):
         return json.loads(self.group_path.read_text()) if self.group_path.exists() else {}
 
@@ -317,21 +326,44 @@ class Journey:
         self.wait("restart retains unified Browse", self.unified_sections)
         require("layout" not in self.catalog() and "ungrouped_collapsed" not in self.catalog(),
                 "catalog retained obsolete layout preferences")
+        self.find("Parity labs")
+        self.keys("n")
+        self.wait("group heading requests the missing computer", lambda:
+                  "choose computer" in self.screen())
+        self.keys("Home", "Enter")
+        self.wait("group heading preselects its group in the form", lambda:
+                  "Directory" in self.screen() and "(•) Parity labs" in self.screen())
+        self.snapshot("group-context-creation")
+        self.keys("Escape")
+        self.wait("contextual creation cancelled", lambda: "[ Create session ]" not in self.screen())
+        require(self.identities() == self.original, "cancelled contextual creation changed sessions")
         self.select_session("beta")
         self.keys("n")
-        self.wait("creation offers group choice", lambda: "Parity labs" in self.screen() and
-                  "Ungrouped" in self.screen())
-        self.snapshot("creation-group-choice")
-        self.keys("Enter")
-        self.wait("creation requires explicit computer", lambda:
-                  "New session · Parity labs · choose computer" in self.screen())
-        self.snapshot("creation-computer-choice")
-        self.keys("Home", "Enter")
-        self.wait("creation form", lambda: "Directory" in self.screen() and "Start" in self.screen())
+        self.wait("session shortcut opens form directly", lambda:
+                  "Directory" in self.screen() and "Start" in self.screen()
+                  and "Ungrouped" in self.screen())
+        require("choose group" not in self.screen() and "choose computer" not in self.screen(),
+                "session shortcut inserted a prerequisite chooser")
+        self.snapshot("direct-creation-form")
+        self.control(self.viewer, "resize-window", "-t", "picker:0", "-x", "80", "-y", "24")
+        self.wait("compact creation form", lambda:
+                  len(self.screen().splitlines()) == 24 and "Ungrouped" in self.screen()
+                  and "Create session" in self.screen())
+        self.snapshot("creation-80x24")
+        self.control(self.viewer, "resize-window", "-t", "picker:0", "-x", "120", "-y", "40")
+        self.wait("full creation form restored", lambda: len(self.screen().splitlines()) == 40)
+        self.keys("Escape")
+        self.wait("creation cancelled", lambda: "[ Create session ]" not in self.screen())
+        require(self.identities() == self.original, "cancelled creation changed sessions")
+        self.keys("n")
+        self.wait("creation form reopened", lambda: "Directory" in self.screen() and "Start" in self.screen())
         self.text("group-created")
         self.keys("Enter", "C-u")
         self.text(str(self.local / "home"))
-        self.keys("Enter", "Enter", "Down", "Enter")
+        self.keys("Enter", "Down", "Down", "Enter")
+        self.wait("optional group selected in the form", lambda: "(•) Parity labs" in self.screen())
+        self.snapshot("creation-group-selected")
+        self.keys("Enter", "Down", "Enter")
         self.wait("created session assigned to selected group", lambda:
                   self.assigned("local", "group-created") == parity)
         require("group-created:" in self.identities()[0], "created session is not on chosen computer")
@@ -354,16 +386,17 @@ class Journey:
         self.snapshot("deleted-group")
         self.select_session("gamma")
         self.clear_filter()
-        self.keys("Up", "Up", "Enter")
-        self.wait("computer creation offers group choice", lambda:
-                  "choose group" in self.screen() and "Ungrouped" in self.screen())
-        self.keys("Home", "Enter")
-        self.wait("computer creation opens form without another computer choice", lambda:
-                  "Directory" in self.screen() and "Start" in self.screen())
+        self.click_sidebar("Create session", occurrence=1)
+        self.wait("computer action opens form directly", lambda:
+                  "Directory" in self.screen() and "Start" in self.screen()
+                  and "Ungrouped" in self.screen())
+        require("choose group" not in self.screen() and "choose computer" not in self.screen(),
+                "computer action inserted a prerequisite chooser")
+        self.snapshot("clicked-computer-creation")
         self.text("computer-created")
         self.keys("Enter", "C-u")
         self.text(str(self.remote / "home"))
-        self.keys("Enter", "Enter", "Down", "Enter")
+        self.keys("Enter", "Enter", "Enter", "Down", "Enter")
         self.wait("computer action creates on its remote computer", lambda:
                   "computer-created:" in self.identities()[1])
         require("computer-created:" not in self.identities()[0],

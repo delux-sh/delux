@@ -304,6 +304,26 @@ impl Harness {
         self.picker.quit
     }
 
+    fn select_history(&mut self, worker: &str) {
+        let index = self
+            .picker
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(row.kind, RowKind::SessionHistory(_))
+                    && self.picker.entries[row.entry].worker.key == worker
+            })
+            .expect("computer has cached observations");
+        let steps = self.picker.rows[..index]
+            .iter()
+            .filter(|row| Picker::selectable(**row))
+            .count();
+        self.press(&["g"]);
+        for _ in 0..steps {
+            self.press(&["down"]);
+        }
+    }
+
     fn tick(&mut self, at: Instant) {
         let next = self.picker.update(Message::Tick(at));
         self.drive(next);
@@ -637,7 +657,7 @@ fn name_enter_leaves_directory_editable_until_create_is_activated() {
     harness
         .picker
         .key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-    harness.press(&["/srv/project", "enter", "tab", "enter"]);
+    harness.press(&["/srv/project", "enter", "tab", "tab", "enter"]);
     assert!(harness.picker.creation_pending.is_none());
     assert!(harness.effects.borrow().states.is_empty());
     let Some(Command::Create { request, .. }) = harness
@@ -1652,10 +1672,7 @@ fn sidebar_status_moves_keep_the_selected_computer() {
         Status::Unreachable,
         "Connection lost",
     )));
-    assert!(matches!(
-        harness.picker.current_row().unwrap().kind,
-        RowKind::Cached(_, WorkSection::Computer)
-    ));
+    assert!(harness.picker.current_row().is_none());
     assert!(
         matches!(&harness.picker.selection, Selection::Cached(host, id, WorkSection::Computer)
         if host.key == "recovering" && *id == crate::continuity::WorkId::Runtime(selected.clone()))
@@ -1969,12 +1986,12 @@ fn refresh_detach_and_filter_keep_order_until_explicit_rescan() {
     assert_order(
         &mut harness,
         &[
-            "alpha", "first", "second", "newest", "added", "removed", "beta", "gamma", "delta",
+            "alpha", "first", "second", "newest", "added", "beta", "gamma", "delta",
         ],
     );
     let view = harness.rendered(60, 24);
     assert!(
-        view.contains("gamma") && view.contains("removed") && view.contains("Cached"),
+        view.contains("gamma") && !view.contains("removed") && view.contains("Session history"),
         "{view}"
     );
     assert_eq!(harness.picker.selection, selection);
@@ -1982,7 +1999,7 @@ fn refresh_detach_and_filter_keep_order_until_explicit_rescan() {
     assert_order(
         &mut harness,
         &[
-            "alpha", "newest", "second", "added", "first", "removed", "beta", "delta", "gamma",
+            "alpha", "newest", "second", "added", "first", "beta", "delta", "gamma",
         ],
     );
     assert_eq!(harness.picker.selection, selection);
@@ -4818,7 +4835,7 @@ fn launcher_default_saves_after_success_and_applies_to_another_computer() {
     harness.picker.selection = Selection::Computer(local.key.clone());
     harness.picker.rebuild();
     harness.press(&[
-        "n", "first", "down", "down", "down", " ", "tab", "work", "down", " ",
+        "n", "first", "down", "down", "tab", "down", " ", "tab", "work", "down", " ",
     ]);
     harness.press(&["down"]);
     let Some(Command::Create {
@@ -4864,7 +4881,7 @@ fn launcher_default_is_not_saved_after_failure_or_cancelled_late_success() {
         let computer = worker("local", "local");
         let mut harness = Harness::new(vec![computer.clone()], vec![ready(&computer, vec![])]);
         harness.press(&[
-            "n", "first", "down", "down", "down", " ", "tab", "work", "down", " ",
+            "n", "first", "down", "down", "tab", "down", " ", "tab", "work", "down", " ",
         ]);
         harness.press(&["down"]);
         let Some(Command::Create { worker, .. }) = harness
@@ -4906,7 +4923,7 @@ fn launcher_one_off_shell_does_not_replace_saved_omp_profile() {
             ..State::default()
         },
     );
-    harness.press(&["n", "shell-only", "down", "down", "up", " ", "tab"]);
+    harness.press(&["n", "shell-only", "down", "down", "tab", "up", " ", "tab"]);
     harness.press(&["down"]);
     let Some(Command::Create {
         worker, request, ..
@@ -4935,7 +4952,7 @@ fn launcher_save_failure_does_not_replay_or_lose_the_created_session() {
     let mut harness = Harness::new(vec![computer.clone()], vec![ready(&computer, vec![])]);
     harness.picker.services.update_state = Box::new(|_| Err("read-only fixture".into()));
     harness.press(&[
-        "n", "first", "down", "down", "down", " ", "tab", "work", "down", " ",
+        "n", "first", "down", "down", "tab", "down", " ", "tab", "work", "down", " ",
     ]);
     harness.press(&["down"]);
     let Some(Command::Create { worker, .. }) = harness
@@ -5232,7 +5249,7 @@ fn failed_creation_resumes_cancelled_launcher_discovery_in_the_same_form() {
             }),
         });
         assert!(harness.rendered(100, 40).contains("Resume OMP"));
-        harness.press(&["down", "down", "down"]);
+        harness.press(&["down", "down", "down", "tab"]);
         if mode == LaunchMode::Shell {
             harness.press(&["down"]);
         } else {

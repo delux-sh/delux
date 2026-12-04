@@ -318,7 +318,7 @@ impl Picker {
             .position(|work| work.host.matches(worker) && work.runtime == runtime)
     }
 
-    fn saved_work(&self, work: &Work) -> Option<&SavedWorkspace> {
+    pub(super) fn saved_work(&self, work: &Work) -> Option<&SavedWorkspace> {
         self.state.workspaces.iter().find(|saved| {
             saved.host.matches(&work.host.worker())
                 && match &work.id {
@@ -659,7 +659,15 @@ impl Picker {
         let mut lines = self.computer_details(&work.host);
         lines.extend([
             format!("Work: {}", work.name),
-            format!("Task state: {} (user declared)", intent_label(work.intent)),
+            format!(
+                "Session status: {}",
+                if self.live_work(work).is_some() {
+                    "Live"
+                } else {
+                    "Cached observation; not confirmed live"
+                }
+            ),
+            format!("Task state: {}", intent_label(work.intent)),
             format!(
                 "Last observed: {}",
                 work.last_seen

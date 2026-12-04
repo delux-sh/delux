@@ -240,14 +240,19 @@ impl Picker {
             self.notice = "Waiting for the previous creation request to stop…".into();
             return None;
         }
-        if !self.state.groups.groups.is_empty() {
-            self.start_group_creation();
-            return None;
-        }
         let Some(row) = self.current_row() else {
             self.notice = "Select a computer before creating a session.".into();
             return None;
         };
+        if let RowKind::GroupHeader(group) = row.kind {
+            self.group_dialog = Some(super::groups::Dialog::Computer {
+                worker: self.entries.first().map(|entry| entry.worker.key.clone()),
+                group: Some(group),
+                directory: String::new(),
+            });
+            self.notice.clear();
+            return None;
+        }
         let directory = self
             .session(row)
             .map_or("", |session| session.path.as_str())
@@ -255,13 +260,14 @@ impl Picker {
         let entry = self.row_entry(row)?;
         let worker = entry.worker.clone();
         self.creation_group = None;
-        self.create_on(worker, directory)
+        self.create_on(worker, directory, None)
     }
 
     pub(super) fn create_on(
         &mut self,
         worker: crate::workers::Worker,
         directory: String,
+        group: Option<super::GroupId>,
     ) -> Option<Command> {
         let Some(entry) = self.entries.iter().find(|entry| {
             entry.worker.key == worker.key && entry.worker.destination == worker.destination
@@ -280,11 +286,14 @@ impl Picker {
         let worker = entry.worker.clone();
         self.stop_directory_completion();
         self.stop_launcher_lookup();
-        self.creation = Some(SessionForm::new(
-            worker,
-            directory,
-            self.state.launcher.clone().unwrap_or_default(),
-        ));
+        self.creation = Some(
+            SessionForm::new(
+                worker,
+                directory,
+                self.state.launcher.clone().unwrap_or_default(),
+            )
+            .with_groups(self.state.groups.groups.clone(), group),
+        );
         self.terminal_focused = false;
         self.notice.clear();
         self.launcher_lookup_tick()
@@ -328,6 +337,7 @@ impl Picker {
                     return None;
                 }
                 let worker = form.worker.clone();
+                self.creation_group = Some(form.selected_group());
                 self.continuity.submitted = Some(form.submitted_origin((self.services.now)()));
                 self.stop_launcher_lookup();
                 let cancel = self.cancel.child();
@@ -453,7 +463,7 @@ impl Picker {
 
     pub(super) fn mouse(&mut self, event: MouseEvent) -> Option<Command> {
         self.show_scroll_hint = false;
-        if self.group_dialog.is_some() {
+        if self.group_dialog.is_some() || self.continuity.panel.is_some() {
             return None;
         }
         if self.workspace_ui.panel.is_some() {
@@ -509,7 +519,10 @@ impl Picker {
                 self.terminal_focused = false;
                 let index = self.list_state.offset() + usize::from(event.row - self.list_area.y);
                 if self.rows.get(index).is_some_and(|row| {
-                    matches!(row.kind, RowKind::CreateGroup | RowKind::CreateSession)
+                    matches!(
+                        row.kind,
+                        RowKind::CreateGroup | RowKind::CreateSession | RowKind::SessionHistory(_)
+                    )
                 }) {
                     self.cursor = Some(index);
                     self.remember();

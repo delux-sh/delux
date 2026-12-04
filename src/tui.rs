@@ -109,6 +109,7 @@ enum RowKind {
     CreateGroup,
     CreateSession,
     Unavailable(usize),
+    SessionHistory(usize),
     Cached(usize, WorkSection),
     Session,
     Computer,
@@ -144,6 +145,7 @@ enum Selection {
     #[default]
     None,
     Computer(String),
+    SessionHistory(String),
     Group(GroupId),
     Grouped {
         group: GroupId,
@@ -457,6 +459,7 @@ struct Picker {
     errors_expanded: bool,
     attention_waiting: usize,
     checks_expanded: bool,
+    expanded_history: HashSet<String>,
     status_errors: HashMap<String, String>,
     status_pending: HashSet<String>,
     view_area: Rect,
@@ -543,6 +546,7 @@ impl Picker {
             errors_expanded: false,
             attention_waiting: 0,
             checks_expanded: false,
+            expanded_history: HashSet::new(),
             status_errors: HashMap::new(),
             status_pending: HashSet::new(),
             view_area: Rect::default(),
@@ -1028,6 +1032,8 @@ impl Picker {
             }
             Message::Created { worker, result } => {
                 let pending = self.creation_pending.take()?;
+                let creation_group = self.creation_group.take();
+                let submitted = self.continuity.submitted.take();
                 if pending.is_cancelled() {
                     self.notice = "Creation stopped; it may already exist. Rescanning.".into();
                     return Some(self.rescan(false));
@@ -1060,7 +1066,7 @@ impl Picker {
                             false,
                         );
                         self.observe_work(&worker, std::slice::from_ref(&session));
-                        if let Some(origin) = self.continuity.submitted.take() {
+                        if let Some(origin) = submitted {
                             let host = crate::state::WorkspaceHost::from_worker(&worker);
                             let runtime = crate::workspaces::Identity::from_session(&session);
                             self.save_continuity(crate::continuity::Change::Origin {
@@ -1076,7 +1082,16 @@ impl Picker {
                         if let Some(launcher) = launcher {
                             self.persist_state(StateChange::SetLauncher(&launcher));
                         }
-                        let assigned = self.creation_group.take().is_none_or(|group| {
+                        let assigned = creation_group.is_none_or(|group| {
+                            if group.is_none()
+                                && self
+                                    .state
+                                    .groups
+                                    .group_for(&worker.key, &session.name)
+                                    .is_none()
+                            {
+                                return true;
+                            }
                             self.persist_group(GroupChange::Assign {
                                 sessions: &[SessionKey {
                                     worker: worker.key.clone(),
@@ -1472,6 +1487,7 @@ impl Picker {
                 | RowKind::GroupHeader(_)
                 | RowKind::Unavailable(_)
                 | RowKind::Cached(_, _)
+                | RowKind::SessionHistory(_)
         )
     }
 
@@ -1564,6 +1580,7 @@ impl Picker {
         let worker = &entry.worker;
         match row.kind {
             RowKind::Computer => Selection::Computer(worker.key.clone()),
+            RowKind::SessionHistory(_) => Selection::SessionHistory(worker.key.clone()),
             RowKind::CreateSession => Selection::CreateSession(worker.key.clone()),
             RowKind::AttentionSession => self.session(row).map_or(Selection::None, |session| {
                 Selection::Attention(attention::Identity::new(worker, session))
@@ -1739,19 +1756,25 @@ impl Picker {
                                 .is_some_and(|group| matches(&group.name))
                     })
                     .peekable();
-                let cached_match = self.continuity.catalog.work.iter().any(|work| {
-                    work.host.matches(&entry.worker)
-                        && self.work_is_cached(work)
-                        && (worker_match
-                            || matches(&work.name)
-                            || self
-                                .state
-                                .groups
-                                .group_for(&work.host.key, &work.name)
-                                .and_then(|id| self.state.groups.group(id))
-                                .is_some_and(|group| matches(&group.name)))
-                });
-                if !cached_match
+                let cached_count = self
+                    .continuity
+                    .catalog
+                    .work
+                    .iter()
+                    .filter(|work| {
+                        work.host.matches(&entry.worker)
+                            && self.work_is_cached(work)
+                            && (worker_match
+                                || matches(&work.name)
+                                || self
+                                    .state
+                                    .groups
+                                    .group_for(&work.host.key, &work.name)
+                                    .and_then(|id| self.state.groups.group(id))
+                                    .is_some_and(|group| matches(&group.name)))
+                    })
+                    .count();
+                if cached_count == 0
                     && ((sessions.is_empty() && !worker_match)
                         || (!sessions.is_empty() && visible.peek().is_none()))
                 {
@@ -1780,6 +1803,16 @@ impl Picker {
                 }
                 self.rows
                     .extend(visible.map(|j| Row::new(RowKind::Session, i, j)));
+                if cached_count == 0 {
+                    continue;
+                }
+                if query.is_empty() {
+                    self.rows
+                        .push(Row::new(RowKind::SessionHistory(cached_count), i, 0));
+                    if !self.expanded_history.contains(&entry.worker.key) {
+                        continue;
+                    }
+                }
                 for (index, work) in self.continuity.catalog.work.iter().enumerate() {
                     if work.host.matches(&entry.worker)
                         && self.work_is_cached(work)
@@ -1821,7 +1854,7 @@ impl Picker {
         }
         let retained = match &self.selection {
             Selection::None => true,
-            Selection::Computer(worker) => {
+            Selection::Computer(worker) | Selection::SessionHistory(worker) => {
                 self.entries.iter().any(|entry| entry.worker.key == *worker)
             }
             Selection::Session { worker, session } => self.entries.iter().any(|entry| {
@@ -1869,7 +1902,24 @@ impl Picker {
     fn activate(&mut self) -> Option<Command> {
         let row = self.current_row()?;
         match row.kind {
-            RowKind::Cached(index, _) => return self.resume_work(index),
+            RowKind::SessionHistory(_) => {
+                let worker = &self.entries[row.entry].worker.key;
+                if !self.expanded_history.remove(worker) {
+                    self.expanded_history.insert(worker.clone());
+                }
+                self.rebuild();
+                return None;
+            }
+            RowKind::Cached(index, _) => {
+                if self
+                    .saved_work(&self.continuity.catalog.work[index])
+                    .is_some()
+                {
+                    return self.resume_work(index);
+                }
+                self.open_details();
+                return None;
+            }
             RowKind::CreateSession => return self.start_creation(),
             RowKind::CreateGroup => {
                 self.group_dialog = Some(groups::Dialog::Name {
