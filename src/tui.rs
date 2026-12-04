@@ -14,7 +14,7 @@ use crate::cancel::Cancel;
 use crate::display::display;
 use crate::embedded::EmbeddedTerminal;
 use crate::exit_codes;
-use crate::groups::{Change as GroupChange, GroupId, Layout as GroupLayout, SessionKey};
+use crate::groups::{Change as GroupChange, GroupId, SessionKey};
 use crate::session_form::SessionForm;
 use crate::state::{State, StateChange};
 use crate::theme::Tint;
@@ -94,7 +94,11 @@ enum RowKind {
     Pinned,
     /// A computer's heading above its sessions.
     ComputerHeading,
-    GroupHeader(Option<GroupId>),
+    GroupsHeader,
+    GroupHeader(GroupId),
+    GroupSession(GroupId),
+    CreateGroup,
+    CreateSession,
     Unavailable(usize),
     Session,
     Computer,
@@ -130,15 +134,18 @@ enum Selection {
     #[default]
     None,
     Computer(String),
-    Group(Option<GroupId>),
-    Grouped(SessionKey),
-    GroupPinned(SessionKey),
-    Unavailable(SessionKey),
+    Group(GroupId),
+    Grouped {
+        group: GroupId,
+        key: SessionKey,
+    },
+    Pinned(SessionKey),
+    CreateGroup,
+    CreateSession(String),
     Attention(attention::Identity),
     Session {
         worker: String,
         session: String,
-        pinned: bool,
     },
 }
 
@@ -750,9 +757,6 @@ impl Picker {
                     if self.view == View::Attention {
                         self.switch_view();
                     }
-                    if self.state.groups.layout == GroupLayout::Groups {
-                        self.persist_group(GroupChange::SetLayout(GroupLayout::Computers));
-                    }
                     if let Some(entry) = self.entries.iter().find(|entry| {
                         entry.worker.destination.as_deref() == Some(destination.as_str())
                     }) {
@@ -1128,7 +1132,7 @@ impl Picker {
         None
     }
 
-    /// Selects a newly available session in its computer's expanded group.
+    /// Selects a newly available session under its computer.
     fn show_session(&mut self, worker: &str, session: &str) {
         if self.view == View::Attention {
             self.switch_view();
@@ -1136,30 +1140,7 @@ impl Picker {
         self.selection = Selection::Session {
             worker: worker.to_owned(),
             session: session.to_owned(),
-            pinned: false,
         };
-        if self.state.groups.layout == GroupLayout::Groups
-            && let Some(key) = self
-                .entries
-                .iter()
-                .find(|entry| entry.worker.key == worker)
-                .and_then(|entry| {
-                    entry
-                        .sessions()
-                        .iter()
-                        .find(|current| current.id == session)
-                })
-                .map(|current| SessionKey {
-                    worker: worker.to_owned(),
-                    session: current.name.clone(),
-                })
-        {
-            let group = self.state.groups.group_for(&key.worker, &key.session);
-            if self.group_collapsed(group) {
-                self.persist_group(GroupChange::ToggleCollapsed(group));
-            }
-            self.selection = Selection::Grouped(key);
-        }
         self.filter.clear();
         self.filtering = false;
         self.rebuild();
@@ -1357,6 +1338,9 @@ impl Picker {
         matches!(
             row.kind,
             RowKind::Session
+                | RowKind::GroupSession(_)
+                | RowKind::CreateGroup
+                | RowKind::CreateSession
                 | RowKind::Pinned
                 | RowKind::AttentionSession
                 | RowKind::Computer
@@ -1368,7 +1352,10 @@ impl Picker {
     fn session(&self, row: Row) -> Option<&Session> {
         if !matches!(
             row.kind,
-            RowKind::Session | RowKind::Pinned | RowKind::AttentionSession
+            RowKind::Session
+                | RowKind::GroupSession(_)
+                | RowKind::Pinned
+                | RowKind::AttentionSession
         ) {
             return None;
         }
@@ -1417,18 +1404,27 @@ impl Picker {
     fn selection_of(&self, row: Row) -> Selection {
         match row.kind {
             RowKind::GroupHeader(group) => return Selection::Group(group),
+            RowKind::CreateGroup => return Selection::CreateGroup,
             RowKind::Unavailable(index) => {
-                return Selection::Unavailable(self.unavailable[index].clone());
+                let key = &self.unavailable[index];
+                return self
+                    .state
+                    .groups
+                    .group_for(&key.worker, &key.session)
+                    .map_or(Selection::None, |group| Selection::Grouped {
+                        group,
+                        key: key.clone(),
+                    });
             }
-            RowKind::Pinned if self.state.groups.layout == GroupLayout::Groups => {
+            RowKind::Pinned => {
                 return self
                     .session_key(row)
-                    .map_or(Selection::None, Selection::GroupPinned);
+                    .map_or(Selection::None, Selection::Pinned);
             }
-            RowKind::Session if self.state.groups.layout == GroupLayout::Groups => {
+            RowKind::GroupSession(group) => {
                 return self
                     .session_key(row)
-                    .map_or(Selection::None, Selection::Grouped);
+                    .map_or(Selection::None, |key| Selection::Grouped { group, key });
             }
             _ => {}
         }
@@ -1438,14 +1434,14 @@ impl Picker {
         let worker = &entry.worker;
         match row.kind {
             RowKind::Computer => Selection::Computer(worker.key.clone()),
+            RowKind::CreateSession => Selection::CreateSession(worker.key.clone()),
             RowKind::AttentionSession => self.session(row).map_or(Selection::None, |session| {
                 Selection::Attention(attention::Identity::new(worker, session))
             }),
-            RowKind::Session | RowKind::Pinned => match self.session(row) {
+            RowKind::Session => match self.session(row) {
                 Some(session) => Selection::Session {
                     worker: worker.key.clone(),
                     session: session.id.clone(),
-                    pinned: row.kind == RowKind::Pinned,
                 },
                 None => Selection::None,
             },
@@ -1478,7 +1474,6 @@ impl Picker {
         }
         let query = caseless::default_case_fold_str(&self.filter);
         let matches = |text: &str| caseless::default_case_fold_str(text).contains(&query);
-        let previous = self.cursor;
         self.rows.clear();
         self.cursor = None;
         self.append_attention_rows(AgentState::Waiting, &query, 9);
@@ -1500,11 +1495,7 @@ impl Picker {
                 self.rows.extend(pinned);
             }
         }
-        if self.state.groups.layout == GroupLayout::Groups {
-            self.append_group_rows(&query);
-            self.restore_group_selection();
-            return;
-        }
+        self.append_group_rows(&query);
         // Keep discovery/rescan order within each section. Only availability
         // moves a computer across the divider during background updates.
         for other in [false, true] {
@@ -1552,13 +1543,17 @@ impl Picker {
                     self.rows.push(Row::new(kind, i, 0));
                     heading_added = true;
                 }
-                if sessions.is_empty() {
-                    self.rows.push(Row::new(RowKind::Computer, i, 0));
+                let kind = if sessions.is_empty() {
+                    RowKind::Computer
                 } else {
-                    self.rows.push(Row::new(RowKind::ComputerHeading, i, 0));
-                    self.rows
-                        .extend(visible.map(|j| Row::new(RowKind::Session, i, j)));
+                    RowKind::ComputerHeading
+                };
+                self.rows.push(Row::new(kind, i, 0));
+                if query.is_empty() && entry.status() == Status::Ready {
+                    self.rows.push(Row::new(RowKind::CreateSession, i, 0));
                 }
+                self.rows
+                    .extend(visible.map(|j| Row::new(RowKind::Session, i, j)));
             }
         }
         for (i, row) in self.rows.iter().copied().enumerate() {
@@ -1567,58 +1562,76 @@ impl Picker {
                 return;
             }
         }
-        // An inline queue selection carries a session lifetime. Losing that
-        // target must not turn Enter into activation of a different session.
-        if let Selection::Attention(identity) = &self.selection
-            && (!self.filtering || !self.attention_order.contains(identity))
-        {
-            return;
-        }
-        // Follow the same computer when sessions arrive or access is lost.
-        let replacement = match &self.selection {
-            Selection::Computer(worker) => Some((worker, RowKind::Session)),
-            Selection::Session { worker, .. } => Some((worker, RowKind::Computer)),
-            Selection::None
-            | Selection::Attention(_)
-            | Selection::Group(_)
-            | Selection::Grouped(_)
-            | Selection::GroupPinned(_)
-            | Selection::Unavailable(_) => None,
-        };
-        if let Some((worker, kind)) = replacement
-            && let Some(index) = self
-                .rows
-                .iter()
-                .position(|row| row.kind == kind && self.entries[row.entry].worker.key == *worker)
+        // A computer becoming ready may reveal its first session. A vanished
+        // session keeps its identity without activating another row.
+        if let Selection::Computer(worker) = &self.selection
+            && let Some(index) = self.rows.iter().position(|row| {
+                row.kind == RowKind::Session && self.entries[row.entry].worker.key == *worker
+            })
         {
             self.cursor = Some(index);
-            // Retain a session's identity across a failed probe.
-            if kind == RowKind::Session {
-                self.remember();
-            }
+            self.remember();
             return;
         }
-        // Keep the remembered identity when a filter temporarily hides it.
-        for (i, row) in self.rows.iter().copied().enumerate() {
-            if Self::selectable(row) {
-                self.cursor = Some(i);
-                if previous.is_none_or(|previous| i >= previous) {
-                    break;
-                }
+        let retained = match &self.selection {
+            Selection::None => true,
+            Selection::Computer(worker) => {
+                self.entries.iter().any(|entry| entry.worker.key == *worker)
             }
-        }
-        if self.selection == Selection::None
-            && self
-                .current_row()
-                .is_some_and(|row| self.entries[row.entry].status() != Status::Scanning)
-        {
-            self.remember();
+            Selection::Session { worker, session } => self.entries.iter().any(|entry| {
+                entry.worker.key == *worker
+                    && entry
+                        .sessions()
+                        .iter()
+                        .any(|current| current.id == *session)
+            }),
+            Selection::Pinned(key) => {
+                self.state.is_pinned(&key.worker, &key.session)
+                    && self.resolve(&key.worker, &key.session).is_some()
+            }
+            Selection::Grouped { group, key } => {
+                self.state.groups.group_for(&key.worker, &key.session) == Some(*group)
+                    && (self.resolve(&key.worker, &key.session).is_some()
+                        || self.unavailable.contains(key))
+            }
+            Selection::Group(group) => self.state.groups.group(*group).is_some(),
+            Selection::Attention(identity) => self.attention_order.contains(identity),
+            Selection::CreateGroup => true,
+            Selection::CreateSession(worker) => self
+                .entries
+                .iter()
+                .any(|entry| entry.worker.key == *worker && entry.status() == Status::Ready),
+        };
+        if self.selection == Selection::None || (self.filtering && retained) {
+            self.cursor = self.rows.iter().copied().position(|row| {
+                Self::selectable(row)
+                    && row.kind != RowKind::CreateSession
+                    && (row.kind != RowKind::CreateGroup || self.entries.is_empty())
+            });
+            if self.selection == Selection::None
+                && self.current_row().is_some_and(|row| {
+                    self.row_entry(row)
+                        .map_or(!self.scanning, |entry| entry.status() != Status::Scanning)
+                })
+            {
+                self.remember();
+            }
         }
     }
 
     fn activate(&mut self) -> Option<Command> {
         let row = self.current_row()?;
         match row.kind {
+            RowKind::CreateSession => return self.start_creation(),
+            RowKind::CreateGroup => {
+                self.group_dialog = Some(groups::Dialog::Name {
+                    id: None,
+                    text: String::new(),
+                    sessions: Vec::new(),
+                });
+                self.notice.clear();
+                return None;
+            }
             RowKind::GroupHeader(group) => {
                 if self.persist_group(GroupChange::ToggleCollapsed(group)) {
                     self.rebuild();
@@ -1626,12 +1639,12 @@ impl Picker {
                 return None;
             }
             RowKind::Unavailable(_) => {
-                self.notice = "Session unavailable. Its group is saved. Use b for computer access or r to rescan.".into();
+                self.notice = "Session unavailable. Its group is saved. Select its computer below to connect, or r to rescan.".into();
                 return None;
             }
             _ => {}
         }
-        let entry = &self.entries[row.entry];
+        let entry = self.row_entry(row)?;
         let worker = entry.worker.clone();
         if let Some(session) = self.session(row).cloned() {
             if self

@@ -277,9 +277,10 @@ impl Picker {
                 Selection::None => true,
                 Selection::Session { .. }
                 | Selection::Group(_)
-                | Selection::Grouped(_)
-                | Selection::GroupPinned(_)
-                | Selection::Unavailable(_) => false,
+                | Selection::Grouped { .. }
+                | Selection::Pinned(_)
+                | Selection::CreateSession(_)
+                | Selection::CreateGroup => false,
             };
             if retained {
                 self.cursor = self.rows.iter().copied().position(Self::selectable);

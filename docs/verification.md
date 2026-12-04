@@ -36,10 +36,11 @@ Verification passed:
 
 - `cargo fmt --all -- --check`.
 - `RUSTC_WRAPPER= cargo clippy --all-targets --locked -- -D warnings`.
-- Focused `groups::tests::`, `state::tests::`, `tui::tests::`, and `session_form::tests::` filters, run serially with a private HOME, daemon directory, runtime directory, and tmux directory. 215 passed. The two ignored subprocess entry points are exercised by their parent concurrency tests.
+- Focused `groups::tests::`, `state::tests::`, `tui::tests::`, and `session_form::tests::` filters, run serially with a private HOME, daemon directory, runtime directory, and tmux directory. The ignored subprocess entry points are exercised by their parent concurrency tests.
 - `RUSTC_WRAPPER= cargo build --locked --bin delux`.
-- The real picker with isolated local and loopback-SSH tmux servers. Bulk assignment distinguishes same-named sessions on different computers. Layout and collapse survive restart; search exposes collapsed matches without saving expansion. Rename preserves membership; deletion preserves original tmux identities. New-session creation preselects the group, requires computer confirmation, and assigns the successfully created session. The 80-column view retains its preview.
-- Existing isolated saved-pin and embedded-terminal journeys, including terminal input, focus, and detach.
+- The real picker with isolated local and loopback-SSH tmux servers. Needs input, pins, named groups, the Create new group action, and all computers appear in one Browse list. Bulk assignment distinguishes same-named sessions on different computers. Membership and collapse survive restart; search exposes collapsed matches without saving expansion. Collapsing a group leaves its computer rows visible. Rename preserves membership; deletion preserves original tmux identities. New-session creation preselects the group, requires computer confirmation, and assigns the successfully created session. The 80-column view retains its preview.
+- Each ready computer exposes a Create session action. The real remote-computer action opens creation without a second computer choice, creates on that computer, honors Ungrouped, and attaches to the new session.
+- Pin, restart, and unpin through the captured-terminal grouping journey, plus the isolated embedded-terminal journey covering input, focus, and detach.
 
 Reproduce the real grouping journey from the repository root:
 

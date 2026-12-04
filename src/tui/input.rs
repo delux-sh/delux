@@ -146,20 +146,24 @@ impl Picker {
             KeyCode::Down | KeyCode::Char('j') => self.move_cursor(1),
             KeyCode::PageUp => self.move_cursor(-self.page()),
             KeyCode::PageDown => self.move_cursor(self.page()),
-            KeyCode::Home | KeyCode::Char('g') => self.move_cursor(-(self.rows.len() as isize)),
-            KeyCode::End | KeyCode::Char('G') => self.move_cursor(self.rows.len() as isize),
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.cursor = self.rows.iter().copied().position(Self::selectable);
+                self.remember();
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                self.cursor = self.rows.iter().copied().rposition(Self::selectable);
+                self.remember();
+            }
             KeyCode::Tab => {
-                if self
-                    .current_row()
-                    .is_some_and(|row| self.session(row).is_some())
-                {
+                if self.current_row().is_some_and(|row| {
+                    self.session(row).is_some() || row.kind == RowKind::CreateSession
+                }) {
                     return self.activate();
                 } else if self.active.is_some() {
                     self.terminal_focused = true;
                 }
             }
             KeyCode::Char('v') => self.switch_view(),
-            KeyCode::Char('b') if self.view == View::Browse => self.switch_layout(),
             KeyCode::Char(' ') => self.toggle_mark(),
             KeyCode::Char('m') => self.open_group_management(),
             KeyCode::Char('s') if self.view == View::Attention => {
@@ -231,9 +235,7 @@ impl Picker {
             self.notice = "Waiting for the previous creation request to stop…".into();
             return None;
         }
-        if self.state.groups.layout == crate::groups::Layout::Groups
-            || !self.state.groups.groups.is_empty()
-        {
+        if !self.state.groups.groups.is_empty() {
             self.start_group_creation();
             return None;
         }
@@ -256,9 +258,12 @@ impl Picker {
         worker: crate::workers::Worker,
         directory: String,
     ) -> Option<Command> {
-        let entry = self.entries.iter().find(|entry| {
+        let Some(entry) = self.entries.iter().find(|entry| {
             entry.worker.key == worker.key && entry.worker.destination == worker.destination
-        })?;
+        }) else {
+            self.notice = "Computer changed. Select it again before creating a session.".into();
+            return None;
+        };
         if entry.status() != Status::Ready {
             self.notice = if entry.worker.destination.is_some() {
                 "Connect to this computer with Enter before creating a session.".into()
@@ -496,6 +501,14 @@ impl Picker {
             }
             if self.list_area.contains(position) {
                 self.terminal_focused = false;
+                let index = self.list_state.offset() + usize::from(event.row - self.list_area.y);
+                if self.rows.get(index).is_some_and(|row| {
+                    matches!(row.kind, RowKind::CreateGroup | RowKind::CreateSession)
+                }) {
+                    self.cursor = Some(index);
+                    self.remember();
+                    return self.activate();
+                }
             }
         }
         if let Some(event) = self.terminal_mouse_event(event) {
@@ -773,7 +786,11 @@ impl Picker {
         let row = self.current_row()?;
         if !matches!(
             row.kind,
-            RowKind::Computer | RowKind::Session | RowKind::Pinned | RowKind::AttentionSession
+            RowKind::Computer
+                | RowKind::Session
+                | RowKind::GroupSession(_)
+                | RowKind::Pinned
+                | RowKind::AttentionSession
         ) {
             return None;
         }

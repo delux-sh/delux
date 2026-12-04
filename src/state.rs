@@ -439,7 +439,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::groups::{GroupId, Layout, SessionKey};
+    use crate::groups::{GroupId, SessionKey};
     use crate::launcher::LaunchMode;
     use crate::test_support::{EnvVar, TempDir, env_read, env_write};
     use std::io::Read;
@@ -1222,21 +1222,7 @@ mod tests {
         )
         .unwrap();
         let id = saved.groups.groups[0].id;
-        update_state(
-            path,
-            StateChange::Groups(GroupChange::ToggleCollapsed(Some(id))),
-        )
-        .unwrap();
-        update_state(
-            path,
-            StateChange::Groups(GroupChange::ToggleCollapsed(None)),
-        )
-        .unwrap();
-        update_state(
-            path,
-            StateChange::Groups(GroupChange::SetLayout(Layout::Computers)),
-        )
-        .unwrap();
+        update_state(path, StateChange::Groups(GroupChange::ToggleCollapsed(id))).unwrap();
         update_state(
             path,
             StateChange::Groups(GroupChange::Rename {
@@ -1256,9 +1242,7 @@ mod tests {
         assert_eq!(loaded.groups.group(id).unwrap().name, "Renamed");
         assert_eq!(loaded.groups.group_for("local", "main"), Some(id));
         assert_eq!(loaded.groups.group_for("remote", "main"), Some(id));
-        assert_eq!(loaded.groups.layout, Layout::Computers);
         assert!(loaded.groups.collapsed.contains(&id));
-        assert!(loaded.groups.ungrouped_collapsed);
         let catalog = format!("{path}.groups.json");
         let group_raw = std::fs::read(&catalog).unwrap();
         update_state(
@@ -1287,6 +1271,54 @@ mod tests {
         )
         .unwrap();
         assert!(saved.groups.groups[0].id > id);
+    }
+
+    #[test]
+    fn legacy_layouts_migrate_without_losing_memberships_or_collapsed_groups() {
+        for (layout, ungrouped_collapsed) in [("computers", false), ("groups", true)] {
+            let dir = TempDir::new();
+            let path = dir.path().join("state.json");
+            let path = path.to_str().unwrap();
+            let catalog = format!("{path}.groups.json");
+            let legacy = serde_json::to_vec(&serde_json::json!({
+                "layout": layout,
+                "groups": [{"id": 7, "name": "Project"}],
+                "memberships": {"local": {"main": 7}, "remote": {"main": 7}},
+                "collapsed": [7],
+                "ungrouped_collapsed": ungrouped_collapsed,
+                "next_id": 8,
+            }))
+            .unwrap();
+            std::fs::write(&catalog, &legacy).unwrap();
+            let loaded = load_state(path).unwrap();
+            let id = GroupId(7);
+            assert_eq!(loaded.groups.group(id).unwrap().name, "Project");
+            assert_eq!(loaded.groups.group_for("local", "main"), Some(id));
+            assert_eq!(loaded.groups.group_for("remote", "main"), Some(id));
+            assert!(loaded.groups.collapsed.contains(&id));
+            assert_eq!(std::fs::read(&catalog).unwrap(), legacy);
+
+            let saved = update_state(
+                path,
+                StateChange::Groups(GroupChange::Rename {
+                    id,
+                    name: "Renamed",
+                }),
+            )
+            .unwrap();
+            let serialized: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&catalog).unwrap()).unwrap();
+            assert_eq!(
+                serialized,
+                serde_json::json!({
+                    "groups": [{"id": 7, "name": "Renamed"}],
+                    "memberships": {"local": {"main": 7}, "remote": {"main": 7}},
+                    "collapsed": [7],
+                    "next_id": 8,
+                })
+            );
+            assert_eq!(load_state(path).unwrap().groups, saved.groups);
+        }
     }
 
     #[test]
@@ -1339,10 +1371,9 @@ mod tests {
         std::fs::write(path, preferences).unwrap();
         let catalog = format!("{path}.groups.json");
         let base = serde_json::json!({
-            "layout": "groups",
             "groups": [{"id": 1, "name": "Project"}],
             "memberships": {"local": {"main": 1}},
-            "collapsed": [1], "ungrouped_collapsed": false, "next_id": 2,
+            "collapsed": [1], "next_id": 2,
         });
         let mut invalid = vec![
             b"not json".to_vec(),
@@ -1354,7 +1385,6 @@ mod tests {
             ("next_id", serde_json::json!(0)),
             ("next_id", serde_json::json!(1)),
             ("next_id", serde_json::Value::Null),
-            ("layout", serde_json::json!("unknown")),
             ("memberships", serde_json::json!({"local": {"main": 99}})),
             ("memberships", serde_json::json!({"": {"main": 1}})),
             (
@@ -1390,6 +1420,11 @@ mod tests {
             value_with_error[field] = value;
             invalid.push(serde_json::to_vec(&value_with_error).unwrap());
         }
+        for field in ["groups", "memberships", "collapsed", "next_id"] {
+            let mut missing_field = base.clone();
+            missing_field.as_object_mut().unwrap().remove(field);
+            invalid.push(serde_json::to_vec(&missing_field).unwrap());
+        }
         let mut duplicate_names = base.clone();
         duplicate_names["next_id"] = serde_json::json!(3);
         duplicate_names["groups"] = serde_json::json!([
@@ -1401,7 +1436,10 @@ mod tests {
             std::fs::write(&catalog, &raw).unwrap();
             assert!(load_state(path).is_err());
             for change in [
-                StateChange::Groups(GroupChange::SetLayout(Layout::Groups)),
+                StateChange::Groups(GroupChange::Create {
+                    name: "New",
+                    sessions: &[],
+                }),
                 StateChange::TogglePin {
                     worker: "a",
                     session: "b",
@@ -1418,7 +1456,10 @@ mod tests {
         assert!(
             update_state(
                 path,
-                StateChange::Groups(GroupChange::SetLayout(Layout::Groups))
+                StateChange::Groups(GroupChange::Create {
+                    name: "New",
+                    sessions: &[],
+                })
             )
             .is_err()
         );
@@ -1529,7 +1570,10 @@ mod tests {
             assert!(
                 update_state(
                     path,
-                    StateChange::Groups(GroupChange::SetLayout(Layout::Groups))
+                    StateChange::Groups(GroupChange::Create {
+                        name: "New",
+                        sessions: &[],
+                    })
                 )
                 .is_err()
             );
@@ -1546,7 +1590,10 @@ mod tests {
         assert!(
             update_state(
                 path,
-                StateChange::Groups(GroupChange::SetLayout(Layout::Groups))
+                StateChange::Groups(GroupChange::Create {
+                    name: "New",
+                    sessions: &[],
+                })
             )
             .is_err()
         );

@@ -23,33 +23,44 @@ pub struct SessionKey {
     pub session: String,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Layout {
-    #[default]
-    Computers,
-    Groups,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Catalog {
-    pub layout: Layout,
     pub groups: Vec<Group>,
     pub memberships: BTreeMap<String, BTreeMap<String, GroupId>>,
     pub collapsed: BTreeSet<GroupId>,
-    pub ungrouped_collapsed: bool,
+    #[serde(
+        rename = "layout",
+        default,
+        skip_serializing,
+        deserialize_with = "deserialize_legacy_field"
+    )]
+    _legacy_layout: (),
+    #[serde(
+        rename = "ungrouped_collapsed",
+        default,
+        skip_serializing,
+        deserialize_with = "deserialize_legacy_field"
+    )]
+    _legacy_ungrouped_collapsed: (),
     next_id: u64,
+}
+
+fn deserialize_legacy_field<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| ())
 }
 
 impl Default for Catalog {
     fn default() -> Self {
         Self {
-            layout: Layout::Computers,
             groups: Vec::new(),
             memberships: BTreeMap::new(),
             collapsed: BTreeSet::new(),
-            ungrouped_collapsed: false,
+            _legacy_layout: (),
+            _legacy_ungrouped_collapsed: (),
             next_id: 1,
         }
     }
@@ -70,8 +81,7 @@ pub enum Change<'a> {
         sessions: &'a [SessionKey],
         group: Option<GroupId>,
     },
-    SetLayout(Layout),
-    ToggleCollapsed(Option<GroupId>),
+    ToggleCollapsed(GroupId),
 }
 
 impl Catalog {
@@ -99,7 +109,6 @@ impl Catalog {
                 });
                 self.next_id = next_id;
                 self.assign(sessions, Some(id));
-                self.layout = Layout::Groups;
             }
             Change::Rename { id, name } => {
                 self.require_group(id)?;
@@ -124,15 +133,10 @@ impl Catalog {
                 self.validate_assignment(sessions, group.is_some())?;
                 self.assign(sessions, group);
             }
-            Change::SetLayout(layout) => self.layout = layout,
-            Change::ToggleCollapsed(group) => {
-                if let Some(id) = group {
-                    self.require_group(id)?;
-                    if !self.collapsed.remove(&id) {
-                        self.collapsed.insert(id);
-                    }
-                } else {
-                    self.ungrouped_collapsed = !self.ungrouped_collapsed;
+            Change::ToggleCollapsed(id) => {
+                self.require_group(id)?;
+                if !self.collapsed.remove(&id) {
+                    self.collapsed.insert(id);
                 }
             }
         }
@@ -302,10 +306,9 @@ mod tests {
             })
             .unwrap();
         let first = catalog.groups[0].id;
-        assert_eq!(catalog.layout, Layout::Groups);
         assert_eq!(catalog.group_for("laptop", "work"), Some(first));
         assert_eq!(catalog.group_for("server", "work"), Some(first));
-        catalog.apply(Change::ToggleCollapsed(Some(first))).unwrap();
+        catalog.apply(Change::ToggleCollapsed(first)).unwrap();
         catalog
             .apply(Change::Rename {
                 id: first,
@@ -420,7 +423,7 @@ mod tests {
                 name: "New",
             },
             Change::Delete(missing),
-            Change::ToggleCollapsed(Some(missing)),
+            Change::ToggleCollapsed(missing),
             Change::Assign {
                 sessions: &[],
                 group: Some(missing),
@@ -526,8 +529,7 @@ mod tests {
             })
             .unwrap();
         let mut exhausted: Catalog = serde_json::from_value(serde_json::json!({
-            "layout": "computers", "groups": [], "memberships": {}, "collapsed": [],
-            "ungrouped_collapsed": false, "next_id": u64::MAX,
+            "groups": [], "memberships": {}, "collapsed": [], "next_id": u64::MAX,
         }))
         .unwrap();
         let before = exhausted.clone();

@@ -175,14 +175,6 @@ impl Picker {
             self.rows.len(),
             self.active.is_some(),
             signing_in || creating || (self.active.is_some() && self.terminal_focused),
-            if self.view == View::Browse
-                && self.state.groups.layout == crate::groups::Layout::Groups
-                && body.width >= 90
-            {
-                42
-            } else {
-                32
-            },
         );
         let show_terminal = !signing_in && !creating && self.shows_terminal();
         self.preview_visible = !signing_in && !creating && !show_terminal && preview_area.is_some();
@@ -200,11 +192,7 @@ impl Picker {
             .title(Line::from(vec![
                 Span::styled(
                     if self.view == View::Browse {
-                        if self.state.groups.layout == crate::groups::Layout::Groups {
-                            " Groups · b Computers "
-                        } else {
-                            " Computers · b Groups "
-                        }
+                        " Browse "
                     } else {
                         " Attention "
                     },
@@ -528,6 +516,26 @@ impl Picker {
             ]
         } else if self
             .current_row()
+            .is_some_and(|row| row.kind == RowKind::CreateSession)
+        {
+            &[
+                ("enter/tab/n", "create session"),
+                ("/", "filter"),
+                ("r", "rescan"),
+                ("q", "quit"),
+            ]
+        } else if self
+            .current_row()
+            .is_some_and(|row| row.kind == RowKind::CreateGroup)
+        {
+            &[
+                ("enter", "create group"),
+                ("a", "add computer"),
+                ("r", "rescan"),
+                ("q", "quit"),
+            ]
+        } else if self
+            .current_row()
             .is_some_and(|row| matches!(row.kind, RowKind::GroupHeader(_)))
         {
             &[
@@ -540,12 +548,7 @@ impl Picker {
             .current_row()
             .is_some_and(|row| matches!(row.kind, RowKind::Unavailable(_)))
         {
-            &[
-                ("b", "computer access"),
-                ("r", "rescan"),
-                ("n", "new session"),
-                ("q", "quit"),
-            ]
+            &[("r", "rescan"), ("n", "new session"), ("q", "quit")]
         } else if self
             .current_row()
             .is_some_and(|row| row.kind == RowKind::Computer)
@@ -610,7 +613,6 @@ impl Picker {
                 .current_row()
                 .is_some_and(|row| matches!(row.kind, RowKind::GroupHeader(_))))
         .then_some(("n", "new session"));
-        let layout_hint = (browsing && self.view == View::Browse).then_some(("b", "layout"));
         let mark_hint = browsing.then_some(("space", "select"));
         let workspace_hint =
             (browsing && self.state.remember_workspaces).then_some(("w", "workspaces"));
@@ -623,7 +625,6 @@ impl Picker {
             .chain(groups_hint.iter())
             .chain(primary.iter())
             .chain(group_creation_hint.iter())
-            .chain(layout_hint.iter())
             .chain(mark_hint.iter())
             .chain(shortcut_hint.iter())
             .chain(workspace_hint.iter())
@@ -652,7 +653,7 @@ impl Picker {
         } else if self.scanning {
             "Discovering computers…".into()
         } else {
-            "No computers found. m manage groups · b switch layout · a add computer".into()
+            "No computers found. m manage groups · a add computer".into()
         }
     }
 
@@ -876,6 +877,7 @@ impl Picker {
                             secondary,
                         ));
                     }
+                    RowKind::Separator => return ListItem::new(Line::default()),
                     _ => {}
                 }
                 let entry = &self.entries[row.entry];
@@ -993,9 +995,15 @@ impl Picker {
                     | RowKind::ErrorsHeader
                     | RowKind::CoverageHeader
                     | RowKind::NeedsInputHeader
+                    | RowKind::GroupsHeader
+                    | RowKind::CreateGroup
+                    | RowKind::CreateSession
                     | RowKind::GroupHeader(_)
+                    | RowKind::GroupSession(_)
                     | RowKind::Unavailable(_) => {
-                        unreachable!("attention headings are rendered before computer lookup")
+                        unreachable!(
+                            "group rows and attention headings are rendered before computer lookup"
+                        )
                     }
                 };
                 ListItem::new(Line::from(spans))

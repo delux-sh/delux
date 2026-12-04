@@ -17,8 +17,9 @@ pub(super) struct Panes {
     pub(super) preview: Option<Rect>,
 }
 
-pub(super) fn panes(body: Rect, rows: usize, active: bool, focused: bool, width: u16) -> Panes {
+pub(super) fn panes(body: Rect, rows: usize, active: bool, focused: bool) -> Panes {
     // Keep the sidebar stable through scans, filtering, and selection changes.
+    let width = 32;
     let beside = body.width.saturating_sub(width) >= 48;
     // Both layouts leave at least 48 columns for the preview or terminal.
     let (list_area, preview_area) = if focused && (!beside || body.height < 3) && body.height < 24 {

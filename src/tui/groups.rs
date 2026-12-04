@@ -7,8 +7,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
 
 use super::{
-    Command, Entry, GroupChange, GroupId, GroupLayout, Picker, Row, RowKind, Selection, SessionKey,
-    StateChange, Status, View,
+    Command, Entry, GroupChange, GroupId, Picker, Row, RowKind, Selection, SessionKey, StateChange,
+    Status, View, Worker,
 };
 use crate::crt::{Screen, Signal};
 use crate::display::display;
@@ -27,7 +27,7 @@ pub(super) enum Dialog {
     Delete(GroupId),
     CreationGroup {
         cursor: usize,
-        worker: Option<String>,
+        target: CreationTarget,
         directory: String,
     },
     Computer {
@@ -37,12 +37,19 @@ pub(super) enum Dialog {
     },
 }
 
+pub(super) enum CreationTarget {
+    ChooseComputer(Option<String>),
+    Computer(Worker),
+}
+
 impl Picker {
     pub(super) fn row_entry(&self, row: Row) -> Option<&Entry> {
         match row.kind {
             RowKind::Computer
             | RowKind::ComputerHeading
+            | RowKind::CreateSession
             | RowKind::Session
+            | RowKind::GroupSession(_)
             | RowKind::Pinned
             | RowKind::AttentionSession => self.entries.get(row.entry),
             _ => None,
@@ -90,67 +97,42 @@ impl Picker {
         }
     }
 
-    pub(super) fn switch_layout(&mut self) {
-        let key = self.current_row().and_then(|row| self.session_key(row));
-        let layout = match self.state.groups.layout {
-            GroupLayout::Computers => GroupLayout::Groups,
-            GroupLayout::Groups => GroupLayout::Computers,
-        };
-        if !self.persist_group(GroupChange::SetLayout(layout)) {
-            return;
-        }
-        if let Some(key) = key {
-            self.selection = match layout {
-                GroupLayout::Groups => Selection::Grouped(key),
-                GroupLayout::Computers => self
-                    .resolve(&key.worker, &key.session)
-                    .map(|(entry, session)| Selection::Session {
-                        worker: key.worker.clone(),
-                        session: self.entries[entry].sessions()[session].id.clone(),
-                        pinned: false,
-                    })
-                    .unwrap_or(Selection::Computer(key.worker)),
-            };
-        } else {
-            self.selection = Selection::None;
-        }
-        self.rebuild();
-    }
-
     pub(super) fn group_name(&self, group: Option<GroupId>) -> &str {
         group
             .and_then(|id| self.state.groups.group(id))
             .map_or("Ungrouped", |group| group.name.as_str())
     }
 
-    pub(super) fn group_collapsed(&self, group: Option<GroupId>) -> bool {
-        group.map_or(self.state.groups.ungrouped_collapsed, |id| {
-            self.state.groups.collapsed.contains(&id)
-        })
+    pub(super) fn group_collapsed(&self, group: GroupId) -> bool {
+        self.state.groups.collapsed.contains(&group)
     }
 
     pub(super) fn append_group_rows(&mut self, query: &str) {
         let matches =
             |text: &str| query.is_empty() || caseless::default_case_fold_str(text).contains(query);
-        let mut children: BTreeMap<Option<GroupId>, Vec<Row>> = BTreeMap::new();
+        let mut children: BTreeMap<GroupId, Vec<Row>> = BTreeMap::new();
         let mut live = HashSet::new();
         for (i, entry) in self.entries.iter().enumerate() {
             for (j, session) in entry.sessions().iter().enumerate() {
-                live.insert((entry.worker.key.as_str(), session.name.as_str()));
-                let group = self
+                let Some(group) = self
                     .state
                     .groups
-                    .group_for(&entry.worker.key, &session.name);
-                if matches(self.group_name(group))
+                    .group_for(&entry.worker.key, &session.name)
+                else {
+                    continue;
+                };
+                live.insert((entry.worker.key.as_str(), session.name.as_str()));
+                if matches(self.group_name(Some(group)))
                     || matches(&session.name)
                     || matches(&entry.worker.name)
                     || matches(&entry.worker.key)
                     || entry.worker.destination.as_deref().is_some_and(matches)
                 {
-                    children
-                        .entry(group)
-                        .or_default()
-                        .push(Row::new(RowKind::Session, i, j));
+                    children.entry(group).or_default().push(Row::new(
+                        RowKind::GroupSession(group),
+                        i,
+                        j,
+                    ));
                 }
             }
         }
@@ -182,103 +164,40 @@ impl Picker {
                     worker: worker.clone(),
                     session: session.clone(),
                 });
-                children.entry(Some(*group)).or_default().push(Row::new(
+                children.entry(*group).or_default().push(Row::new(
                     RowKind::Unavailable(index),
-                    usize::MAX,
+                    0,
                     0,
                 ));
             }
         }
-        for group in self
-            .state
-            .groups
-            .groups
-            .iter()
-            .map(|group| Some(group.id))
-            .chain([None])
-        {
-            let rows = children.remove(&group).unwrap_or_default();
-            if !query.is_empty() && !matches(self.group_name(group)) && rows.is_empty() {
+        let mut heading_added = false;
+        for group in &self.state.groups.groups {
+            let rows = children.remove(&group.id).unwrap_or_default();
+            if !query.is_empty() && !matches(&group.name) && rows.is_empty() {
                 continue;
             }
+            if !heading_added {
+                if !self.rows.is_empty() {
+                    self.rows.push(Row::new(RowKind::Separator, 0, 0));
+                }
+                self.rows.push(Row::new(RowKind::GroupsHeader, 0, 0));
+                heading_added = true;
+            }
             self.rows
-                .push(Row::new(RowKind::GroupHeader(group), usize::MAX, 0));
-            if !self.group_collapsed(group) || !query.is_empty() {
+                .push(Row::new(RowKind::GroupHeader(group.id), 0, 0));
+            if !self.group_collapsed(group.id) || !query.is_empty() {
                 self.rows.extend(rows);
             }
         }
-    }
-
-    pub(super) fn restore_group_selection(&mut self) {
-        self.cursor = self
-            .rows
-            .iter()
-            .copied()
-            .position(|row| match &self.selection {
-                Selection::Group(group) => row.kind == RowKind::GroupHeader(*group),
-                Selection::Grouped(key)
-                | Selection::GroupPinned(key)
-                | Selection::Unavailable(key) => match row.kind {
-                    RowKind::Unavailable(index) => self.unavailable[index] == *key,
-                    RowKind::Pinned if matches!(self.selection, Selection::GroupPinned(_)) => {
-                        self.session(row).is_some_and(|session| {
-                            self.entries[row.entry].worker.key == key.worker
-                                && session.name == key.session
-                        })
-                    }
-                    RowKind::Session => self.session(row).is_some_and(|session| {
-                        self.entries[row.entry].worker.key == key.worker
-                            && session.name == key.session
-                    }),
-                    _ => false,
-                },
-                Selection::Session {
-                    worker,
-                    session,
-                    pinned,
-                } => {
-                    row.kind
-                        == (if *pinned {
-                            RowKind::Pinned
-                        } else {
-                            RowKind::Session
-                        })
-                        && self.session(row).is_some_and(|current| {
-                            self.entries[row.entry].worker.key == *worker && current.id == *session
-                        })
+        if query.is_empty() {
+            if !heading_added {
+                if !self.rows.is_empty() {
+                    self.rows.push(Row::new(RowKind::Separator, 0, 0));
                 }
-                Selection::Attention(identity) => {
-                    row.kind == RowKind::AttentionSession
-                        && self.session(row).is_some_and(|session| {
-                            identity.matches(&self.entries[row.entry].worker, session)
-                        })
-                }
-                Selection::Computer(_) | Selection::None => false,
-            });
-        if self.cursor.is_some() {
-            return;
-        }
-        if let Selection::Attention(identity) = &self.selection
-            && (!self.filtering || !self.attention_order.contains(identity))
-        {
-            return;
-        }
-        if !self.filtering
-            && self.filter.is_empty()
-            && let Selection::Grouped(key)
-            | Selection::GroupPinned(key)
-            | Selection::Unavailable(key) = &self.selection
-        {
-            let group = self.state.groups.group_for(&key.worker, &key.session);
-            self.cursor = self
-                .rows
-                .iter()
-                .position(|row| row.kind == RowKind::GroupHeader(group));
-            return;
-        }
-        self.cursor = self.rows.iter().copied().position(Self::selectable);
-        if self.selection == Selection::None {
-            self.remember();
+                self.rows.push(Row::new(RowKind::GroupsHeader, 0, 0));
+            }
+            self.rows.push(Row::new(RowKind::CreateGroup, 0, 0));
         }
     }
 
@@ -298,7 +217,7 @@ impl Picker {
     fn selected_group(&self) -> Option<GroupId> {
         let row = self.current_row()?;
         if let RowKind::GroupHeader(group) = row.kind {
-            return group;
+            return Some(group);
         }
         let key = self.session_key(row)?;
         self.state.groups.group_for(&key.worker, &key.session)
@@ -335,16 +254,25 @@ impl Picker {
 
     pub(super) fn start_group_creation(&mut self) {
         let row = self.current_row();
-        let worker = row
+        let entry = row
             .and_then(|row| self.row_entry(row))
-            .or_else(|| self.entries.first())
-            .map(|entry| entry.worker.key.clone());
+            .or_else(|| self.entries.first());
+        let target = match (row, entry) {
+            (
+                Some(Row {
+                    kind: RowKind::CreateSession,
+                    ..
+                }),
+                Some(entry),
+            ) => CreationTarget::Computer(entry.worker.clone()),
+            _ => CreationTarget::ChooseComputer(entry.map(|entry| entry.worker.key.clone())),
+        };
         let directory = row
             .and_then(|row| self.session(row))
             .map_or_else(String::new, |session| session.path.clone());
         self.group_dialog = Some(Dialog::CreationGroup {
             cursor: self.group_cursor(),
-            worker,
+            target,
             directory,
         });
         self.notice.clear();
@@ -456,7 +384,7 @@ impl Picker {
                                 caseless::default_case_fold_str(&group.name)
                                     == caseless::default_case_fold_str(text.trim())
                             }) {
-                                self.selection = Selection::Group(Some(group.id));
+                                self.selection = Selection::Group(group.id);
                             }
                             self.filter.clear();
                         }
@@ -472,8 +400,8 @@ impl Picker {
                 if key.code == KeyCode::Char('y') && self.persist_group(GroupChange::Delete(*id)) {
                     self.notice =
                         "Group deleted. Sessions were not ended; they are now Ungrouped.".into();
-                    if self.selection == Selection::Group(Some(*id)) {
-                        self.selection = Selection::Group(None);
+                    if self.selection == Selection::Group(*id) {
+                        self.selection = Selection::CreateGroup;
                     }
                     self.rebuild();
                     return None;
@@ -481,7 +409,7 @@ impl Picker {
             }
             Dialog::CreationGroup {
                 cursor,
-                worker,
+                target,
                 directory,
             } => {
                 move_choice(cursor, self.state.groups.groups.len() + 1, key.code);
@@ -490,11 +418,19 @@ impl Picker {
                         .checked_sub(1)
                         .and_then(|index| self.state.groups.groups.get(index))
                         .map(|group| group.id);
-                    dialog = Dialog::Computer {
-                        worker: worker.take(),
-                        group,
-                        directory: std::mem::take(directory),
-                    };
+                    match target {
+                        CreationTarget::ChooseComputer(worker) => {
+                            dialog = Dialog::Computer {
+                                worker: worker.take(),
+                                group,
+                                directory: std::mem::take(directory),
+                            };
+                        }
+                        CreationTarget::Computer(worker) => {
+                            self.creation_group = Some(group);
+                            return self.create_on(worker.clone(), std::mem::take(directory));
+                        }
+                    }
                 }
             }
             Dialog::Computer {
@@ -531,14 +467,7 @@ impl Picker {
                             self.creation_group = Some(*group);
                             return self.create_on(worker, std::mem::take(directory));
                         }
-                        self.notice = if self.view == View::Browse
-                            && self.state.groups.layout == GroupLayout::Groups
-                        {
-                            "Computer is not ready. Esc, then b for computer access or r to rescan."
-                        } else {
-                            "Computer is not ready. Esc, then select it and press Enter to connect, or r to rescan."
-                        }
-                        .into();
+                        self.notice = "Computer is not ready. Esc, then select it below and press Enter to connect, or r to rescan.".into();
                     } else {
                         self.notice =
                             "No computer selected. Esc, then a to add a computer or r to rescan."
@@ -553,17 +482,27 @@ impl Picker {
 
     pub(super) fn group_screen(&self, row: Row) -> Option<Screen> {
         let (label, detail, hint) = match row.kind {
+            RowKind::CreateSession => (
+                "Create session".into(),
+                display(&self.entries[row.entry].worker.name, 160),
+                "Enter, Tab, or n to create a session on this computer.",
+            ),
             RowKind::GroupHeader(group) => (
-                display(self.group_name(group), 160),
+                display(self.group_name(Some(group)), 160),
                 "Session group".into(),
-                "Enter collapse/expand · n new session (choose computer) · m manage groups · b computer access",
+                "Enter collapse/expand · n new session (choose computer) · m manage groups",
+            ),
+            RowKind::CreateGroup => (
+                "Create new group".into(),
+                "Organize sessions across computers".into(),
+                "Enter to name a group. No session will be created or attached. Computers remain available below.",
             ),
             RowKind::Unavailable(index) => {
                 let key = &self.unavailable[index];
                 (
                     display(&key.session, 160),
                     self.unavailable_detail(key),
-                    "Membership is saved. r rescan · b computer access · m move group. This row cannot attach.",
+                    "Membership is saved. r rescan · m move group. Select its computer below to connect. This row cannot attach.",
                 )
             }
             _ => return None,
@@ -600,6 +539,22 @@ impl Picker {
         };
         let fit = super::drawing::fit_name;
         match row.kind {
+            RowKind::CreateSession => Some(ListItem::new(Line::styled(
+                fit("Create session…", width),
+                style,
+            ))),
+            RowKind::GroupsHeader => Some(ListItem::new(Line::styled(
+                "Groups",
+                if inactive {
+                    style
+                } else {
+                    self.tint.secondary()
+                },
+            ))),
+            RowKind::CreateGroup => Some(ListItem::new(Line::styled(
+                fit("Create new group…", width),
+                style,
+            ))),
             RowKind::GroupHeader(group) => Some(ListItem::new(Line::styled(
                 format!(
                     "{} {}",
@@ -608,7 +563,7 @@ impl Picker {
                     } else {
                         "▾"
                     },
-                    fit(self.group_name(group), width.saturating_sub(2))
+                    fit(self.group_name(Some(group)), width.saturating_sub(2))
                 ),
                 if inactive { style } else { self.tint.heading() },
             ))),
@@ -619,7 +574,7 @@ impl Picker {
                     .iter()
                     .find(|entry| entry.worker.key == key.worker)
                     .map_or(key.worker.as_str(), |entry| entry.worker.name.as_str());
-                let room = width.saturating_sub(18);
+                let room = width.saturating_sub(19);
                 Some(ListItem::new(Line::styled(
                     format!(
                         "{} ? {} · {} unavailable",
@@ -630,7 +585,7 @@ impl Picker {
                     style,
                 )))
             }
-            RowKind::Session if self.state.groups.layout == GroupLayout::Groups => {
+            RowKind::GroupSession(_) => {
                 let session = self.session(row)?;
                 let worker = &self.entries[row.entry].worker;
                 let room = width.saturating_sub(12);
@@ -685,7 +640,7 @@ impl Picker {
                     Some(*cursor),
                 )
             }
-            Dialog::CreationGroup { cursor, .. } => {
+            Dialog::CreationGroup { cursor, target, .. } => {
                 items.push(ListItem::new("Ungrouped"));
                 items.extend(
                     self.state
@@ -696,7 +651,14 @@ impl Picker {
                 );
                 (
                     "New session · choose group".into(),
-                    "↑↓ choose group · Enter choose computer · Esc back",
+                    match target {
+                        CreationTarget::ChooseComputer(_) => {
+                            "↑↓ choose group · Enter choose computer · Esc back"
+                        }
+                        CreationTarget::Computer(_) => {
+                            "↑↓ choose group · Enter continue · Esc back"
+                        }
+                    },
                     Some(*cursor),
                 )
             }

@@ -188,9 +188,6 @@ class Journey:
         self.record("keys", keys=keys)
         for key in keys:
             self.control(self.viewer, "send-keys", "-t", "picker:0.0", key)
-            if key == "Escape":
-                # A following byte in the same escape sequence becomes an Alt key.
-                time.sleep(0.05)
 
     def text(self, text):
         self.record("text-input", text=text)
@@ -199,16 +196,30 @@ class Journey:
     def catalog(self):
         return json.loads(self.group_path.read_text()) if self.group_path.exists() else {}
 
+    def clear_filter(self):
+        def filtered():
+            return any(line.startswith("/") for line in self.screen().splitlines())
+        if filtered():
+            self.keys("Escape")
+            self.wait("filter cleared", lambda: not filtered())
+
     def find(self, query):
-        self.keys("Escape", "/")
+        self.clear_filter()
+        self.keys("/")
         self.wait("filter input focused", lambda: "type to filter" in self.screen())
         self.text(query)
-        self.keys("Enter", "Home")
+        self.wait("filter query rendered", lambda:
+                  any(line.rstrip("▏") == f"/{query}" for line in self.screen().splitlines()))
+        self.keys("Enter")
+        self.wait("filter input accepted", lambda: "type to filter" not in self.screen())
+        self.keys("Home")
 
     def select_session(self, name):
         self.find(name)
-        if self.catalog().get("layout", "").lower() == "groups":
+        if any(name in sessions for sessions in self.catalog().get("memberships", {}).values()):
             self.keys("Down")
+        self.wait("session row selected", lambda:
+                  any("❯" in line and name in line for line in self.screen().splitlines()))
 
     def group_id(self, name):
         return next(group["id"] for group in self.catalog().get("groups", []) if group["name"] == name)
@@ -216,14 +227,33 @@ class Journey:
     def assigned(self, computer, session):
         return self.catalog().get("memberships", {}).get(computer, {}).get(session)
 
+    def sidebar(self):
+        return [line.split("│", 2)[1].strip().removeprefix("❯").strip()
+                for line in self.screen().splitlines() if "│" in line]
+
+    def unified_sections(self, attention=False):
+        rows = self.sidebar()
+        labels = (["Needs input", "Pinned sessions"] if attention else []) + [
+            "Groups", "Create new group", "Computers"]
+        positions = [next((i for i, row in enumerate(rows) if row.startswith(label)), -1)
+                     for label in labels]
+        return all(index >= 0 for index in positions) and positions == sorted(set(positions))
+
     def exercise_groups(self):
         original_preferences = self.state_path.read_bytes() if self.state_path.exists() else None
-        self.select_session("alpha")
-        self.keys("Space", "Down", "Space", "m", "n")
-        self.wait("new group name input", lambda:
+        self.wait("groups and computers share Browse", self.unified_sections)
+        self.wait("each ready computer offers session creation", lambda:
+                  sum("Create session" in row for row in self.sidebar()) == 2)
+        self.keys("Home", "Enter")
+        self.wait("create group row opens name input", lambda:
                   "Create group" in self.screen() and "Name:" in self.screen())
         self.text("Multiples")
         self.keys("Enter")
+        self.wait("empty group saved from Browse action", lambda:
+                  any(group["name"] == "Multiples" for group in self.catalog().get("groups", [])))
+        require(self.identities() == self.original, "creating a group created or changed sessions")
+        self.select_session("alpha")
+        self.keys("Space", "Down", "Space", "m", "Home", "Down", "Enter")
         self.wait("cross-computer bulk assignment", lambda:
                   self.assigned("local", "alpha") is not None and
                   self.assigned("local", "alpha") == self.assigned("group-fixture", "alpha"))
@@ -241,18 +271,22 @@ class Journey:
         self.keys("m", "Home", "Down", "Down", "Enter")
         self.wait("remote session assigned to existing group", lambda:
                   self.assigned("group-fixture", "gamma") == parity)
-        self.keys("Escape")
-        self.wait("both groups visible", lambda: all(value in self.screen()
-                  for value in ("Multiples", "Parity", "alpha", "beta", "gamma")))
+        self.clear_filter()
+        self.wait("groups above all computers", self.unified_sections)
+        self.wait("grouped sessions also appear under computers", lambda:
+                  sum("alpha" in row for row in self.sidebar()) == 4)
         self.snapshot("cross-computer-groups")
         self.keys("Home", "Enter")
         self.wait("collapse preference saved", lambda: multiples in self.catalog()["collapsed"])
+        self.wait("collapse keeps both computer copies visible", lambda:
+                  sum("alpha" in row for row in self.sidebar()) == 2)
         self.snapshot("collapsed")
         self.find("Multiples")
-        self.wait("group-name search reveals collapsed children", lambda: "alpha" in self.screen())
+        self.wait("group-name search reveals collapsed children and computer copies", lambda:
+                  sum("alpha" in row for row in self.sidebar()) == 4)
         require(multiples in self.catalog()["collapsed"], "filter changed collapse preference")
         self.snapshot("group-search")
-        self.keys("Escape")
+        self.clear_filter()
         self.quit()
         self.launch()
         require(multiples in self.catalog()["collapsed"], "restart lost collapse preference")
@@ -270,14 +304,14 @@ class Journey:
                   for group in self.catalog()["groups"]))
         require(self.group_id("Parity labs") == parity, "rename changed group identity")
         require(self.assigned("group-fixture", "gamma") == parity, "rename lost remote membership")
-        self.keys("Escape", "b")
-        self.wait("Computers preference saved", lambda: self.catalog()["layout"].lower() == "computers")
-        self.snapshot("computers-layout")
+        self.clear_filter()
+        self.wait("renamed group remains above computers", self.unified_sections)
+        self.snapshot("unified-browse")
         self.quit()
         self.launch()
-        require(self.catalog()["layout"].lower() == "computers", "restart lost layout preference")
-        self.keys("b")
-        self.wait("Groups preference restored", lambda: self.catalog()["layout"].lower() == "groups")
+        self.wait("restart retains unified Browse", self.unified_sections)
+        require("layout" not in self.catalog() and "ungrouped_collapsed" not in self.catalog(),
+                "catalog retained obsolete layout preferences")
         self.select_session("beta")
         self.keys("n")
         self.wait("creation offers group choice", lambda: "Parity labs" in self.screen() and
@@ -301,7 +335,7 @@ class Journey:
             "#{session_attached}").stdout.strip() == "1")
         self.keys("BTab")
         self.snapshot("created-session")
-        self.keys("Escape")
+        self.clear_filter()
         self.select_session("beta")
         self.keys("m", "Home", "Down", "Down", "d")
         self.snapshot("delete-confirmation")
@@ -311,8 +345,32 @@ class Journey:
         require(self.assigned("local", "beta") is None and
                 self.assigned("group-fixture", "gamma") is None and
                 self.assigned("local", "group-created") is None, "delete retained memberships")
-        self.keys("Escape")
+        self.clear_filter()
         self.snapshot("deleted-group")
+        self.select_session("gamma")
+        self.clear_filter()
+        self.keys("Up", "Up", "Enter")
+        self.wait("computer creation offers group choice", lambda:
+                  "choose group" in self.screen() and "Ungrouped" in self.screen())
+        self.keys("Home", "Enter")
+        self.wait("computer creation opens form without another computer choice", lambda:
+                  "Directory" in self.screen() and "Start" in self.screen())
+        self.text("computer-created")
+        self.keys("Enter", "C-u")
+        self.text(str(self.remote / "home"))
+        self.keys("Enter", "Enter", "Down", "Enter")
+        self.wait("computer action creates on its remote computer", lambda:
+                  "computer-created:" in self.identities()[1])
+        require("computer-created:" not in self.identities()[0],
+                "remote computer action created a local session")
+        require(self.assigned("group-fixture", "computer-created") is None,
+                "computer creation ignored the Ungrouped choice")
+        self.wait("computer-created session attached", lambda: self.control(
+            self.sockets[1], "display-message", "-p", "-t", "computer-created",
+            "#{session_attached}").stdout.strip() == "1")
+        self.keys("BTab")
+        self.snapshot("computer-created-session")
+        self.keys("Home")
         self.control(self.viewer, "resize-window", "-t", "picker:0", "-x", "80", "-y", "24")
         self.wait("narrow picker redraw", lambda: len(self.screen().splitlines()) == 24)
         self.snapshot("narrow-groups")
@@ -320,6 +378,36 @@ class Journey:
         current_preferences = self.state_path.read_bytes() if self.state_path.exists() else None
         require(current_preferences == original_preferences, "group changes rewrote legacy preferences")
         shutil.copyfile(self.group_path, self.evidence / "final-groups.json")
+        self.control(self.viewer, "resize-window", "-t", "picker:0", "-x", "120", "-y", "40")
+        self.launch()
+        self.select_session("alpha")
+        self.keys("f")
+        self.clear_filter()
+        self.control(self.sockets[0], "set-option", "-p", "-t", "beta:0.0",
+                     "@agent_status", f"waiting {int(time.time())}")
+        self.keys("r", "Home")
+        self.wait("Needs input, pins, groups, and computers in one list",
+                  lambda: self.unified_sections(attention=True))
+        self.snapshot("all-browse-sections")
+        expected_pin = {"computer": "local", "session": "alpha"}
+        def pins():
+            return json.loads(self.state_path.read_text())["pins"]
+        require(expected_pin in pins(), "pin action did not save the local session")
+        shutil.copyfile(self.state_path, self.evidence / "pinned-state.json")
+        self.control(self.sockets[0], "set-option", "-p", "-u", "-t", "beta:0.0", "@agent_status")
+        self.quit()
+        self.launch()
+        self.wait("saved pin rendered after restart", lambda: "Pinned sessions" in self.sidebar())
+        require(expected_pin in pins(), "pin lost on restart")
+        self.snapshot("pin-restart")
+        self.select_session("alpha")
+        self.keys("f")
+        self.clear_filter()
+        self.wait("unpin removes saved shortcut and section", lambda:
+                  expected_pin not in pins() and "Pinned sessions" not in self.sidebar())
+        shutil.copyfile(self.state_path, self.evidence / "unpinned-state.json")
+        self.snapshot("unpinned")
+        self.quit()
         self.record("group-journey-passed", group_ids=[multiples, parity])
 
     def quit(self):
@@ -342,8 +430,13 @@ class Journey:
             self.sshd.terminate()
             self.sshd.wait(timeout=5)
         for server in [self.viewer, *self.sockets]:
-            with socket.socket(socket.AF_UNIX) as connection:
-                require(connection.connect_ex(str(server)) != 0, f"private server survived: {server}")
+            deadline = time.monotonic() + 5
+            while True:
+                with socket.socket(socket.AF_UNIX) as connection:
+                    if connection.connect_ex(str(server)) != 0:
+                        break
+                require(time.monotonic() < deadline, f"private server survived: {server}")
+                time.sleep(0.05)
         self.events.close()
 
 
@@ -356,7 +449,7 @@ def main():
     evidence = args.evidence.resolve()
     require(binary.is_file(), "build Delux before running this journey")
     evidence.mkdir(parents=True, exist_ok=False)
-    root = Path(tempfile.mkdtemp(prefix="dg-", dir="/tmp"))
+    root = Path(tempfile.mkdtemp(prefix="dg-", dir="/tmp")).resolve()
     journey = None
     summary = {"passed": False, "cleanup_passed": False, "scratch": str(root), "binary": str(binary)}
     def interrupted(signum, _frame):
