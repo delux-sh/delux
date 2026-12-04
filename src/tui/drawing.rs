@@ -533,17 +533,8 @@ impl Picker {
         }) = self.current_row()
         {
             &[
-                (
-                    "enter",
-                    if self
-                        .saved_work(&self.continuity.catalog.work[index])
-                        .is_some()
-                    {
-                        "review recovery"
-                    } else {
-                        "details"
-                    },
-                ),
+                self.cached_work_action(&self.continuity.catalog.work[index])
+                    .map_or(("", "request pending"), |action| ("enter", action.label())),
                 ("/", "filter"),
                 ("f", "pin"),
                 ("r", "rescan"),

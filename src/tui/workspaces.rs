@@ -326,10 +326,8 @@ impl Picker {
                 }
                 self.seed_continuity();
                 if saved && matches!(action, Action::Scan | Action::Inspect) {
-                    self.workspace_ui.message = format!(
-                        "Check complete for {}. Press Enter to attach or review selected work.",
-                        display(&worker.name, 80),
-                    );
+                    self.workspace_ui.message =
+                        format!("Check complete for {}.", display(&worker.name, 80));
                     if !reply.detail.is_empty() {
                         self.workspace_ui.message.push('\n');
                         self.workspace_ui

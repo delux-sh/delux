@@ -82,7 +82,7 @@ class Journey(groups.Journey):
 
     def details(self):
         self.keys("i")
-        self.wait("work details", lambda: "gamma" in self.screen() and "Keep" in self.screen())
+        self.wait("work details", lambda: " Details " in self.screen() and "gamma" in self.screen())
 
     def assert_no_recording(self):
         for base in (self.local, self.remote):
@@ -135,6 +135,9 @@ class Journey(groups.Journey):
         self.snapshot("kept-details")
         self.keys("Escape", "w")
         self.wait("kept work in Resume", lambda: "Resume" in self.screen() and "gamma" in self.screen())
+        require("x stop" not in self.screen().lower() and "f forget" not in self.screen().lower(),
+                "observed work advertised saved-record actions")
+        self.snapshot("observed-live-resume")
         self.attach_marker("attached-before-outage")
         self.keys("Escape")
         self.assert_no_recording()
@@ -166,12 +169,23 @@ class Journey(groups.Journey):
         preferences = json.loads(self.state_path.read_text())
         require(any(pin.get("computer") == "group-fixture" and pin.get("session") == "gamma"
                     for pin in preferences.get("pins", [])), "restart lost pin")
-        self.keys("w", "Enter")
-        self.wait("unavailable resume explanation", lambda: "Cannot prove" in self.screen())
-        require("Restart gamma" not in self.screen(), "unavailable work offered restart")
+        self.control(self.viewer, "resize-window", "-t", "picker", "-x", "80", "-y", "24")
+        self.keys("w")
+        self.wait("cached Resume offers details", lambda:
+                  "Resume work" in self.screen() and "Enter details" in self.screen())
+        require("x stop" not in self.screen().lower() and "f forget" not in self.screen().lower(),
+                "cached observation advertised saved-record actions")
         self.snapshot("outage-resume")
+        self.keys("x", "f", "Enter")
+        self.wait("cached Resume opens details", lambda:
+                  " Details " in self.screen() and "not confirmed live" in self.screen())
+        require("Restart gamma" not in self.screen(), "unavailable work offered restart")
+        self.snapshot("outage-resume-details")
         require(self.identities() == self.original, "cached resume changed fixture sessions")
         self.keys("Escape")
+        self.wait("Details returns to Resume", lambda: "Resume work" in self.screen())
+        self.keys("Escape")
+        self.control(self.viewer, "resize-window", "-t", "picker", "-x", "120", "-y", "40")
         self.wait("cached group and computer sections visible together", lambda:
                   "Continuity" in self.screen() and "Other computers" in self.screen() and self.cached())
         self.snapshot("outage-unified-browse")
@@ -185,6 +199,9 @@ class Journey(groups.Journey):
         self.keys("w")
         self.wait("Resume panel", lambda: "Resume" in self.screen())
         require("gamma" not in self.screen(), "completed work remained in default Resume")
+        require("Enter attach" not in self.screen() and "x stop" not in self.screen().lower(),
+                "empty Resume advertised session actions")
+        self.snapshot("empty-resume")
         self.keys("c")
         self.wait("completed work visible on request", lambda: "gamma" in self.screen())
         self.snapshot("completed-resume")
@@ -242,6 +259,101 @@ class Journey(groups.Journey):
         for source in (self.state_path, self.group_path, self.continuity_path):
             shutil.copyfile(source, self.evidence / source.name)
         self.record("continuity-journey-passed", remote_runtime=self.original[1])
+
+    def exercise_mouse(self):
+        def selected(name):
+            return any(text.lstrip().startswith("❯") and name in text
+                       for _, text in self.sidebar_rows())
+
+        def attached(socket, name):
+            return int(self.control(socket, "display-message", "-p", "-t", name,
+                                    "#{session_attached}").stdout.strip()) > 0
+
+        self.click_sidebar("gamma")
+        self.wait("mouse selects remote session", lambda: selected("gamma"))
+        require(not attached(self.sockets[1], "gamma"), "first click attached an unselected session")
+        self.snapshot("mouse-selected-remote")
+        self.click_sidebar("gamma")
+        self.wait("selected remote row attaches", lambda: attached(self.sockets[1], "gamma"))
+        marker = self.remote / "mouse-remote-input"
+        self.text(f"printf '%s\\n' mouse-remote > {shlex.quote(str(marker))}")
+        self.keys("Enter")
+        self.wait("mouse-attached remote shell receives input", lambda:
+                  marker.exists() and marker.read_text().strip() == "mouse-remote")
+        self.click_sidebar("gamma")
+        self.wait("first sidebar click restores Browse focus", lambda: "list focused" in self.screen())
+        require(attached(self.sockets[1], "gamma"), "focus click disconnected the active terminal")
+        self.snapshot("mouse-restores-browse-focus")
+
+        self.click_sidebar("alpha")
+        self.wait("mouse selects local alpha", lambda: selected("alpha"))
+        require(not attached(self.sockets[0], "alpha"), "selection attached local alpha")
+        require(attached(self.sockets[1], "gamma"), "selection disconnected remote gamma")
+        self.snapshot("mouse-preview-preserves-remote")
+        self.click_sidebar("alpha")
+        self.wait("selected local alpha attaches", lambda: attached(self.sockets[0], "alpha"))
+        self.keys("BTab")
+
+        covered_row = next(index for index, text in self.sidebar_rows() if "beta" in text)
+        self.keys("i")
+        self.wait("Details owns mouse input", lambda: " Details " in self.screen())
+        self.click_at(5, covered_row, "covered beta row")
+        self.keys("k")
+        self.wait("Details remains open after covered-row click", lambda: " Details " in self.screen())
+        require(not attached(self.sockets[0], "beta"), "Details leaked a click into Browse")
+        self.snapshot("mouse-details-owns-input")
+        self.keys("Escape", "w")
+        self.wait("Resume owns mouse input", lambda: "Resume work" in self.screen() and "alpha" in self.screen())
+        self.click_at(5, covered_row, "covered beta row")
+        self.keys("i")
+        self.wait("Resume retains its selected work after click", lambda:
+                  " Details " in self.screen() and "alpha" in self.screen())
+        require(not attached(self.sockets[0], "beta"), "Resume leaked a click into Browse")
+        self.keys("Escape", "Escape")
+
+        self.control(self.viewer, "resize-window", "-t", "picker", "-x", "70", "-y", "14")
+        self.keys("End")
+        self.wait("compact Browse scrolls to remote gamma", lambda:
+                  len(self.screen().splitlines()) == 14 and selected("gamma"))
+        require(not any(text.strip() == "Groups" for _, text in self.sidebar_rows()),
+                "compact mouse test did not scroll the list")
+        self.snapshot("mouse-compact-scrolled")
+        visible_alphas = sum("alpha" in text for _, text in self.sidebar_rows())
+        self.click_sidebar("alpha", occurrence=visible_alphas - 1)
+        self.wait("mouse selects same-named remote alpha", lambda: selected("alpha"))
+        require(not attached(self.sockets[1], "alpha"), "compact selection attached remote alpha")
+        require(attached(self.sockets[0], "alpha"), "compact selection disconnected local alpha")
+        self.click_sidebar("alpha", occurrence=visible_alphas - 1)
+        self.wait("compact selected row attaches exact remote alpha", lambda:
+                  attached(self.sockets[1], "alpha"))
+        marker = self.remote / "mouse-same-name-input"
+        self.text(f"printf '%s\\n' remote-alpha > {shlex.quote(str(marker))}")
+        self.keys("Enter")
+        self.wait("same-named remote session receives input", lambda:
+                  marker.exists() and marker.read_text().strip() == "remote-alpha")
+        require(not (self.local / marker.name).exists(), "remote input ran on the local computer")
+        self.keys("BTab")
+        self.control(self.viewer, "resize-window", "-t", "picker", "-x", "70", "-y", "40")
+        self.wait("stacked Browse and terminal rendered", lambda:
+                  len(self.screen().splitlines()) == 40
+                  and sum(line.startswith("╭") for line in self.screen().splitlines()) >= 2)
+        self.click_sidebar("beta")
+        self.wait("stacked mouse selects local beta", lambda: selected("beta"))
+        require(not attached(self.sockets[0], "beta"), "stacked selection attached beta")
+        require(attached(self.sockets[1], "alpha"), "stacked selection disconnected remote alpha")
+        self.snapshot("mouse-stacked-preview")
+        self.click_sidebar("beta")
+        self.wait("stacked selected row attaches beta", lambda: attached(self.sockets[0], "beta"))
+        marker = self.local / "mouse-stacked-input"
+        self.text(f"printf '%s\\n' local-beta > {shlex.quote(str(marker))}")
+        self.keys("Enter")
+        self.wait("stacked mouse-attached shell receives input", lambda:
+                  marker.exists() and marker.read_text().strip() == "local-beta")
+        self.snapshot("mouse-stacked-attached")
+        require(self.identities() == self.original, "mouse navigation changed fixture sessions")
+        self.keys("BTab")
+        self.quit()
+        self.record("mouse-journey-passed")
 
     def exercise_history(self):
         name = "finished-work"
@@ -304,8 +416,11 @@ class Journey(groups.Journey):
     def exercise_recovery(self):
         self.select_session("beta")
         self.keys("i")
-        self.wait("local work details", lambda: "beta" in self.screen() and "Keep" in self.screen())
-        self.keys("k", "Escape", "F2")
+        self.wait("local work details", lambda: "beta" in self.screen() and " Details " in self.screen())
+        self.keys("k", "Escape")
+        self.wait("Details closes before settings shortcut", lambda:
+                  " Details " not in self.screen() and "Browse" in self.screen())
+        self.keys("F2")
         self.wait("recording settings", lambda: "Remember workspaces" in self.screen())
         self.keys("Enter")
         self.wait("recording enabled", lambda: self.state_path.exists()
@@ -330,6 +445,21 @@ class Journey(groups.Journey):
         self.keys("Escape")
         self.keys("w")
         self.wait("kept local work ready in Resume", lambda: self.resume_ready("Running"))
+        require("x stop" in self.screen().lower(), "confirmed running saved work omitted stop review")
+        self.snapshot("resume-running-actions")
+        self.control(self.viewer, "resize-window", "-t", "picker", "-x", "60", "-y", "24")
+        self.wait("narrow Resume retains wrapped footer actions", lambda:
+                  len(self.screen().splitlines()) == 24
+                  and "F2" in "\n".join(self.screen().splitlines()[-4:])
+                  and "recording" in "\n".join(self.screen().splitlines()[-4:]))
+        footer = "\n".join(self.screen().splitlines()[-4:])
+        require("Esc back" in footer and "f forget record" in footer,
+                "narrow Resume clipped available actions")
+        self.snapshot("resume-running-actions-narrow")
+        self.control(self.viewer, "resize-window", "-t", "picker", "-x", "120", "-y", "40")
+        self.wait("wide Resume restored", lambda:
+                  len(self.screen().splitlines()) == 40
+                  and "F2 recording" in "\n".join(self.screen().splitlines()[-3:]))
         self.keys("x")
         self.wait("explicit stop review", lambda: "Stop beta" in self.screen())
         self.snapshot("stop-review")
@@ -342,6 +472,8 @@ class Journey(groups.Journey):
         self.keys("r")
         self.wait("confirmed missing saved work", lambda:
                   self.resume_ready("Missing"))
+        require("x stop" not in self.screen().lower(), "missing saved work advertised stopping")
+        self.snapshot("resume-missing-actions")
         self.keys("Enter")
         self.wait("layout-only restart review", lambda:
                   "Restart beta" in self.screen() and "shell" in self.screen().lower())
@@ -397,7 +529,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--evidence", type=Path, required=True)
-    parser.add_argument("--feature", choices=("continuity", "recovery", "history"), default="continuity")
+    parser.add_argument("--feature", choices=("continuity", "recovery", "history", "mouse"), default="continuity")
     args = parser.parse_args()
     binary, evidence = args.binary.resolve(), args.evidence.resolve()
     require(binary.is_file(), "build Delux before running this journey")
@@ -424,7 +556,10 @@ def main():
                 journey.exercise_history()
         else:
             journey.launch()
-            journey.exercise()
+            if args.feature == "mouse":
+                journey.exercise_mouse()
+            else:
+                journey.exercise()
         summary["passed"] = True
     finally:
         signal.alarm(0)

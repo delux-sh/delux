@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
@@ -6,6 +7,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
 
+use super::workspaces::Decision;
 use super::{Command, Picker, RowKind};
 use crate::app::{Choice, Status};
 use crate::continuity::{Catalog, Change, Intent, Origin, Work, WorkId};
@@ -30,6 +32,58 @@ pub(super) enum Panel {
     },
     Computer(WorkspaceHost),
     Diagnostics,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PrimaryAction {
+    Focus,
+    Attach,
+    Check,
+    Review,
+    Details,
+}
+
+impl PrimaryAction {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Focus => "focus existing terminal",
+            Self::Attach => "attach",
+            Self::Check => "check again",
+            Self::Review => "review recovery",
+            Self::Details => "details",
+        }
+    }
+
+    pub(super) fn hint(self) -> &'static str {
+        match self {
+            Self::Focus => "Enter focus existing terminal",
+            Self::Attach => "Enter attach to this session",
+            Self::Check => "Enter check again; no automatic attach",
+            Self::Review => "Enter review recovery; confirm to restart",
+            Self::Details => "Enter details; r refresh to check",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ForgetAction {
+    Record,
+    LocalCopy,
+}
+
+impl ForgetAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Record => "f forget record",
+            Self::LocalCopy => "f forget local copy",
+        }
+    }
+}
+
+struct WorkActions {
+    primary: Option<PrimaryAction>,
+    stop: bool,
+    forget: Option<ForgetAction>,
 }
 
 #[derive(Default)]
@@ -328,6 +382,75 @@ impl Picker {
         })
     }
 
+    fn work_actions(&self, work: &Work) -> WorkActions {
+        let worker = work.host.worker();
+        let saved = self.saved_work(work);
+        let decision = saved.map(|saved| self.workspace_decision(saved));
+        let idle = self.workspace_ui.progress().is_none();
+        let in_scope =
+            self.continuity.scope_valid && self.host_in_scope(&worker) && self.can_probe(&worker);
+        let owned = self.active.as_ref().is_some_and(|active| {
+            work.host.matches(&active.worker)
+                && active
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| Identity::from_session(session) == work.runtime)
+        });
+        let primary = if owned {
+            Some(PrimaryAction::Focus)
+        } else if !idle {
+            None
+        } else if !in_scope {
+            Some(PrimaryAction::Details)
+        } else if self.live_work(work).is_some() {
+            let fresh = !self.scanning
+                && self.continuity.checked.iter().any(|(host, at)| {
+                    host.matches(&worker)
+                        && self
+                            .clock
+                            .unwrap_or_else(Instant::now)
+                            .saturating_duration_since(*at)
+                            <= Duration::from_secs(15)
+                });
+            Some(if fresh {
+                PrimaryAction::Attach
+            } else {
+                PrimaryAction::Check
+            })
+        } else {
+            Some(match decision {
+                Some(Decision::Running) => PrimaryAction::Attach,
+                Some(Decision::Review) => PrimaryAction::Review,
+                _ => PrimaryAction::Details,
+            })
+        };
+        WorkActions {
+            primary,
+            stop: idle && in_scope && decision == Some(Decision::Running),
+            forget: if !idle || saved.is_none() {
+                None
+            } else if !self
+                .entries
+                .iter()
+                .any(|entry| work.host.matches(&entry.worker) && entry.status() == Status::Ready)
+            {
+                Some(ForgetAction::LocalCopy)
+            } else if in_scope {
+                Some(ForgetAction::Record)
+            } else {
+                None
+            },
+        }
+    }
+
+    pub(super) fn cached_work_action(&self, work: &Work) -> Option<PrimaryAction> {
+        if self.saved_work(work).is_some() {
+            self.work_actions(work).primary
+        } else {
+            Some(PrimaryAction::Details)
+        }
+    }
+
     fn resume_indices(&self) -> Vec<usize> {
         self.continuity
             .catalog
@@ -343,9 +466,9 @@ impl Picker {
                 } else {
                     work.intent == Intent::Kept
                         || (self.live_work(work).is_none()
-                            && self
-                                .saved_work(work)
-                                .is_some_and(|saved| self.workspace_status(saved) != "Running"))
+                            && self.saved_work(work).is_some_and(|saved| {
+                                self.workspace_decision(saved) != Decision::Running
+                            }))
                 };
                 visible.then_some(index)
             })
@@ -419,62 +542,56 @@ impl Picker {
 
     pub(super) fn resume_work(&mut self, index: usize) -> Option<Command> {
         let work = self.continuity.catalog.work.get(index)?.clone();
-        if self.active.as_ref().is_some_and(|active| {
-            work.host.matches(&active.worker)
-                && active
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| Identity::from_session(session) == work.runtime)
-        }) {
-            self.continuity.panel = None;
-            self.workspace_ui.panel = None;
-            self.terminal_focused = true;
-            return None;
-        }
-        if let Err(error) = self.validate_current_scope(&work.host.worker()) {
-            self.notice = error;
-            return None;
-        }
-        self.notice.clear();
-        if self.workspace_ui.progress().is_some() {
-            return None;
-        }
-        let fresh = !self.scanning
-            && self.continuity.checked.iter().any(|(host, at)| {
-                host.matches(&work.host.worker())
-                    && self
-                        .clock
-                        .unwrap_or_else(Instant::now)
-                        .saturating_duration_since(*at)
-                        <= Duration::from_secs(15)
-            });
-        if let Some((worker, session)) = self.live_work(&work) {
-            if !fresh {
-                self.notice = "Checking this work; press Enter again after refresh.".into();
-                return Some(self.rescan(false));
-            }
-            let choice = Choice {
-                worker: worker.clone(),
-                session: Some(session.clone()),
-            };
-            self.continuity.panel = None;
-            self.workspace_ui.panel = None;
-            if self
-                .active
-                .as_ref()
-                .is_some_and(|active| active.matches(&choice.worker, choice.session.as_ref()))
-            {
-                self.terminal_focused = true;
+        let action = self.work_actions(&work).primary?;
+        if matches!(
+            action,
+            PrimaryAction::Attach | PrimaryAction::Check | PrimaryAction::Review
+        ) {
+            if let Err(error) = self.validate_current_scope(&work.host.worker()) {
+                self.notice = error;
                 return None;
             }
-            return Some(Command::Launch(choice));
+            self.notice.clear();
         }
-        if let Some(saved) = self.saved_work(&work).cloned() {
-            return self.review_saved_work(&saved, KeyCode::Enter);
+        match action {
+            PrimaryAction::Focus => {
+                self.continuity.panel = None;
+                self.workspace_ui.panel = None;
+                self.terminal_focused = true;
+            }
+            PrimaryAction::Details => {
+                let back = matches!(self.continuity.panel, Some(Panel::Resume));
+                self.continuity.panel = Some(Panel::Details {
+                    host: work.host,
+                    id: work.id,
+                    back,
+                });
+                self.continuity.scroll = 0;
+                self.terminal_focused = false;
+            }
+            PrimaryAction::Check => {
+                self.notice = "Checking this work; press Enter again after refresh.".into();
+                self.refresh_workspace_observations();
+                return Some(self.rescan(false));
+            }
+            PrimaryAction::Attach => {
+                if let Some((worker, session)) = self.live_work(&work) {
+                    let choice = Choice {
+                        worker: worker.clone(),
+                        session: Some(session.clone()),
+                    };
+                    self.continuity.panel = None;
+                    self.workspace_ui.panel = None;
+                    return Some(Command::Launch(choice));
+                }
+                let saved = self.saved_work(&work)?.clone();
+                return self.review_saved_work(&saved, KeyCode::Enter);
+            }
+            PrimaryAction::Review => {
+                let saved = self.saved_work(&work)?.clone();
+                return self.review_saved_work(&saved, KeyCode::Enter);
+            }
         }
-        self.notice =
-            "Cannot prove this work stopped or recover it. Reconnect and refresh. No restart sent."
-                .into();
         None
     }
 
@@ -543,10 +660,14 @@ impl Picker {
                 }
                 KeyCode::Enter | KeyCode::Tab => return self.resume_work(self.resume_selected()?),
                 code @ (KeyCode::Char('x') | KeyCode::Char('f')) => {
-                    let saved = self
-                        .saved_work(&self.continuity.catalog.work[self.resume_selected()?])?
-                        .clone();
-                    return self.review_saved_work(&saved, code);
+                    let work = &self.continuity.catalog.work[self.resume_selected()?];
+                    let actions = self.work_actions(work);
+                    if (code == KeyCode::Char('x') && actions.stop)
+                        || (code == KeyCode::Char('f') && actions.forget.is_some())
+                    {
+                        let saved = self.saved_work(work)?.clone();
+                        return self.review_saved_work(&saved, code);
+                    }
                 }
                 KeyCode::F(2) => {
                     self.continuity.panel = None;
@@ -560,6 +681,10 @@ impl Picker {
                 _ => {}
             },
             Panel::Details { host, id, back } => {
+                if event.code == KeyCode::Char('r') {
+                    self.refresh_workspace_observations();
+                    return Some(self.rescan(false));
+                }
                 if event.code == KeyCode::Char('d') {
                     self.continuity.panel = Some(Panel::ForgetObservation { host, id, back });
                     self.continuity.scroll = 0;
@@ -657,6 +782,12 @@ impl Picker {
 
     fn work_details(&self, work: &Work) -> Vec<String> {
         let mut lines = self.computer_details(&work.host);
+        if matches!(
+            self.work_actions(work).primary,
+            Some(PrimaryAction::Details)
+        ) {
+            lines.push("Recovery is not available from this observation. Press r to refresh; no restart is sent.".into());
+        }
         lines.extend([
             format!("Work: {}", work.name),
             format!(
@@ -755,28 +886,65 @@ impl Picker {
         lines
     }
 
+    fn resume_help(&self) -> String {
+        let completed = if self.continuity.completed {
+            "c hide completed"
+        } else {
+            "c include completed"
+        };
+        let Some(index) = self.resume_selected() else {
+            return format!("Esc back\n{completed} · r refresh · F2 recording");
+        };
+        let actions = self.work_actions(&self.continuity.catalog.work[index]);
+        let (prefix, primary) = actions
+            .primary
+            .map_or(("", "Request pending"), |action| ("Enter ", action.label()));
+        let stop = if actions.stop { " · x stop" } else { "" };
+        let (forget, separator) = actions
+            .forget
+            .map_or(("", ""), |action| (action.label(), " · "));
+        format!(
+            "↑↓ select · {prefix}{primary} · i details{stop} · Esc back\n{forget}{separator}{completed} · r refresh · F2 recording"
+        )
+    }
+
     pub(super) fn render_continuity(&mut self, frame: &mut Frame<'_>, area: Rect) {
         let panel = self.continuity.panel.clone().expect("continuity panel");
-        let (title, help) = match &panel {
-            Panel::Resume => (
-                " Resume work ",
-                "↑↓ select · Enter attach/review · i details · c include completed · x stop · f forget · r refresh · F2 recording · Esc back",
-            ),
-            Panel::Details { .. } => (
-                " Details ",
-                "k Keep for later · c Complete · o Reopen · d Forget local observation · ↑↓/PgUp/PgDn scroll · Esc back",
-            ),
+        if matches!(panel, Panel::Resume) {
+            self.select_resume(0);
+        }
+        let (title, help): (&str, Cow<'static, str>) = match &panel {
+            Panel::Resume => (" Resume work ", self.resume_help().into()),
+            Panel::Details { host, id, .. } => {
+                let intent = self
+                    .continuity
+                    .catalog
+                    .work
+                    .iter()
+                    .find(|work| work.host.matches(&host.worker()) && work.id == *id)
+                    .map(|work| work.intent);
+                let actions = match intent {
+                    Some(Intent::Open) => "k Keep for later · c Complete",
+                    Some(Intent::Kept) => "c Complete · o Reopen",
+                    Some(Intent::Complete) => "k Keep for later · o Reopen",
+                    None => "",
+                };
+                (
+                    " Details ",
+                    format!("{actions} · d Forget local observation\n↑↓/PgUp/PgDn scroll · r refresh · Esc back").into(),
+                )
+            }
             Panel::ForgetObservation { .. } => (
                 " Forget local observation? ",
-                "y forget local observation · Esc cancel · ↑↓/PgUp/PgDn scroll",
+                "y forget local observation · Esc cancel · ↑↓/PgUp/PgDn scroll".into(),
             ),
             Panel::Computer(_) => (
                 " Computer details ",
-                "↑↓/PgUp/PgDn scroll · r refresh · Esc back",
+                "↑↓/PgUp/PgDn scroll · r refresh · Esc back".into(),
             ),
             Panel::Diagnostics => (
                 " Diagnostics ",
-                "↑↓/PgUp/PgDn scroll · r refresh · Esc back",
+                "↑↓/PgUp/PgDn scroll · r refresh · Esc back".into(),
             ),
         };
         let block = Block::bordered()
@@ -784,14 +952,21 @@ impl Picker {
             .border_style(self.tint.accent());
         let inner = block.inner(area);
         frame.render_widget(block, area);
+        let help = Paragraph::new(help)
+            .style(crate::theme::muted())
+            .wrap(Wrap { trim: false });
+        let help_height = if matches!(panel, Panel::Resume) {
+            help.line_count(inner.width).min(u16::MAX as usize) as u16
+        } else {
+            3
+        };
         let [content, status, footer] = Layout::vertical([
             Constraint::Min(0),
             Constraint::Length(3),
-            Constraint::Length(3),
+            Constraint::Length(help_height),
         ])
         .areas(inner);
         if matches!(panel, Panel::Resume) {
-            self.select_resume(0);
             let items: Vec<_> = self
                 .resume_indices()
                 .iter()
@@ -816,16 +991,26 @@ impl Picker {
                             ),
                             500,
                         )),
-                        Line::raw(if self.saved_work(work).is_some() {
-                            "  Saved recovery record; Enter attaches or reviews recovery"
-                        } else {
-                            "  Observed work; no restart without a recovery record"
-                        }),
+                        Line::raw(self.work_actions(work).primary.map_or(
+                            "  Request pending; wait for completion",
+                            PrimaryAction::hint,
+                        )),
                     ])
                 })
                 .collect();
             if items.is_empty() {
-                frame.render_widget(Paragraph::new("No work to resume. Use i then k to Keep running work for later. Completed work is hidden; c includes completed. Local metadata remembering does not enable remote recording.").wrap(Wrap { trim: false }), content);
+                let completed = if self.continuity.completed {
+                    "Completed work is included."
+                } else {
+                    "Press c to include completed work."
+                };
+                frame.render_widget(
+                    Paragraph::new(format!(
+                        "No work to resume. Esc returns to Browse. Select work, press i, then k to Keep for later. {completed} Remembering work does not enable remote recording."
+                    ))
+                    .wrap(Wrap { trim: false }),
+                    content,
+                );
             } else {
                 frame.render_stateful_widget(
                     List::new(items)
@@ -934,12 +1119,7 @@ impl Picker {
             Paragraph::new(display(&message, 1000)).wrap(Wrap { trim: false }),
             status,
         );
-        frame.render_widget(
-            Paragraph::new(help)
-                .style(crate::theme::muted())
-                .wrap(Wrap { trim: false }),
-            footer,
-        );
+        frame.render_widget(help, footer);
     }
 }
 

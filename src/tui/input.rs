@@ -516,17 +516,27 @@ impl Picker {
                 return self.activate();
             }
             if self.list_area.contains(position) {
+                let browse_focused = !self.terminal_focused;
                 self.terminal_focused = false;
                 let index = self.list_state.offset() + usize::from(event.row - self.list_area.y);
-                if self.rows.get(index).is_some_and(|row| {
-                    matches!(
+                if let Some(row) = self
+                    .rows
+                    .get(index)
+                    .copied()
+                    .filter(|row| Self::selectable(*row))
+                {
+                    let activate = matches!(
                         row.kind,
-                        RowKind::CreateGroup | RowKind::CreateSession | RowKind::SessionHistory(_)
-                    )
-                }) {
+                        RowKind::CreateGroup
+                            | RowKind::CreateSession
+                            | RowKind::SessionHistory(_)
+                            | RowKind::GroupHeader(_)
+                    ) || (browse_focused && self.cursor == Some(index));
                     self.cursor = Some(index);
                     self.remember();
-                    return self.activate();
+                    if activate {
+                        return self.activate();
+                    }
                 }
             }
         }

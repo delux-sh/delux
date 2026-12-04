@@ -104,7 +104,11 @@ fn continuity_cached_pins_and_groups_survive_failure_empty_inventory_and_restart
     assert!(harness.picker.selected_session().is_none());
     harness.press(&["w", "enter"]);
     assert!(harness.launched().is_empty());
-    assert!(harness.rendered(80, 24).contains("Cannot prove"));
+    let details = harness.rendered(80, 24);
+    assert!(details.contains("Work: project"), "{details}");
+    assert!(details.contains("Press r to refresh"), "{details}");
+    harness.press(&["esc"]);
+    assert!(harness.rendered(80, 24).contains("Resume work"));
     let state = harness.picker.state.clone();
     let mut restarted = Harness::with_state(
         vec![computer.clone()],
@@ -269,9 +273,9 @@ fn continuity_pending_restart_never_replays_even_when_runtime_is_absent() {
         }),
     });
     harness.press(&["w", "enter", "y"]);
-    let view = harness.rendered(100, 30);
+    let view = harness.rendered(120, 40);
     assert!(
-        view.contains("Uncertain restart") && view.contains("Cannot prove"),
+        view.contains("Uncertain restart") && view.contains("Press r to refresh"),
         "{view}"
     );
     assert!(harness.picker.workspace_ui.panel.is_none());
@@ -340,7 +344,11 @@ fn continuity_resume_refocuses_owned_terminal_after_discovery_loss_without_new_a
     let started = harness.picker.active.as_ref().unwrap().started;
     refresh_failure(&mut harness, &computer);
     harness.picker.clock = Some(Instant::now() + Duration::from_secs(60));
-    harness.press(&["w", "enter"]);
+    harness.press(&["w"]);
+    let resume = harness.rendered(80, 24);
+    assert!(resume.contains("Enter focus existing terminal"), "{resume}");
+    assert!(resume.contains("Esc back"), "{resume}");
+    harness.press(&["enter"]);
     assert!(harness.picker.terminal_focused);
     assert_eq!(harness.picker.active.as_ref().unwrap().started, started);
     assert!(harness.launched().is_empty());
@@ -578,6 +586,9 @@ fn continuity_stale_running_resume_checks_then_attaches_exact_runtime() {
     );
     harness.press(&["i", "k", "esc", "w"]);
     harness.picker.clock = Some(Instant::now() + Duration::from_secs(16));
+    let stale = harness.rendered(80, 24);
+    assert!(stale.contains("Enter check again"), "{stale}");
+    assert!(!stale.contains("Enter attach"), "{stale}");
     let command = harness
         .picker
         .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -587,6 +598,8 @@ fn continuity_stale_running_resume_checks_then_attaches_exact_runtime() {
     assert!(!view.contains("Cannot prove"), "{view}");
     assert!(harness.launched().is_empty());
     harness.drive(command);
+    assert!(harness.launched().is_empty());
+    assert!(harness.rendered(80, 24).contains("Enter attach"));
     harness.press(&["enter"]);
     let choices = harness.launched();
     assert_eq!(choices.len(), 1);
@@ -1056,6 +1069,12 @@ fn continuity_pending_inspect_reports_completion_before_explicit_exact_attach() 
         panic!("inspect saved workspace");
     };
     assert!(matches!(action, Action::Inspect));
+    let pending = harness.rendered(80, 24);
+    assert!(!pending.contains("Enter attach"), "{pending}");
+    assert!(!pending.contains("Enter review recovery"), "{pending}");
+    assert!(!pending.contains("x stop"), "{pending}");
+    assert!(!pending.contains("f forget"), "{pending}");
+    assert!(pending.contains("Esc back"), "{pending}");
     harness.press(&["enter"]);
     let waiting = harness.rendered(120, 40);
     assert_eq!(
@@ -1094,11 +1113,8 @@ fn continuity_pending_inspect_reports_completion_before_explicit_exact_attach() 
         1,
         "{complete}"
     );
-    assert!(
-        complete.contains("Press Enter to attach or review selected work"),
-        "{complete}"
-    );
     assert!(!complete.contains("request in progress"), "{complete}");
+    assert!(complete.contains("Enter attach"), "{complete}");
     assert!(harness.launched().is_empty());
     let Some(Command::OpenWorkspace {
         worker, identity, ..
@@ -1197,7 +1213,11 @@ fn continuity_pending_restart_is_not_overridden_by_more_resume_actions() {
                 .is_none()
         );
     }
-    assert!(harness.rendered(120, 40).contains("request in progress"));
+    let pending = harness.rendered(80, 24);
+    assert!(pending.contains("request in progress"), "{pending}");
+    assert!(!pending.contains("Enter review recovery"), "{pending}");
+    assert!(!pending.contains("x stop"), "{pending}");
+    assert!(!pending.contains("f forget"), "{pending}");
     let mut record = saved_workspace_fixture().record;
     record.lineage = Some(Box::new(crate::workspaces::Lineage {
         previous: record.session.clone(),
@@ -1507,5 +1527,208 @@ fn cached_observation_enter_opens_details_while_resume_keeps_owned_terminal_refo
     harness.press(&["k", "esc", "w", "enter"]);
     assert!(harness.picker.terminal_focused);
     assert_eq!(harness.picker.active.as_ref().unwrap().started, started);
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn continuity_empty_resume_has_no_selection_actions() {
+    let computer = worker("local", "Laptop");
+    let mut harness = Harness::new(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![session("$3", "project")])],
+    );
+    harness.press(&["w"]);
+    let empty = harness.rendered(80, 24);
+    for text in ["Esc back", "c include completed"] {
+        assert!(empty.contains(text), "{empty}");
+    }
+    for text in ["Enter ", "i details", "x stop", "f forget"] {
+        assert!(!empty.contains(text), "{empty}");
+    }
+    harness.press(&["enter", "x", "f"]);
+    assert!(harness.launched().is_empty());
+    assert!(harness.picker.workspace_ui.panel.is_none());
+    assert!(harness.rendered(80, 24).contains("No work to resume"));
+}
+
+#[test]
+fn continuity_observation_actions_follow_live_and_cached_availability() {
+    let computer = worker("local", "Laptop");
+    let live = session("$3", "project");
+    let mut harness = Harness::new(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![live.clone()])],
+    );
+    harness.press(&["i", "k", "esc", "w"]);
+    let running = harness.rendered(80, 24);
+    assert!(running.contains("Enter attach"), "{running}");
+    assert!(running.contains("Esc back"), "{running}");
+    for text in ["x stop", "f forget", "review recovery"] {
+        assert!(!running.contains(text), "{running}");
+    }
+    harness.press(&["x", "f", "enter"]);
+    assert_eq!(harness.launched()[0].session, Some(live));
+    refresh_failure(&mut harness, &computer);
+    harness.press(&["w"]);
+    let cached = harness.rendered(80, 24);
+    assert!(cached.contains("Enter details"), "{cached}");
+    assert!(cached.contains("r refresh"), "{cached}");
+    for text in ["Enter attach", "x stop", "f forget", "review recovery"] {
+        assert!(!cached.contains(text), "{cached}");
+    }
+    harness.press(&["enter"]);
+    assert!(harness.rendered(80, 24).contains("Work: project"));
+    harness.press(&["esc"]);
+    assert!(harness.rendered(80, 24).contains("Resume work"));
+    assert_eq!(harness.launched().len(), 1);
+}
+
+#[test]
+fn continuity_saved_actions_match_proof_and_forget_confirmation() {
+    let mut harness = workspace_harness();
+    harness.press(&["w"]);
+    let unknown = harness.rendered(80, 24);
+    assert!(unknown.contains("Enter details"), "{unknown}");
+    assert!(unknown.contains("f forget record"), "{unknown}");
+    assert!(!unknown.contains("review recovery"), "{unknown}");
+    assert!(!unknown.contains("x stop"), "{unknown}");
+    harness.press(&["x", "enter"]);
+    assert!(harness.rendered(100, 30).contains("Press r to refresh"));
+    harness.press(&["esc"]);
+    deliver_workspace_scan(&mut harness, false);
+    let missing = harness.rendered(80, 24);
+    assert!(missing.contains("Enter review recovery"), "{missing}");
+    assert!(missing.contains("Esc back"), "{missing}");
+    assert!(!missing.contains("x stop"), "{missing}");
+    harness.press(&["enter"]);
+    assert!(harness.rendered(80, 24).contains("Cancel is default"));
+    harness.press(&["esc", "f"]);
+    assert!(matches!(
+        &harness.picker.workspace_ui.panel,
+        Some(super::super::workspaces::Panel::Confirm {
+            action: Action::Forget(_),
+            ..
+        })
+    ));
+    harness.press(&["esc"]);
+    harness.picker.clock = Some(Instant::now() + Duration::from_secs(16));
+    let expired = harness.rendered(80, 24);
+    assert!(expired.contains("Enter details"), "{expired}");
+    assert!(!expired.contains("review recovery"), "{expired}");
+    harness.picker.entries.clear();
+    let unavailable = harness.rendered(80, 24);
+    assert!(unavailable.contains("f forget local copy"), "{unavailable}");
+    assert!(!unavailable.contains("f forget record"), "{unavailable}");
+    harness.press(&["f"]);
+    assert!(
+        harness
+            .rendered(80, 24)
+            .contains("Remove only the local copy")
+    );
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn continuity_confirmed_running_saved_work_offers_stop_but_never_stops_on_enter() {
+    let mut harness = workspace_harness();
+    deliver_workspace_scan(&mut harness, true);
+    harness.press(&["w"]);
+    for width in [40, 60, 70, 80] {
+        let running = harness.rendered(width, 24);
+        let visible = running
+            .replace('│', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for action in [
+            "Enter attach",
+            "x stop",
+            "f forget record",
+            "Esc back",
+            "F2 recording",
+        ] {
+            assert!(visible.contains(action), "{running}");
+        }
+    }
+    harness.press(&["x"]);
+    assert!(matches!(
+        &harness.picker.workspace_ui.panel,
+        Some(super::super::workspaces::Panel::Confirm {
+            action: Action::Stop(_),
+            ..
+        })
+    ));
+    harness.press(&["esc"]);
+    assert!(matches!(
+        harness
+            .picker
+            .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        Some(Command::OpenWorkspace { .. })
+    ));
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn cached_saved_work_without_recovery_proof_opens_details_and_returns_to_browse() {
+    let mut harness = workspace_harness();
+    harness.select_history("box");
+    harness.press(&["enter", "down"]);
+    let browse = harness.rendered(120, 40);
+    assert!(browse.contains("enter details"), "{browse}");
+    assert!(!browse.contains("review recovery"), "{browse}");
+    harness.press(&["enter"]);
+    let details = harness.rendered(120, 40);
+    assert!(details.contains("Work: work"), "{details}");
+    assert!(details.contains("Press r to refresh"), "{details}");
+    harness.press(&["esc"]);
+    let browse = harness.rendered(120, 40);
+    assert!(browse.contains("enter details"), "{browse}");
+    assert!(!browse.contains("Resume work"), "{browse}");
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn continuity_orphaned_workspace_metadata_cannot_offer_record_operations() {
+    let mut harness = workspace_harness();
+    deliver_workspace_scan(&mut harness, true);
+    harness.picker.state.workspaces.clear();
+    harness.press(&["w"]);
+    let resume = harness.rendered(80, 24);
+    assert!(resume.contains("Enter details"), "{resume}");
+    for text in ["Enter attach", "review recovery", "x stop", "f forget"] {
+        assert!(!resume.contains(text), "{resume}");
+    }
+    harness.press(&["x", "f", "enter"]);
+    let details = harness.rendered(120, 40);
+    assert!(details.contains("no saved recovery payload"), "{details}");
+    assert!(harness.picker.workspace_ui.panel.is_none());
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn continuity_attach_rechecks_config_without_reading_it_for_action_hints() {
+    let dir = crate::test_support::TempDir::new();
+    let config = dir.path().join("cli.json").to_str().unwrap().to_owned();
+    std::fs::write(&config, b"{\"hosts\":{},\"ignore\":[]}").unwrap();
+    let computer = worker("box", "box");
+    let mut harness = Harness::new(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![session("$3", "project")])],
+    );
+    harness.picker.continuity.options = Some(crate::options::Options {
+        config_path: config.clone(),
+        ..Default::default()
+    });
+    harness.press(&["i", "k", "esc", "w"]);
+    std::fs::write(&config, b"{\"hosts\":{},\"ignore\":[\"box\"]}").unwrap();
+    let resume = harness.rendered(80, 24);
+    assert!(resume.contains("Enter attach"), "{resume}");
+    assert!(
+        harness
+            .picker
+            .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .is_none()
+    );
+    assert!(harness.rendered(80, 24).contains("configuration changed"));
     assert!(harness.launched().is_empty());
 }

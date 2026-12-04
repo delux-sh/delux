@@ -198,14 +198,24 @@ class Journey:
         self.record("text-input", text=text)
         self.control(self.viewer, "send-keys", "-t", "picker:0.0", "-l", text)
 
-    def click_sidebar(self, label, occurrence=0):
-        rows = [index for index, line in enumerate(self.screen().splitlines(), 1)
-                if "│" in line and label in line.split("│", 2)[1]]
-        require(len(rows) > occurrence, f"no visible sidebar action {label}")
-        row = rows[occurrence]
-        self.record("mouse-click", label=label, column=5, row=row)
+    def sidebar_rows(self):
+        rows = []
+        for index, line in enumerate(self.screen().splitlines(), 1):
+            if line.startswith("╰"):
+                break
+            if "│" in line:
+                rows.append((index, line.split("│", 2)[1]))
+        return rows
+
+    def click_at(self, column, row, label=""):
+        self.record("mouse-click", label=label, column=column, row=row)
         self.control(self.viewer, "send-keys", "-t", "picker:0.0", "-l",
-                     f"\x1b[<0;5;{row}M\x1b[<0;5;{row}m")
+                     f"\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m")
+
+    def click_sidebar(self, label, occurrence=0):
+        rows = [index for index, text in self.sidebar_rows() if label in text]
+        require(0 <= occurrence < len(rows), f"no visible sidebar action {label}")
+        self.click_at(5, rows[occurrence], label)
 
     def catalog(self):
         return json.loads(self.group_path.read_text()) if self.group_path.exists() else {}
@@ -242,8 +252,7 @@ class Journey:
         return self.catalog().get("memberships", {}).get(computer, {}).get(session)
 
     def sidebar(self):
-        return [line.split("│", 2)[1].strip().removeprefix("❯").strip()
-                for line in self.screen().splitlines() if "│" in line]
+        return [text.strip().removeprefix("❯").strip() for _, text in self.sidebar_rows()]
 
     def unified_sections(self, attention=False):
         rows = self.sidebar()
