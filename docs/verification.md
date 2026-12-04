@@ -2,16 +2,17 @@
 
 ## Session continuity through discovery outages
 
-Known computers and work remain visible, but cached-only observations never make a computer eligible for probing or a session live. Details expose identity, origin, observation age and recovery lineage; Resume separates explicit Keep/Complete/Reopen intent from process and agent status. These controls coexist with unified Browse and its per-computer creation actions.
+Known computers and work remain available, but cached-only observations never make a computer eligible for probing or a session live. Computer history is collapsed by default and opens by click or Enter; filtering reveals matching history temporarily. Cached entries offer Details or recovery review rather than live-session actions. Details expose identity, origin, observation age and recovery lineage; Resume separates explicit Keep/Complete/Reopen intent from process and agent status.
 
 Final focused verification passed:
 
 - Formatting, Clippy with warnings denied, and the native debug build.
-- 325 Rust tests covering continuity, discovery, CLI callers, independent stores, Groups, session forms and picker actions; two existing subprocess entry points remain ignored and are exercised by their parent tests. Run serially because discovery fixtures change process-wide environment variables.
+- 234 focused Rust picker and session-form tests covering direct creation, optional group assignment, exact cached selection identity, history visibility, cancellation, and recovery safeguards. Run serially because discovery fixtures change process-wide environment variables.
 - 13 Python recovery regressions covering read-only inspection, disabled and missing stores, exact identity, no shell-command replay, partial/interrupted restart intent, preserved lineage, OMP launch arguments and shell metacharacters.
 - Real isolated local/loopback-SSH picker journeys: outage while an existing terminal stays usable; cached work, names, pins, Groups and intent after relaunch; reconnect without replacing the runtime; Complete/Reopen; scope exclusions without SSH; confirmed local-only forgetting without changing sessions or membership.
 - Real shell stop/recreation with explicit confirmation, stable saved-work identity, previous-runtime lineage, attached-shell input, retained lineage after relaunch and recording remaining disabled.
 - Unified Groups, per-computer creation, pin/restart/unpin, CLI inventory, and terminal input/focus/detach journeys. Every final fixture reported successful cleanup.
+- Ending an owned live session leaves a collapsed history row rather than a stale session in the default list. Click expands and collapses history; search exposes matches temporarily; Enter opens Details. Restart preserves the observation without expanding history. A hidden selection offers navigation rather than open/end actions.
 
 Retention is explicitly bounded to 1024 work records and 256 computer identities within 8 MiB. There is no automatic pruning. Details offers confirmed, per-item Forget to free work-record capacity; that action does not remove retained computer identities.
 
@@ -22,6 +23,8 @@ python3 scripts/smoke-continuity.py "$PWD/target/debug/delux" \
   --evidence /tmp/delux-continuity-proof --feature continuity
 python3 scripts/smoke-continuity.py "$PWD/target/debug/delux" \
   --evidence /tmp/delux-recovery-proof --feature recovery
+python3 scripts/smoke-continuity.py "$PWD/target/debug/delux" \
+  --evidence /tmp/delux-history-proof --feature history
 ```
 
 Each evidence directory must be new. Fixtures use private HOME/XDG/tmux directories and a loopback SSH listener, never user sessions. The outage stops that listener and rejects new fixture SSH clients while retaining the established client. Tailscale backend states are covered by protocol tests, not by stopping the user's daemon. Physical reboot, separate-machine recovery and a fresh real-OMP conversation recovery were not exercised here.
@@ -66,8 +69,8 @@ Verification passed:
 - `RUSTC_WRAPPER= cargo clippy --all-targets --locked -- -D warnings`.
 - Focused `groups::tests::`, `state::tests::`, `tui::tests::`, and `session_form::tests::` filters, run serially with a private HOME, daemon directory, runtime directory, and tmux directory. The ignored subprocess entry points are exercised by their parent concurrency tests.
 - `RUSTC_WRAPPER= cargo build --locked --bin delux`.
-- The real picker with isolated local and loopback-SSH tmux servers. Needs input, pins, named groups, the Create new group action, and all computers appear in one Browse list. Bulk assignment distinguishes same-named sessions on different computers. Membership and collapse survive restart; search exposes collapsed matches without saving expansion. Collapsing a group leaves its computer rows visible. Rename preserves membership; deletion preserves original tmux identities. New-session creation preselects the group, requires computer confirmation, and assigns the successfully created session. The 80-column view retains its preview.
-- Each ready computer exposes a Create session action. The real remote-computer action opens creation without a second computer choice, creates on that computer, honors Ungrouped, and attaches to the new session.
+- The real picker with isolated local and loopback-SSH tmux servers. Needs input, pins, named groups, the Create new group action, and all computers appear in one Browse list. Bulk assignment distinguishes same-named sessions on different computers. Membership and collapse survive restart; search exposes collapsed matches without saving expansion. Collapsing a group leaves its computer rows visible. Rename preserves membership; deletion preserves original tmux identities. Session creation opens the form directly, permits cancellation without creating anything, and assigns the group chosen in the form only after successful creation. The 80-column view retains its preview.
+- Each ready computer exposes a Create session action. Clicking the remote-computer action opens the form without a group or computer chooser, creates on that computer with the default Ungrouped choice, and attaches to the new session.
 - Pin, restart, and unpin through the captured-terminal grouping journey, plus the isolated embedded-terminal journey covering input, focus, and detach.
 
 Reproduce the real grouping journey from the repository root:

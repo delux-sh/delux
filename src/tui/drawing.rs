@@ -520,6 +520,35 @@ impl Picker {
                 ("enter", "done"),
                 ("esc", "clear"),
             ]
+        } else if self.current_row().is_none() {
+            &[
+                ("↑↓", "select"),
+                ("/", "filter"),
+                ("r", "rescan"),
+                ("q", "quit"),
+            ]
+        } else if let Some(Row {
+            kind: RowKind::Cached(index, _),
+            ..
+        }) = self.current_row()
+        {
+            &[
+                (
+                    "enter",
+                    if self
+                        .saved_work(&self.continuity.catalog.work[index])
+                        .is_some()
+                    {
+                        "review recovery"
+                    } else {
+                        "details"
+                    },
+                ),
+                ("/", "filter"),
+                ("f", "pin"),
+                ("r", "rescan"),
+                ("q", "quit"),
+            ]
         } else if self
             .current_row()
             .is_some_and(|row| row.kind == RowKind::CreateSession)
@@ -540,10 +569,12 @@ impl Picker {
                 ("r", "rescan"),
                 ("q", "quit"),
             ]
-        } else if self
-            .current_row()
-            .is_some_and(|row| matches!(row.kind, RowKind::GroupHeader(_)))
-        {
+        } else if self.current_row().is_some_and(|row| {
+            matches!(
+                row.kind,
+                RowKind::GroupHeader(_) | RowKind::SessionHistory(_)
+            )
+        }) {
             &[
                 ("enter", "collapse/expand"),
                 ("/", "filter"),
@@ -631,21 +662,39 @@ impl Picker {
                 .current_row()
                 .is_some_and(|row| matches!(row.kind, RowKind::GroupHeader(_))))
         .then_some(("n", "new session"));
-        let mark_hint = browsing.then_some(("space", "select"));
+        let mark_hint = (browsing
+            && self.current_row().is_some_and(|row| {
+                self.session(row).is_some()
+                    || matches!(row.kind, RowKind::Cached(_, _) | RowKind::Unavailable(_))
+            }))
+        .then_some(("space", "select"));
         let workspace_hint = browsing.then_some(("w", "Resume"));
-        let details_hint = browsing.then_some(("i", "details"));
+        let details_hint = (browsing
+            && self.current_row().is_some_and(|row| {
+                self.row_entry(row).is_some() || matches!(row.kind, RowKind::Cached(_, _))
+            }))
+        .then_some(("i", "details"));
         let diagnostics_hint = browsing.then_some(("d", "diagnostics"));
         // Hints are priority ordered. Never leave a partial key or description.
         // The open/connect action stays ahead of the digit shortcuts on narrow footers.
         let (primary, rest) = hints.split_at(usize::from(!hints.is_empty()));
-        for (key, description) in setup_hint
+        let prioritize_action = self.current_row().is_none_or(|row| {
+            matches!(row.kind, RowKind::Cached(_, _) | RowKind::SessionHistory(_))
+        });
+        let (early_primary, late_primary) = if prioritize_action {
+            (primary, &[][..])
+        } else {
+            (&[][..], primary)
+        };
+        for (key, description) in early_primary
             .iter()
+            .chain(setup_hint.iter())
             .chain(focus.iter())
             .chain(details_hint.iter())
             .chain(diagnostics_hint.iter())
             .chain(workspace_hint.iter())
             .chain(groups_hint.iter())
-            .chain(primary.iter())
+            .chain(late_primary.iter())
             .chain(group_creation_hint.iter())
             .chain(mark_hint.iter())
             .chain(shortcut_hint.iter())
@@ -1059,6 +1108,7 @@ impl Picker {
                     | RowKind::CreateSession
                     | RowKind::GroupHeader(_)
                     | RowKind::Cached(_, _)
+                    | RowKind::SessionHistory(_)
                     | RowKind::GroupSession(_)
                     | RowKind::Unavailable(_) => {
                         unreachable!(

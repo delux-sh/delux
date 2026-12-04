@@ -143,10 +143,15 @@ class Journey(groups.Journey):
         self.wait("cached remote work after failed probe", lambda: self.cached() and "probing" not in self.screen())
         self.snapshot("outage-browse")
         self.select_session("gamma")
-        self.keys("x")
-        self.wait("cached end refused", lambda: "Select a session before" in self.screen())
-        require("Cancel" not in self.screen(), "cached work opened a destructive confirmation")
-        self.keys("Escape", "w")
+        require("end session" not in self.screen().lower(),
+                "cached row advertised ending a live session")
+        self.keys("Enter")
+        self.wait("cached row opens details", lambda:
+                  "Recovery fidelity: observation only" in self.screen())
+        self.snapshot("cached-enter-details")
+        self.keys("Escape")
+        self.wait("cached details closed", lambda: "Recovery fidelity:" not in self.screen())
+        self.keys("w")
         self.wait("kept cached work in Resume", lambda: "gamma" in self.screen())
         self.attach_marker("active-during-outage")
         self.snapshot("outage-active-client")
@@ -237,6 +242,64 @@ class Journey(groups.Journey):
         for source in (self.state_path, self.group_path, self.continuity_path):
             shutil.copyfile(source, self.evidence / source.name)
         self.record("continuity-journey-passed", remote_runtime=self.original[1])
+
+    def exercise_history(self):
+        name = "finished-work"
+        self.control(self.sockets[0], "new-session", "-d", "-s", name,
+                     "-c", str(self.local / "home"), "/bin/sh")
+        self.keys("r")
+        self.wait("temporary session observed", lambda:
+                  name in self.screen() and self.inventory_settled())
+        self.select_session(name)
+        self.keys("x")
+        self.wait("end confirmation", lambda:
+                  "End session" in self.screen() and "Cancel" in self.screen())
+        self.keys("Tab", "Enter")
+        self.wait("temporary session ended", lambda: name not in self.identities()[0])
+        self.wait("end result rendered", lambda:
+                  f"Ended {name} on" in self.screen() and "Cancel" not in self.screen())
+        self.wait("inventory settled after end", self.inventory_settled)
+        self.clear_filter()
+        self.wait("history collapsed by default", lambda:
+                  any("Session history" in row for row in self.sidebar())
+                  and not any(name in row for row in self.sidebar()))
+        require(any(work["name"] == name for work in self.continuity()["work"]),
+                "hiding history deleted the observation")
+        self.wait("collapsed history inventory settled", self.inventory_settled)
+        footer = self.screen().splitlines()[-1].lower()
+        require("end session" not in footer and "enter/tab open" not in footer,
+                "hidden selection advertised live-session actions")
+        self.snapshot("history-collapsed")
+        self.click_sidebar("Session history")
+        self.wait("history expanded by click", lambda: any(name in row for row in self.sidebar()))
+        self.snapshot("history-expanded")
+        self.click_sidebar("Session history")
+        self.wait("history collapsed by click", lambda: not any(name in row for row in self.sidebar()))
+        self.find(name)
+        self.wait("search exposes history", lambda: any(name in row for row in self.sidebar()))
+        self.keys("End")
+        self.wait("historical session selected", lambda:
+                  any("❯" in line and name in line for line in self.screen().splitlines()))
+        require("end session" not in self.screen().lower(),
+                "historical row offered a live-session action")
+        self.keys("Enter")
+        self.wait("historical session opens details", lambda:
+                  "Recovery fidelity: observation only" in self.screen() and name in self.screen())
+        self.snapshot("history-details")
+        self.keys("Escape")
+        self.wait("history details closed", lambda: "Recovery fidelity:" not in self.screen())
+        self.clear_filter()
+        self.wait("search did not persist history expansion", lambda:
+                  not any(name in row for row in self.sidebar()))
+        self.quit()
+        self.launch(["--local"], expected=("beta",))
+        self.wait("history remains collapsed after restart", lambda:
+                  any("Session history" in row for row in self.sidebar())
+                  and not any(name in row for row in self.sidebar()))
+        self.snapshot("history-restart")
+        require(self.identities() == self.original, "history actions changed live fixture sessions")
+        self.quit()
+        self.record("history-journey-passed")
 
     def exercise_recovery(self):
         self.select_session("beta")
@@ -334,7 +397,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--evidence", type=Path, required=True)
-    parser.add_argument("--feature", choices=("continuity", "recovery"), default="continuity")
+    parser.add_argument("--feature", choices=("continuity", "recovery", "history"), default="continuity")
     args = parser.parse_args()
     binary, evidence = args.binary.resolve(), args.evidence.resolve()
     require(binary.is_file(), "build Delux before running this journey")
@@ -353,9 +416,12 @@ def main():
     try:
         journey = Journey(binary, evidence, root)
         journey.seed()
-        if args.feature == "recovery":
+        if args.feature in ("recovery", "history"):
             journey.launch(["--local"], expected=("beta",))
-            journey.exercise_recovery()
+            if args.feature == "recovery":
+                journey.exercise_recovery()
+            else:
+                journey.exercise_history()
         else:
             journey.launch()
             journey.exercise()
