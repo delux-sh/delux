@@ -239,7 +239,7 @@ struct DashboardView: View {
             if let error = model.nearby.error {
                 Text(error).foregroundStyle(.secondary)
             } else if model.nearbyCandidates.isEmpty {
-                Text("Looking for nearby SSH computers…")
+                Text("No new computers found nearby yet.")
                     .foregroundStyle(.secondary)
             }
             ForEach(model.nearbyCandidates) { candidate in
@@ -265,7 +265,11 @@ struct DashboardView: View {
         } header: {
             Text("Nearby computers")
         } footer: {
-            Text("Choose a computer to sign in. Remote Login or an SSH server must be enabled. You will verify its SSH fingerprint before Delux sends credentials.")
+            if model.nearbyCandidates.isEmpty {
+                Text("On a Mac, turn on Remote Login in System Settings → General → Sharing. Use the same Wi-Fi and allow Delux's Local Network access in iPhone Settings. For VPNs or other networks, enter the address manually.")
+            } else {
+                Text("Choose a computer to sign in. You will verify its host key fingerprint before Delux sends credentials.")
+            }
         }
     }
 
@@ -500,14 +504,14 @@ private struct ComputerSection: View {
         HStack(alignment: .firstTextBaseline, spacing: Spacing.sm) {
             VStack(alignment: .leading, spacing: Spacing.xs) {
                 Text(computer.name)
-                    .font(.subheadline)
-                    .fontWeight(.regular)
+                    .font(.headline)
                     .textCase(nil)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.primary)
                 let address = state.connectedAddress ?? SSHAddress(hostname: computer.hostname, port: computer.port)
                 Text("\(computer.username)@\(address.hostname):\(String(address.port))\(address == computer.lanAddress ? " · LAN" : "")")
                     .font(.caption.monospaced())
                     .textCase(nil)
+                    .foregroundStyle(.secondary)
             }
             Spacer()
             statusCaption
@@ -607,7 +611,10 @@ private struct ComputerSection: View {
                 title: "Host key changed — connection blocked",
                 detail: "The key this computer presented is not the one you trusted. Someone may be intercepting the connection. If the server was reinstalled, forget the stored key in Edit Computer and verify the new fingerprint out of band.\nTrusted: \(expected)\nReceived: \(received)",
                 tint: .red
-            )
+            ) {
+                Button("Edit Computer", action: onEdit)
+                    .buttonStyle(.bordered)
+            }
             .accessibilityIdentifier(AccessibilityID.computerStatus(computer.id))
         }
         }

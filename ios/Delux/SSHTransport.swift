@@ -562,7 +562,10 @@ private final class SSHConnection: @unchecked Sendable {
                     authentication.fail(error)
                     channel.close(promise: nil)
                 }
-            case .failure(let error): authentication.fail(error)
+            case .failure(let error):
+                authentication.fail(SSHTransportError.message(
+                    "Could not reach \(self.address.hostname):\(self.address.port). Check the address, Wi-Fi or VPN, and that SSH (Remote Login on a Mac) is enabled.\n\(error.localizedDescription)"
+                ))
             }
         }
     }

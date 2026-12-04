@@ -23,8 +23,10 @@ struct TerminalScreen: View {
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 0) {
                     Text(controller.route.sessionName)
-                        .font(.headline.monospaced())
+                        .font(.subheadline.monospaced())
                         .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .truncationMode(.middle)
                     HStack(spacing: Spacing.xs) {
                         Circle()
                             .fill(statusColor)
@@ -40,12 +42,15 @@ struct TerminalScreen: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 Menu {
-                    ForEach(AttachmentSelection.Source.allCases, id: \.self) { source in
-                        Button(source.rawValue) {
-                            keyboardShown = false
-                            controller.beginAttachment(source)
+                    Section("Upload to \(controller.computer.name)") {
+                        ForEach(AttachmentSelection.Source.allCases, id: \.self) { source in
+                            Button(source.rawValue) {
+                                keyboardShown = false
+                                controller.beginAttachment(source)
+                            }
                         }
                     }
+                    Text("Up to 100 MiB. Inserts a path without sending.")
                 } label: {
                     Label("Attach", systemImage: "paperclip")
                 }
@@ -111,6 +116,7 @@ struct TerminalScreen: View {
             HStack(alignment: .top, spacing: Spacing.md) {
                 Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
                 Text(message).font(.caption)
+                    .textSelection(.enabled)
                 Spacer(minLength: 0)
                 Button("Dismiss") { controller.cancelAttachment() }
             }
@@ -126,6 +132,7 @@ struct TerminalScreen: View {
                 Text(title).font(.subheadline).lineLimit(1)
                 if let progress {
                     ProgressView(value: progress)
+                        .accessibilityLabel("Uploading \(title)")
                 } else {
                     ProgressView().controlSize(.small)
                 }

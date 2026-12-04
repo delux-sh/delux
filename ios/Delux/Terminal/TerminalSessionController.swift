@@ -119,9 +119,9 @@ final class TerminalSessionController {
         attachmentState = .failed(error.localizedDescription)
     }
 
-    func attachmentInsertionFailed(_ error: Error) {
+    func attachmentInsertionFailed(_ error: Error, attachment: UploadedAttachment) {
         guard attachmentState == .idle else { return }
-        attachmentState = .failed("The file was uploaded, but path insertion could not be confirmed. Check the terminal before trying again. " + error.localizedDescription)
+        attachmentState = .failed("The file was uploaded, but path insertion could not be confirmed. Check the terminal before trying again.\nRemote file: \(attachment.remotePath)\n" + error.localizedDescription)
     }
 
     func prepareAttachment(
@@ -155,7 +155,7 @@ final class TerminalSessionController {
                         self.attachmentState = .idle
                         try await transport.send(data)
                     } catch {
-                        self.attachmentInsertionFailed(error)
+                        self.attachmentInsertionFailed(error, attachment: uploaded)
                     }
                 }
             } catch {
@@ -163,7 +163,13 @@ final class TerminalSessionController {
                 guard let self, self.acceptsAttachment(selection), !Task.isCancelled else { return }
                 self.stagedAttachment = nil
                 self.attachmentTask = nil
-                self.attachmentState = .failed("The attachment was not inserted. A file may remain on the computer. " + error.localizedDescription)
+                let message: String
+                if case .preparing = self.attachmentState {
+                    message = "The attachment was not uploaded. "
+                } else {
+                    message = "The attachment was not inserted. A file may remain on the computer. "
+                }
+                self.attachmentState = .failed(message + error.localizedDescription)
             }
         }
     }

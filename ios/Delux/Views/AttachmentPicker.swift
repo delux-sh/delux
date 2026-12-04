@@ -46,7 +46,7 @@ private struct PhotoAttachmentPicker: View {
             Button("Cancel", role: .cancel) { controller.cancelAttachment(selection) }
         }
         .photosPicker(isPresented: $presented, selection: $item, matching: .images,
-                      preferredItemEncoding: .current)
+                      preferredItemEncoding: .compatible)
         .onAppear { presented = true }
         .onChange(of: item) { _, item in
             guard let item else { return }

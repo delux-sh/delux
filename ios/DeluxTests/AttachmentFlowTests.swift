@@ -67,19 +67,21 @@ final class AttachmentFlowTests: XCTestCase {
     }
 
     @MainActor
-    func testUncertainInsertionWarningSurvivesConnectionInvalidationInEitherOrder() {
+    func testUncertainInsertionWarningSurvivesConnectionInvalidationInEitherOrder() throws {
         let selected = selection()
+        let attachment = try uploaded()
         for disconnectFirst in [false, true] {
             let controller = TerminalSessionController(computer: selected.computer, route: selected.route)
             if disconnectFirst { controller.suspend() }
             controller.attachmentInsertionFailed(NSError(
                 domain: "AttachmentWrite", code: 1,
                 userInfo: [NSLocalizedDescriptionKey: "Connection lost during paste"]
-            ))
+            ), attachment: attachment)
             guard case .failed(let message) = controller.attachmentState else {
                 return XCTFail("An uncertain paste needs an actionable warning")
             }
             XCTAssertTrue(message.contains("Connection lost during paste"))
+            XCTAssertTrue(message.contains(attachment.remotePath))
             let warning = controller.attachmentState
             if !disconnectFirst { controller.suspend() }
             XCTAssertEqual(controller.attachmentState, warning)

@@ -55,11 +55,10 @@ struct ComputerFormView: View {
                             .accessibilityIdentifier(AccessibilityID.formError)
                     }
                 }
-                if isNew { nearbySection }
                 computerSection
                 authenticationSection
-                lanSection
-                if !isNew { nearbySection }
+                if !isNew { lanSection }
+                if !isNew || !model.nearby.computers.isEmpty { nearbySection }
                 if let original {
                     hostKeySection(original)
                     Section {

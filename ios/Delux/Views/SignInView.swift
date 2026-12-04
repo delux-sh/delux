@@ -31,11 +31,13 @@ struct SignInView: View {
                     SecureField("Password", text: $password)
                         .textContentType(.password)
                         .accessibilityIdentifier(AccessibilityID.signInPassword)
+                        .submitLabel(.go)
+                        .onSubmit { if canSubmit { submit() } }
                 } footer: {
                     if prompt.computer.authentication == .key {
                         Text("Sign In explicitly switches this connection to password authentication. Your saved SSH key is kept. Cancel leaves the connection unchanged.")
                     } else {
-                        Text("Use your account on this computer. The password is saved in this iPhone's Keychain. Delux verifies the SSH host key before sending credentials.")
+                        Text("Use the account name and password from this computer. On a Mac, run whoami in Terminal to find the account name. The password stays in this iPhone's Keychain; Delux verifies the host key before sending it.")
                     }
                 }
                 if let error {
@@ -46,8 +48,6 @@ struct SignInView: View {
                     }
                 }
                 Section {
-                    Button("Sign In and Connect", action: submit)
-                        .accessibilityIdentifier(AccessibilityID.signInConnect)
                     Button("Advanced Settings") {
                         var computer = prompt.computer
                         computer.username = username
@@ -67,8 +67,17 @@ struct SignInView: View {
                     }
                     .accessibilityIdentifier(AccessibilityID.signInCancel)
                 }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Connect", action: submit)
+                        .disabled(!canSubmit)
+                        .accessibilityIdentifier(AccessibilityID.signInConnect)
+                }
             }
         }
+    }
+
+    private var canSubmit: Bool {
+        !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.isEmpty
     }
 
     private func submit() {
