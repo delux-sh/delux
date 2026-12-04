@@ -27,6 +27,7 @@ mod input;
 mod layout;
 mod reporting_setup;
 mod runtime;
+mod shell;
 mod workspaces;
 
 pub use runtime::run_picker;
@@ -36,6 +37,7 @@ mod tests;
 
 use attention::View;
 use confirmation::EndConfirmation;
+use shell::ShellTerminal;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// A selection must rest this long before its preview is fetched.
@@ -221,7 +223,7 @@ struct ActiveTerminal {
     started: Instant,
     terminal: EmbeddedTerminal,
     // Fields drop in declaration order: release the master only after the client.
-    _attachment: crate::ssh_mux::AttachmentGuard,
+    attachment: crate::ssh_mux::AttachmentGuard,
 }
 
 impl ActiveTerminal {
@@ -460,6 +462,14 @@ struct Picker {
     preview_target: Option<(PreviewKey, Instant)>,
     preview_visible: bool,
     active: Option<ActiveTerminal>,
+    shell: Option<ShellTerminal>,
+    parked_shells: Vec<ShellTerminal>,
+    shell_focused: bool,
+    shell_visible: bool,
+    shell_area: Rect,
+    shell_action_area: Rect,
+    shell_close_area: Rect,
+    shell_error: Option<String>,
     terminal_focused: bool,
     terminal_visible: bool,
     terminal_area: Rect,
@@ -538,6 +548,14 @@ impl Picker {
             preview_target: None,
             preview_visible: false,
             active: None,
+            shell: None,
+            parked_shells: Vec::new(),
+            shell_focused: false,
+            shell_visible: false,
+            shell_area: Rect::default(),
+            shell_action_area: Rect::default(),
+            shell_close_area: Rect::default(),
+            shell_error: None,
             terminal_focused: false,
             terminal_visible: false,
             terminal_area: Rect::default(),
@@ -784,13 +802,14 @@ impl Picker {
                     return None;
                 };
                 if self.pending.remove(&inventory.worker.key)
-                    && let Some(entry) = self.entries.iter_mut().find(|entry| {
+                    && let Some(index) = self.entries.iter().position(|entry| {
                         entry.worker.key == inventory.worker.key
                             && entry.worker.destination == inventory.worker.destination
                     })
                 {
-                    self.status_errors.remove(&entry.worker.key);
-                    entry.update_inventory(inventory, self.reorder_on_scan);
+                    self.reconcile_shells(&inventory);
+                    self.status_errors.remove(&inventory.worker.key);
+                    self.entries[index].update_inventory(inventory, self.reorder_on_scan);
                 }
                 if self.reorder_on_scan {
                     self.entries.sort_by_key(Entry::rank);
@@ -986,6 +1005,7 @@ impl Picker {
                 self.ending = None;
                 match result {
                     Ok(()) => {
+                        self.close_session_shell(&worker, &session);
                         if self
                             .active
                             .as_ref()
@@ -994,6 +1014,7 @@ impl Picker {
                             // Drop only this client; tmux may otherwise switch it
                             // to a surviving session when detach-on-destroy is off.
                             self.active = None;
+                            self.sync_shell();
                             self.terminal_focused = false;
                             self.terminal_visible = false;
                             self.terminal_error = None;
@@ -1032,6 +1053,7 @@ impl Picker {
             }
             Message::Attached(result) => {
                 self.active = None;
+                self.sync_shell();
                 self.terminal_focused = false;
                 self.terminal_visible = false;
                 self.terminal_error = None;
@@ -1061,6 +1083,7 @@ impl Picker {
                     self.notice = "Computer configuration changed; rescanning.".into();
                     return Some(self.rescan(false));
                 }
+                self.reconcile_shells(&inventory);
                 let name = display(&inventory.worker.name, 80);
                 let session = (inventory.status == Status::Ready)
                     .then(|| most_recent(&inventory.sessions).cloned())
@@ -1517,6 +1540,7 @@ impl Picker {
         let entry = &self.entries[row.entry];
         let worker = entry.worker.clone();
         if let Some(session) = self.session(row).cloned() {
+            self.shell_focused = false;
             if self
                 .active
                 .as_ref()
@@ -1546,6 +1570,7 @@ impl Picker {
                     .as_ref()
                     .is_some_and(|active| active.matches(&worker, None))
                 {
+                    self.shell_focused = false;
                     self.terminal_focused = true;
                     return None;
                 }

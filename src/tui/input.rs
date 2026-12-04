@@ -32,6 +32,15 @@ impl Picker {
         if self.creation.is_some() {
             return self.creation_key(key);
         }
+        if key.code == KeyCode::F(4)
+            && key.modifiers.is_empty()
+            && self.input.is_none()
+            && self.add_input.is_none()
+            && !self.filtering
+        {
+            self.open_shell();
+            return None;
+        }
         if key.code == KeyCode::BackTab
             || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
         {
@@ -43,8 +52,19 @@ impl Picker {
             return None;
         }
         if self.terminal_focused {
+            if key.modifiers == KeyModifiers::SHIFT
+                && matches!(key.code, KeyCode::Left | KeyCode::Right)
+                && self.has_session_shell()
+                && self.input.is_none()
+                && self.add_input.is_none()
+                && !self.filtering
+            {
+                self.shell_focused = key.code == KeyCode::Right;
+                return None;
+            }
             if key.code == KeyCode::Char('c')
                 && key.modifiers.contains(KeyModifiers::CONTROL)
+                && !self.shell_focused
                 && self
                     .active
                     .as_ref()
@@ -52,15 +72,15 @@ impl Picker {
             {
                 return self.finish_terminal(Ok(exit_codes::INTERRUPTED));
             }
-            if self.terminal_visible
-                && let Some(active) = &mut self.active
-                && let Err(error) = active.terminal.send_key(key)
+            if self.input_terminal_visible()
+                && let Some(terminal) = self.input_terminal()
+                && let Err(error) = terminal.send_key(key)
             {
                 if error.kind() == io::ErrorKind::WouldBlock {
                     self.notice = format!("Input not sent: {}", display(&error.to_string(), 200));
                     return None;
                 }
-                return self.finish_terminal(Err(error.to_string()));
+                return self.finish_input_terminal(error.to_string());
             }
             return None;
         }
@@ -152,6 +172,7 @@ impl Picker {
                 {
                     return self.activate();
                 } else if self.active.is_some() {
+                    self.shell_focused = false;
                     self.terminal_focused = true;
                 }
             }
@@ -328,6 +349,22 @@ impl Picker {
         }
     }
 
+    fn start_closing_shell(&mut self) {
+        if self.ending_pending.is_some() || self.creation_pending.is_some() {
+            self.notice = "Waiting for the previous session request to settle…".into();
+            return;
+        }
+        if self.has_session_shell()
+            && let Some(shell) = &self.shell
+        {
+            self.ending = Some(EndConfirmation::shell(
+                shell.worker.clone(),
+                shell.session.clone(),
+            ));
+            self.notice.clear();
+        }
+    }
+
     fn start_ending(&mut self) {
         if self.ending_pending.is_some() || self.creation_pending.is_some() {
             self.notice = "Waiting for the previous session request to settle…".into();
@@ -357,6 +394,12 @@ impl Picker {
                 None
             }
             ConfirmationAction::End => {
+                if self.ending.as_ref()?.shell_only {
+                    let confirmation = self.ending.take()?;
+                    self.close_session_shell(&confirmation.worker, &confirmation.session);
+                    self.terminal_focused = self.active.is_some();
+                    return None;
+                }
                 let confirmation = self.ending.as_mut()?;
                 if self.scanning {
                     confirmation.error =
@@ -386,6 +429,11 @@ impl Picker {
     }
 
     pub(super) fn terminal_mouse_event(&self, mut event: MouseEvent) -> Option<MouseEvent> {
+        let area = if self.shell_focused {
+            self.shell_area
+        } else {
+            self.terminal_area
+        };
         if !matches!(
             event.kind,
             MouseEventKind::ScrollUp
@@ -393,21 +441,18 @@ impl Picker {
                 | MouseEventKind::ScrollLeft
                 | MouseEventKind::ScrollRight
         ) || !self.terminal_focused
-            || !self.terminal_visible
-            || self.active.is_none()
+            || !self.input_terminal_visible()
             || self.input.is_some()
             || self.creation.is_some()
             || self.ending.is_some()
             || self.add_input.is_some()
             || self.filtering
-            || !self
-                .terminal_area
-                .contains((event.column, event.row).into())
+            || !area.contains((event.column, event.row).into())
         {
             return None;
         }
-        event.column -= self.terminal_area.x;
-        event.row -= self.terminal_area.y;
+        event.column -= area.x;
+        event.row -= area.y;
         Some(event)
     }
 
@@ -420,6 +465,33 @@ impl Picker {
         if let Some(setup) = &mut self.reporting_setup {
             setup.mouse(event);
             return None;
+        }
+        if event.kind == MouseEventKind::Down(MouseButton::Left)
+            && self.input.is_none()
+            && self.creation.is_none()
+            && self.ending.is_none()
+            && self.add_input.is_none()
+            && !self.filtering
+        {
+            let position = (event.column, event.row).into();
+            if self.shell_visible && self.shell_close_area.contains(position) {
+                self.start_closing_shell();
+                return None;
+            }
+            if self.shell_action_area.contains(position) {
+                self.open_shell();
+                return None;
+            }
+            if self.shell_visible && self.shell_area.contains(position) {
+                self.shell_focused = true;
+                self.terminal_focused = true;
+                return None;
+            }
+            if self.terminal_visible && self.terminal_area.contains(position) {
+                self.shell_focused = false;
+                self.terminal_focused = true;
+                return None;
+            }
         }
         if event.kind == MouseEventKind::Down(MouseButton::Left)
             && self.input.is_none()
@@ -467,19 +539,21 @@ impl Picker {
             }
         }
         if let Some(event) = self.terminal_mouse_event(event) {
-            let active = self.active.as_mut()?;
-            match active.terminal.scroll(event) {
+            let shell = self.shell_focused;
+            match self.input_terminal()?.scroll(event) {
                 Ok(true) => {}
                 Ok(false) => {
                     self.notice.clear();
-                    self.notice.push_str(
-                        "Scroll: tmux prefix+[ for copy mode, or set -g mouse on on that computer.",
-                    );
+                    self.notice.push_str(if shell {
+                        "This shell does not accept mouse-wheel input."
+                    } else {
+                        "Scroll: tmux prefix+[ for copy mode, or set -g mouse on on that computer."
+                    });
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     self.notice = format!("Scroll not sent: {}", display(&error.to_string(), 200));
                 }
-                Err(error) => return self.finish_terminal(Err(error.to_string())),
+                Err(error) => return self.finish_input_terminal(error.to_string()),
             }
         } else if !self.terminal_focused
             && self.input.is_none()
@@ -556,15 +630,15 @@ impl Picker {
             return None;
         }
         if self.terminal_focused {
-            if self.terminal_visible
-                && let Some(active) = &mut self.active
-                && let Err(error) = active.terminal.paste(text)
+            if self.input_terminal_visible()
+                && let Some(terminal) = self.input_terminal()
+                && let Err(error) = terminal.paste(text)
             {
                 if error.kind() == io::ErrorKind::WouldBlock {
                     self.notice = format!("Paste not sent: {}", display(&error.to_string(), 200));
                     return None;
                 }
-                return self.finish_terminal(Err(error.to_string()));
+                return self.finish_input_terminal(error.to_string());
             }
         } else if let Some(input) = &mut self.input {
             input.stop_lookup();
