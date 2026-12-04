@@ -1,5 +1,15 @@
 # Verification record
 
+## CLI 0.4.2 release preparation (December 4, 2026)
+
+The patch release includes the `vt100` emoji crash fix from PR #28 and the reporter and reporting-setup changes from PR #29. `cargo clippy --all-targets --locked -- -D warnings` passed after updating the package and lockfile to 0.4.2.
+
+Nonpublishing [Release run 47262743392](https://github.com/delux-sh/delux/actions/runs/47262743392), at `045b49f`, passed macOS/Linux CI, the minimum Rust check, archive generation, and all four native package gates: macOS Apple Silicon and Intel, and Linux ARM64 and x86_64. Each package job installed the generated formula with dependencies, ran `brew test` and `brew audit --strict`, and exercised the installed CLI/picker in isolation. Publication was skipped as intended. Downloaded artifacts passed all four SHA-256 checks. Each archive contained the binary, README, and project, dependency, Rust, and musl notices; the dependency notices list `vt100` 0.18.1 under MIT. Staged release notes matched `docs/releases/0.4.2.md`.
+
+The packaged macOS Apple Silicon binary from that run reported `delux 0.4.2 (045b49f89)`. In a private tmux server, it attached to a shell, received an emoji in the bottom-right cell through tmux, redrew the old right margin, kept the shell working, and quit with status 0. A build of main from before PR #28 panicked at `vt100-0.18.1/src/screen.rs:985:18` with exit status 101 under the same steps. The `verify-delux` inventory, terminal, and pins journeys also passed against a local 0.4.2 debug build.
+
+No installed user binary, active configuration, or real tmux or OMP session was modified.
+
 ## iPhone reporter coverage and card usability (December 4, 2026)
 
 Cards put actions before a short terminal excerpt, with full captured output available separately. Coverage distinguishes a fresh authenticated reporter from an installed file or an unverified session. Explicit idle activity is required for an Idle label; legacy reporters remain activity-unknown. Optional computer naming is labeled consistently.
