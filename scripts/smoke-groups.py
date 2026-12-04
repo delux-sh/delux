@@ -257,16 +257,34 @@ class Journey:
     def unified_sections(self, attention=False):
         rows = self.sidebar()
         labels = (["Needs input", "Pinned sessions"] if attention else []) + [
-            "Groups", "Create new group", "Computers"]
+            "Groups", "+ New group…", "Computers"]
         positions = [next((i for i, row in enumerate(rows) if row.startswith(label)), -1)
                      for label in labels]
         return all(index >= 0 for index in positions) and positions == sorted(set(positions))
+
+    def trailing_actions(self):
+        rows = self.sidebar()
+        computers = next((i for i, row in enumerate(rows) if row == "Computers"), -1)
+        new_group = next((i for i, row in enumerate(rows) if row == "+ New group…"), -1)
+        if computers < 0 or new_group < 0:
+            return False
+        groups = self.catalog().get("groups", [])
+        if groups:
+            if not all(any(group["name"] in row for row in rows[:new_group]) for group in groups):
+                return False
+        elif new_group == 0 or rows[new_group - 1] != "Groups":
+            return False
+        actions = [i for i in range(computers + 1, len(rows)) if rows[i] == "+ New session…"]
+        return (len(actions) == 2 and not any(rows[new_group + 1:computers])
+                and all(any(name in rows[i - 1] for name in ("alpha", "beta", "gamma"))
+                        for i in actions))
 
     def exercise_groups(self):
         original_preferences = self.state_path.read_bytes() if self.state_path.exists() else None
         self.wait("groups and computers share Browse", self.unified_sections)
         self.wait("each ready computer offers session creation", lambda:
-                  sum("Create session" in row for row in self.sidebar()) == 2)
+                  sum("+ New session…" in row for row in self.sidebar()) == 2)
+        self.wait("creation actions follow live items", self.trailing_actions)
         self.keys("Home", "Enter")
         self.wait("create group row opens name input", lambda:
                   "Create group" in self.screen() and "Name:" in self.screen())
@@ -298,6 +316,7 @@ class Journey:
         self.wait("groups above all computers", self.unified_sections)
         self.wait("grouped sessions also appear under computers", lambda:
                   sum("alpha" in row for row in self.sidebar()) == 4)
+        self.wait("new group follows every group and child", self.trailing_actions)
         self.snapshot("cross-computer-groups")
         self.keys("Home", "Enter")
         self.wait("collapse preference saved", lambda: multiples in self.catalog()["collapsed"])
@@ -395,7 +414,7 @@ class Journey:
         self.snapshot("deleted-group")
         self.select_session("gamma")
         self.clear_filter()
-        self.click_sidebar("Create session", occurrence=1)
+        self.click_sidebar("+ New session…", occurrence=1)
         self.wait("computer action opens form directly", lambda:
                   "Directory" in self.screen() and "Start" in self.screen()
                   and "Ungrouped" in self.screen())

@@ -26,6 +26,7 @@ mod confirmation;
 mod continuity;
 mod drawing;
 mod groups;
+mod help;
 mod input;
 mod layout;
 mod reporting_setup;
@@ -468,6 +469,7 @@ struct Picker {
     reporting_setup: Option<reporting_setup::Setup>,
     workspace_ui: workspaces::WorkspaceUi,
     continuity: continuity::ContinuityUi,
+    help: Option<help::Help>,
     filtering: bool,
     input: Option<UserInput>,
     creation: Option<SessionForm>,
@@ -499,6 +501,7 @@ struct Picker {
     preview_visible: bool,
     active: Option<ActiveTerminal>,
     terminal_focused: bool,
+    terminal_expanded: bool,
     terminal_visible: bool,
     terminal_area: Rect,
     terminal_error: Option<String>,
@@ -555,6 +558,7 @@ impl Picker {
             reporting_setup: None,
             workspace_ui: workspaces::WorkspaceUi::default(),
             continuity: continuity::ContinuityUi::default(),
+            help: None,
             filtering: false,
             input: None,
             creation: None,
@@ -586,6 +590,7 @@ impl Picker {
             preview_visible: false,
             active: None,
             terminal_focused: false,
+            terminal_expanded: false,
             terminal_visible: false,
             terminal_area: Rect::default(),
             terminal_error: None,
@@ -1154,6 +1159,7 @@ impl Picker {
                             // to a surviving session when detach-on-destroy is off.
                             self.active = None;
                             self.terminal_focused = false;
+                            self.terminal_expanded = false;
                             self.terminal_visible = false;
                             self.terminal_error = None;
                         }
@@ -1192,6 +1198,7 @@ impl Picker {
             Message::Attached(result) => {
                 self.active = None;
                 self.terminal_focused = false;
+                self.terminal_expanded = false;
                 self.terminal_visible = false;
                 self.terminal_error = None;
                 self.previews.clear();
@@ -1798,11 +1805,11 @@ impl Picker {
                     RowKind::ComputerHeading
                 };
                 self.rows.push(Row::new(kind, i, 0));
+                self.rows
+                    .extend(visible.map(|j| Row::new(RowKind::Session, i, j)));
                 if query.is_empty() && entry.status() == Status::Ready {
                     self.rows.push(Row::new(RowKind::CreateSession, i, 0));
                 }
-                self.rows
-                    .extend(visible.map(|j| Row::new(RowKind::Session, i, j)));
                 if cached_count == 0 {
                     continue;
                 }

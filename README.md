@@ -84,7 +84,10 @@ Press `s` in Attention to **Set up reporting**. Delux checks native support and 
 | `enter` | Open a session, sign in, create on an empty ready computer, or collapse/expand a group |
 | `tab` | Open the highlighted session, reusing its connection if already attached |
 | `shift-tab` | Return to the list without disconnecting |
+| `F1` | Open keyboard help from any view |
+| `?` | Open keyboard help from Browse or Attention |
 | `F2` | Settings, including experimental workspace recovery |
+| `F6` | Toggle a borderless, full-width view of the connected terminal |
 | `w` | Resume work, including when remote recording is off |
 | `i` | Computer or work details, with Keep, Complete, and Reopen |
 | `d` | Discovery, connection, and storage diagnostics |
@@ -95,7 +98,7 @@ Press `s` in Attention to **Set up reporting**. Delux checks native support and 
 | `e` | Expand or collapse errors in Attention |
 | `c` | Expand or collapse computer checks in Attention |
 | `s` | Inspect and set up reporting in Attention |
-| `n` | Create a session; the selected computer's Create session action opens the same flow |
+| `n` | Create a session; the selected computer's + New session… action opens the same form |
 | `x` | End the selected session, after confirmation |
 | `/` | Filter groups, computers, and sessions |
 | `f` | Pin a session |
@@ -105,23 +108,29 @@ Press `s` in Attention to **Set up reporting**. Delux checks native support and 
 | `r` | Rescan |
 | `q` | Quit |
 
-The **Browse** sidebar is one list, ordered **Needs input**, **Pinned sessions**, **Groups**, then **Computers** and **Other computers**. Groups includes a **Create new group…** action even before you have any groups. Computers lists all live sessions, including sessions that also appear in a group or as a pin. Unavailable computers remain accessible under Other computers for sign-in, host-key, missing-tool, and connection failures. Nonempty sections have one blank line between them. Status and pin indicators occupy separate columns. Filtering searches groups, computers, and sessions, including the inline queue. A selected session is remembered across a failed probe and restored if it returns.
+The **Browse** sidebar is one list, ordered **Needs input**, **Pinned sessions**, **Groups**, then **Computers** and **Other computers**. Groups ends with a **+ New group…** action, including when no groups exist. Computers lists all live sessions, including sessions that also appear in a group or as a pin. Unavailable computers remain accessible under Other computers for sign-in, host-key, missing-tool, and connection failures. Nonempty sections have one blank line between them. Status and pin indicators occupy separate columns. Filtering searches groups, computers, and sessions, including the inline queue. A selected session is remembered across a failed probe and restored if it returns.
 
 Computers already reported offline start in **Other computers**, before probing finishes. A successful probe moves them into **Computers** even if Tailscale still reports them offline.
 
 The machine running Delux appears under its operating-system hostname, with a trailing `.local` suffix omitted. Its CLI/configuration identifier remains `local`, so existing pins and mappings keep working. The plain-text `delux list` heading includes both, for example `laptop — local`; use `local` with `delux attach`.
 
-**Session groups.** Select **Create new group…** in Browse and press Enter to name an empty group. Press `m` on a session to assign it to a named group, such as Multiples or Parity. Press `space` on several sessions to mark them, then `m` to assign them together. Marking the same session in its group and computer rows selects it only once. The same group can contain sessions from different computers. In the group menu, choose a group and press Enter to assign it, or choose Ungrouped to remove the assignment. Press `n` in that menu to create a group. Choose a named group and press `r` to rename it, or `d` and then `y` to delete it. Deleting a group removes its assignments but never ends sessions.
+**Session groups.** Select **+ New group…** below the existing groups and press Enter to name an empty group. Press `m` on a session to assign it to a named group, such as Multiples or Parity. Press `space` on several sessions to mark them, then `m` to assign them together. Marking the same session in its group and computer rows selects it only once. The same group can contain sessions from different computers. In the group menu, choose a group and press Enter to assign it, or choose Ungrouped to remove the assignment. Press `n` in that menu to create a group. Choose a named group and press `r` to rename it, or `d` and then `y` to delete it. Deleting a group removes its assignments but never ends sessions.
 
 Groups appears above Computers in the same Browse list, with the computer beside every grouped session. Enter on a group heading collapses or expands its children without hiding their computer rows. Search matches group, computer, and session names; matching children remain visible during a search even if their group is collapsed. There is no layout switch. Grouping never moves sessions, attaches to a computer, or disconnects the active terminal. Previously observed work remains available in **Session history**. Explicitly pinned and grouped observations stay visible in those sections, but never impersonate live sessions.
 
 Group names, assignments, and collapsed headings are saved locally in `state.json.groups.json` beside the picker state file. Group-only changes do not rewrite the older preferences schema, and older released Delux versions ignore the sidecar. Catalogs from the earlier Groups preview retain their memberships and named-group collapse state; their layout preference no longer applies. Membership uses the stable computer key and exact session name, not the display name or temporary tmux ID. A recreated session with the same computer key and name inherits its group; a session renamed outside Delux needs reassignment. These preferences do not synchronize between Delux installations.
 
-Each ready computer has a **Create session…** action beneath its heading. Click it or press Enter to open the session form on that computer. Pressing `n` on a computer or session opens the same form. The optional **Group** field starts at **Ungrouped**. Only `n` on a group heading asks you to choose a computer first, then opens the form with that group selected. Delux assigns the new session only after creation succeeds. If saving the assignment fails, the session remains running and Delux reports the error.
+Each ready computer has a **+ New session…** action below its live sessions and before **Session history**. The action aligns with the session names. If the computer has no live sessions, the action sits beneath its heading. Click the action or press Enter to open the session form on that computer. Pressing `n` on a computer or session opens the same form. The optional **Group** field starts at **Ungrouped**. Only `n` on a group heading asks you to choose a computer first, then opens the form with that group selected. Delux assigns the new session only after creation succeeds. If saving the assignment fails, the session remains running and Delux reports the error.
 
 When the terminal has focus, the sidebar turns gray and typing goes to the session. Use `shift-tab` or click a Browse row to restore list focus. Clicking an ordinary row selects it; clicking the selected row while Browse has focus opens it, just like Enter or Tab. Creation actions and group/history disclosures work with one click. Selecting another row previews it without disconnecting the open terminal. Click a session preview to attach, or a connected terminal to type there again. Detach with your tmux prefix followed by `d` (usually Ctrl-B, then `d`). Detaching or quitting Delux leaves sessions running.
 
 The panel title distinguishes **Preview** (Enter to attach), **Connected** (Tab to interact), and **Active** (Shift-Tab for the list). Inactive borders and titles are muted; session output stays readable.
+
+Press `F6` to hide Delux's sidebar and borders while the terminal stays connected. Press `F6` again to restore the sidebar. The footer shows the shortcut. `shift-tab` also restores the sidebar and moves focus to Browse. Your terminal emulator controls text selection, clipboard handling, and how wrapped lines paste.
+
+Press `F1` to open the **Keyboard shortcuts** modal over the current screen. Help groups shortcuts by task and identifies the view you opened it from. Use the arrow keys, Page Up, Page Down, Home, End, or the mouse wheel to scroll inside the modal. Press `Esc` or `F1` to close help. Opening help preserves your session, terminal layout, and form input. Keys, pasted text, and mouse actions stay inside help until you close it.
+
+In Browse or Attention, `?` also opens help. In a terminal, filter, or text field, `?` remains ordinary input.
 
 Scroll with the pointer over the focused panel. Scrolling over an inactive preview or terminal shows a centered message in that panel: **Press Enter to attach** or **Press Tab to interact**. A keypress dismisses it; the message does not connect, change focus, or resize the terminal. For tmux scrollback, run `tmux set -g mouse on` on the session's computer, or use copy mode (usually Ctrl-B, then `[`). The list also supports wheel navigation.
 
