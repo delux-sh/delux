@@ -2,17 +2,19 @@
 
 ## Session continuity through discovery outages
 
-Known computers and work remain available, but cached-only observations never make a computer eligible for probing or a session live. Computer history is collapsed by default and opens by click or Enter; filtering reveals matching history temporarily. Cached entries offer Details or recovery review rather than live-session actions. Details expose identity, origin, observation age and recovery lineage; Resume separates explicit Keep/Complete/Reopen intent from process and agent status.
+Known computers and work remain available, but cached-only observations never make a computer eligible for probing or a session live. Computer history is collapsed by default and opens by click or Enter; filtering reveals matching history temporarily. Cached entries offer Details or guarded saved-work actions rather than live-session actions. Details expose identity, origin, observation age and recovery lineage; Resume separates explicit Keep/Complete/Reopen intent from process and agent status.
 
 Final focused verification passed:
 
 - Formatting, Clippy with warnings denied, and the native debug build.
-- 234 focused Rust picker and session-form tests covering direct creation, optional group assignment, exact cached selection identity, history visibility, cancellation, and recovery safeguards. Run serially because discovery fixtures change process-wide environment variables.
+- Focused Rust picker and session-form tests covering direct creation, optional group assignment, exact cached selection identity, history visibility, cancellation, recovery safeguards, state-specific Resume actions, and mouse selection/activation. Run serially because discovery fixtures change process-wide environment variables.
 - 13 Python recovery regressions covering read-only inspection, disabled and missing stores, exact identity, no shell-command replay, partial/interrupted restart intent, preserved lineage, OMP launch arguments and shell metacharacters.
 - Real isolated local/loopback-SSH picker journeys: outage while an existing terminal stays usable; cached work, names, pins, Groups and intent after relaunch; reconnect without replacing the runtime; Complete/Reopen; scope exclusions without SSH; confirmed local-only forgetting without changing sessions or membership.
 - Real shell stop/recreation with explicit confirmation, stable saved-work identity, previous-runtime lineage, attached-shell input, retained lineage after relaunch and recording remaining disabled.
 - Unified Groups, per-computer creation, pin/restart/unpin, CLI inventory, and terminal input/focus/detach journeys. Every final fixture reported successful cleanup.
 - Ending an owned live session leaves a collapsed history row rather than a stale session in the default list. Click expands and collapses history; search exposes matches temporarily; Enter opens Details. Restart preserves the observation without expanding history. A hidden selection offers navigation rather than open/end actions.
+- Resume uses the selected entry's capabilities for both hints and actions: existing-terminal focus, fresh attachment, explicit recheck, guarded recovery review, or Details. Observation-only and empty lists do not advertise saved-record stop/forget actions. Unavailable work opens Details and returns to Resume with Esc.
+- Actual mouse input selects and then opens ordinary rows, preserves the connected client while selecting another row, and restores Browse focus without immediately reattaching. The compact scrolled view routes same-named sessions to the correct computer. Details and Resume consume clicks instead of passing them to the covered list.
 
 Retention is explicitly bounded to 1024 work records and 256 computer identities within 8 MiB. There is no automatic pruning. Details offers confirmed, per-item Forget to free work-record capacity; that action does not remove retained computer identities.
 
@@ -25,6 +27,8 @@ python3 scripts/smoke-continuity.py "$PWD/target/debug/delux" \
   --evidence /tmp/delux-recovery-proof --feature recovery
 python3 scripts/smoke-continuity.py "$PWD/target/debug/delux" \
   --evidence /tmp/delux-history-proof --feature history
+python3 scripts/smoke-continuity.py "$PWD/target/debug/delux" \
+  --evidence /tmp/delux-mouse-proof --feature mouse
 ```
 
 Each evidence directory must be new. Fixtures use private HOME/XDG/tmux directories and a loopback SSH listener, never user sessions. The outage stops that listener and rejects new fixture SSH clients while retaining the established client. Tailscale backend states are covered by protocol tests, not by stopping the user's daemon. Physical reboot, separate-machine recovery and a fresh real-OMP conversation recovery were not exercised here.

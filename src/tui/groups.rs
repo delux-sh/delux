@@ -479,11 +479,10 @@ impl Picker {
                 (
                     display(&work.name, 160),
                     format!("{} · Cached observation", display(&work.host.name, 120)),
-                    if self.saved_work(work).is_some() {
-                        "Enter: review recovery · i: details"
-                    } else {
-                        "Not confirmed live. Enter: details."
-                    },
+                    self.cached_work_action(work).map_or(
+                        "Request pending; wait for completion.",
+                        super::continuity::PrimaryAction::hint,
+                    ),
                 )
             }
             RowKind::SessionHistory(count) => (
