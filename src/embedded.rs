@@ -1002,6 +1002,52 @@ mod tests {
     }
 
     #[test]
+    fn emoji_widened_at_right_margin_wraps_and_redraws() {
+        let _env = crate::test_support::env_read();
+        let emoji = "\u{2764}\u{fe0f}";
+        for alternate in ["", "\x1b[?1049h"] {
+            for (rows, scroll_region, cursor_row, emoji_row) in [
+                (3, "", 1, 1),
+                (3, "", 3, 2),
+                (1, "", 1, 0),
+                (4, "\x1b[2;3r", 3, 2),
+            ] {
+                let mut terminal = shell("sleep 30", rows, 4);
+                terminal.process_output(
+                    format!("{alternate}{scroll_region}\x1b[{cursor_row};4H\x1b[31m\u{2764}")
+                        .as_bytes(),
+                );
+                terminal.process_output("\u{fe0f}".as_bytes());
+                let screen = terminal.parser.screen();
+                let cell = screen.cell(emoji_row, 0).unwrap();
+                assert_eq!((cell.contents(), cell.is_wide()), (emoji, true));
+                assert_eq!(cell.fgcolor(), vt100::Color::Idx(1));
+                assert_eq!(screen.cursor_position(), (emoji_row, 2));
+                for margin in 1..=rows {
+                    terminal.process_output(format!("\x1b[{margin};4Hx").as_bytes());
+                }
+                let mut display = Terminal::new(TestBackend::new(4, rows)).unwrap();
+                display
+                    .draw(|frame| terminal.render(frame, frame.area(), true))
+                    .unwrap();
+                let buffer = display.backend().buffer();
+                assert_eq!(buffer[(0, emoji_row)].symbol(), emoji);
+                for margin in 0..rows {
+                    assert_eq!(buffer[(3, margin)].symbol(), "x");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn emoji_widened_in_one_column_terminal_is_dropped() {
+        let _env = crate::test_support::env_read();
+        let mut terminal = shell("sleep 30", 2, 1);
+        terminal.process_output("\u{2764}\u{fe0f}\x1b[Hx".as_bytes());
+        assert_eq!(terminal.contents(), "x");
+    }
+
+    #[test]
     fn synchronized_output_keeps_cells_and_cursor_until_frame_end() {
         let _env = crate::test_support::env_read();
         let mut terminal = shell("sleep 30", 3, 10);
