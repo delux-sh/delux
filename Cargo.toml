@@ -31,3 +31,8 @@ vt100 = { version = "0.18.1", default-features = false }
 codegen-units = 1
 lto = true
 strip = true
+
+# vt100 0.18.1 with a fix for emoji widened at the right margin, which could
+# leave a broken wide cell behind and panic on the next redraw.
+[patch.crates-io]
+vt100 = { path = "vendor/vt100" }
