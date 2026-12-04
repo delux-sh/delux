@@ -12,6 +12,15 @@ pub(super) fn chrome(area: Rect, status_lines: usize) -> [Rect; 4] {
     .areas(area)
 }
 
+pub(super) fn expanded_terminal(area: Rect, status_lines: usize) -> [Rect; 3] {
+    Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(status_lines.min(usize::from(area.height.saturating_sub(2))) as u16),
+        Constraint::Length(u16::from(area.height > 1)),
+    ])
+    .areas(area)
+}
+
 pub(super) struct Panes {
     pub(super) list: Rect,
     pub(super) preview: Option<Rect>,

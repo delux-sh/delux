@@ -38,6 +38,27 @@ impl Picker {
         if self.group_dialog.is_some() {
             return self.group_key(key);
         }
+        if key.code == KeyCode::F(6)
+            && key.modifiers.is_empty()
+            && self.input.is_none()
+            && self.add_input.is_none()
+            && !self.filtering
+            && self
+                .active
+                .as_ref()
+                .is_none_or(|active| active.session.is_some())
+        {
+            if key.kind == KeyEventKind::Repeat {
+                return None;
+            }
+            if self.shows_terminal() {
+                self.terminal_expanded = !self.terminal_expanded;
+                self.terminal_focused = true;
+            } else {
+                self.notice = "Focus a connected terminal before using F6.".into();
+            }
+            return None;
+        }
         if key.code == KeyCode::BackTab
             || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
         {
@@ -46,6 +67,7 @@ impl Picker {
                 self.notice.clear();
             }
             self.terminal_focused = false;
+            self.terminal_expanded = false;
             return None;
         }
         if self.terminal_focused {

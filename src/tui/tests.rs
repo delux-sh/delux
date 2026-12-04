@@ -16,6 +16,8 @@ use std::rc::Rc;
 mod continuity;
 #[path = "group_tests.rs"]
 mod groups;
+#[path = "terminal_view_tests.rs"]
+mod terminal_view;
 const NOW: i64 = 1_000_000;
 
 fn discovery(workers: Vec<Worker>, warning: String) -> crate::workers::DiscoveryReport {
@@ -2039,6 +2041,10 @@ fn sixty_column_focus_keeps_terminal_visible() {
 #[test]
 fn sixty_column_sign_in_keeps_its_hints_and_layouts() {
     let mut harness = sign_in_harness();
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE));
+    assert!(!harness.picker.terminal_expanded);
     let view = harness.rendered(60, 24);
     assert!(harness.picker.terminal_visible);
     let footer = view.lines().last().unwrap();

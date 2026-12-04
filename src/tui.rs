@@ -499,6 +499,7 @@ struct Picker {
     preview_visible: bool,
     active: Option<ActiveTerminal>,
     terminal_focused: bool,
+    terminal_expanded: bool,
     terminal_visible: bool,
     terminal_area: Rect,
     terminal_error: Option<String>,
@@ -586,6 +587,7 @@ impl Picker {
             preview_visible: false,
             active: None,
             terminal_focused: false,
+            terminal_expanded: false,
             terminal_visible: false,
             terminal_area: Rect::default(),
             terminal_error: None,
@@ -1154,6 +1156,7 @@ impl Picker {
                             // to a surviving session when detach-on-destroy is off.
                             self.active = None;
                             self.terminal_focused = false;
+                            self.terminal_expanded = false;
                             self.terminal_visible = false;
                             self.terminal_error = None;
                         }
@@ -1192,6 +1195,7 @@ impl Picker {
             Message::Attached(result) => {
                 self.active = None;
                 self.terminal_focused = false;
+                self.terminal_expanded = false;
                 self.terminal_visible = false;
                 self.terminal_error = None;
                 self.previews.clear();

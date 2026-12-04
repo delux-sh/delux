@@ -85,6 +85,7 @@ Press `s` in Attention to **Set up reporting**. Delux checks native support and 
 | `tab` | Open the highlighted session, reusing its connection if already attached |
 | `shift-tab` | Return to the list without disconnecting |
 | `F2` | Settings, including experimental workspace recovery |
+| `F6` | Toggle a borderless, full-width view of the connected terminal |
 | `w` | Resume work, including when remote recording is off |
 | `i` | Computer or work details, with Keep, Complete, and Reopen |
 | `d` | Discovery, connection, and storage diagnostics |
@@ -122,6 +123,8 @@ Each ready computer has a **Create session…** action beneath its heading. Clic
 When the terminal has focus, the sidebar turns gray and typing goes to the session. Use `shift-tab` or click inside Browse to restore list focus; click inside a connected terminal to type there again. Clicking a session preview attaches to that session, just like Enter or Tab, including right after launch. Clicking Browse only changes focus—it does not select or open another session. Browsing other rows previews them without disconnecting the open session. Detach with your tmux prefix followed by `d` (usually Ctrl-B, then `d`). Detaching or quitting Delux leaves sessions running.
 
 The panel title distinguishes **Preview** (Enter to attach), **Connected** (Tab to interact), and **Active** (Shift-Tab for the list). Inactive borders and titles are muted; session output stays readable.
+
+Press `F6` to hide Delux's sidebar and borders while the terminal stays connected. Press `F6` again to restore the sidebar. The footer shows the shortcut. `shift-tab` also restores the sidebar and moves focus to Browse. Your terminal emulator controls text selection, clipboard handling, and how wrapped lines paste.
 
 Scroll with the pointer over the focused panel. Scrolling over an inactive preview or terminal shows a centered message in that panel: **Press Enter to attach** or **Press Tab to interact**. A keypress dismisses it; the message does not connect, change focus, or resize the terminal. For tmux scrollback, run `tmux set -g mouse on` on the session's computer, or use copy mode (usually Ctrl-B, then `[`). The list also supports wheel navigation.
 

@@ -84,7 +84,11 @@ impl Picker {
             self.render_sign_in(frame, area);
             return;
         }
-        if self.active.is_some() && self.terminal_focused && area.height < 5 {
+        if self.active.is_some()
+            && self.terminal_focused
+            && !self.terminal_expanded
+            && area.height < 5
+        {
             self.preview_visible = false;
             self.list_height = 0;
             self.render_terminal(frame, area);
@@ -113,7 +117,7 @@ impl Picker {
                 tint.accent(),
             ));
         }
-        if self.filtering || !self.filter.is_empty() {
+        if !self.terminal_expanded && (self.filtering || !self.filter.is_empty()) {
             status_lines.push(Line::from(vec![
                 Span::styled("/", tint.accent()),
                 Span::raw(display(&self.filter, 200)),
@@ -132,7 +136,7 @@ impl Picker {
             status_lines.push(Line::styled(self.notice.clone(), theme::warning()));
         }
         let setup_line = (self.view == View::Attention).then_some(status_lines.len());
-        if self.view == View::Attention {
+        if self.view == View::Attention && !self.terminal_expanded {
             let coverage = self.coverage();
             status_lines.push(Line::styled(
                 "s Set up reporting · inspect computers and reporter files",
@@ -161,6 +165,15 @@ impl Picker {
                     theme::muted(),
                 ));
             }
+        }
+        if self.terminal_expanded {
+            self.preview_visible = false;
+            self.list_height = 0;
+            let [body, status, footer] = layout::expanded_terminal(area, status_lines.len());
+            self.render_terminal(frame, body);
+            frame.render_widget(Paragraph::new(status_lines), status);
+            frame.render_widget(Paragraph::new(self.footer_line(footer.width)), footer);
+            return;
         }
         let [header, body, status, footer] = layout::chrome(area, status_lines.len());
         let (sessions, computers, setup) = self.counts();
@@ -370,49 +383,49 @@ impl Picker {
         let Some(active) = &mut self.active else {
             return;
         };
-        let title = match &active.session {
-            Some(session) => format!(
-                " {} · {} / {} ",
-                if self.terminal_focused {
-                    "Active · Shift-Tab for list"
-                } else {
-                    "Connected · Tab to interact"
-                },
-                display(&active.worker.name, 80),
-                display(&session.name, 80),
-            ),
-            None => format!(
-                " {} · {} · sign in ",
-                display(&active.worker.name, 80),
-                display(
-                    active
-                        .worker
-                        .destination
-                        .as_deref()
-                        .and_then(|destination| destination.rsplit_once('@'))
-                        .map_or("SSH config", |(user, _)| user),
-                    64,
-                ),
-            ),
-        };
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(if self.terminal_focused {
-                self.tint.accent()
-            } else {
-                theme::muted()
-            })
-            .title(Line::styled(
-                title,
-                if self.terminal_focused {
-                    self.tint.heading()
-                } else {
-                    theme::muted()
-                },
-            ));
-        let content = if area.width < 3 || area.height < 3 {
+        let content = if self.terminal_expanded || area.width < 3 || area.height < 3 {
             area
         } else {
+            let title = match &active.session {
+                Some(session) => format!(
+                    " {} · {} / {} ",
+                    if self.terminal_focused {
+                        "Active · Shift-Tab for list"
+                    } else {
+                        "Connected · Tab to interact"
+                    },
+                    display(&active.worker.name, 80),
+                    display(&session.name, 80),
+                ),
+                None => format!(
+                    " {} · {} · sign in ",
+                    display(&active.worker.name, 80),
+                    display(
+                        active
+                            .worker
+                            .destination
+                            .as_deref()
+                            .and_then(|destination| destination.rsplit_once('@'))
+                            .map_or("SSH config", |(user, _)| user),
+                        64,
+                    ),
+                ),
+            };
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(if self.terminal_focused {
+                    self.tint.accent()
+                } else {
+                    theme::muted()
+                })
+                .title(Line::styled(
+                    title,
+                    if self.terminal_focused {
+                        self.tint.heading()
+                    } else {
+                        theme::muted()
+                    },
+                ));
             let content = block.inner(area);
             frame.render_widget(block, area);
             content
@@ -642,6 +655,19 @@ impl Picker {
             && self.creation.is_none()
             && self.add_input.is_none()
             && !self.filtering;
+        let terminal_view_hint = (self.terminal_focused
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.session.is_some()))
+        .then_some((
+            "f6",
+            if self.terminal_expanded {
+                "restore sidebar"
+            } else {
+                "full terminal"
+            },
+        ));
         let focus = (browsing && self.active.is_some()).then_some((
             "tab",
             if width < 80 {
@@ -686,8 +712,9 @@ impl Picker {
         } else {
             (&[][..], primary)
         };
-        for (key, description) in early_primary
+        for (key, description) in terminal_view_hint
             .iter()
+            .chain(early_primary.iter())
             .chain(setup_hint.iter())
             .chain(focus.iter())
             .chain(details_hint.iter())
