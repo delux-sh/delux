@@ -11,7 +11,8 @@ use unicode_width::UnicodeWidthStr;
 use crate::cancel::Cancel;
 use crate::display::display;
 use crate::exit_codes::{
-    INTERRUPTED, MISSING_TMUX, MISSING_TOOLS, PROBE_FAILED, SESSION_CHANGED, UNSUPPORTED_TMUX,
+    DIRECTORY_UNAVAILABLE, INTERRUPTED, MISSING_DIRECTORY, MISSING_TMUX, MISSING_TOOLS,
+    PROBE_FAILED, SESSION_CHANGED, UNSUPPORTED_TMUX,
 };
 use crate::options::{Options, parse_options, print_help};
 use crate::process::{CommandError, CommandResult, run_command};
@@ -58,6 +59,16 @@ pub struct Inventory {
     pub sessions: Vec<Session>,
     pub status: Status,
     pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateError {
+    MissingDirectory,
+    Failed {
+        status: Status,
+        detail: String,
+        uncertain: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,6 +256,21 @@ pub fn failure(code: i32, stderr: &str) -> (Status, String) {
             },
         );
     }
+    if matches!(code, MISSING_DIRECTORY | DIRECTORY_UNAVAILABLE) {
+        return (
+            Status::ProbeFailed,
+            if stderr.trim().is_empty() {
+                if code == MISSING_DIRECTORY {
+                    "The requested directory does not exist."
+                } else {
+                    "The requested directory is not accessible or could not be created."
+                }
+                .to_owned()
+            } else {
+                stderr.trim().to_owned()
+            },
+        );
+    }
     let fixed = match code {
         MISSING_TMUX => Some((
             Status::MissingTmux,
@@ -329,25 +355,42 @@ pub fn create_session(
     cancel: &Cancel,
     worker: &Worker,
     request: &NewSession,
-) -> Result<(Session, Vec<Session>), (Status, String)> {
-    let script = create_script(request).map_err(|error| (Status::ProbeFailed, error))?;
-    let uncertain = |(status, detail): (Status, String)| {
-        (
-            status,
-            format!(
-                "{}. Rescan before retrying: the session may have been created.",
-                detail.trim_end_matches('.')
-            ),
-        )
+) -> Result<(Session, Vec<Session>), CreateError> {
+    let script = create_script(request).map_err(|detail| CreateError::Failed {
+        status: Status::ProbeFailed,
+        detail,
+        uncertain: false,
+    })?;
+    let uncertain = |(status, detail): (Status, String)| CreateError::Failed {
+        status,
+        detail: format!(
+            "{}. Rescan before retrying: the session may have been created.",
+            detail.trim_end_matches('.')
+        ),
+        uncertain: true,
     };
     let result = run_computer_command(cancel, worker, &script, Duration::from_secs(12), false)
         .map_err(|error| uncertain((Status::ProbeFailed, error.to_string())))?;
     if result.code != 0 {
-        let error = failure(result.code, &result.stderr);
-        return Err(match result.code {
-            MISSING_TMUX | UNSUPPORTED_TMUX | MISSING_TOOLS => error,
-            _ => uncertain(error),
-        });
+        // Inventory repeats prerequisite checks after the creation acknowledgment.
+        // Only a failure before any output can prove that no session was created.
+        if result.stdout.is_empty() {
+            if result.code == MISSING_DIRECTORY {
+                return Err(CreateError::MissingDirectory);
+            }
+            if matches!(
+                result.code,
+                MISSING_TMUX | UNSUPPORTED_TMUX | MISSING_TOOLS | DIRECTORY_UNAVAILABLE
+            ) {
+                let (status, detail) = failure(result.code, &result.stderr);
+                return Err(CreateError::Failed {
+                    status,
+                    detail,
+                    uncertain: false,
+                });
+            }
+        }
+        return Err(uncertain(failure(result.code, &result.stderr)));
     }
     parse_created_session(&result.stdout).map_err(|error| uncertain((Status::ProbeFailed, error)))
 }
@@ -1314,6 +1357,8 @@ Host *
             (UNSUPPORTED_TMUX, Status::ProbeFailed),
             (MISSING_TOOLS, Status::MissingTools),
             (PROBE_FAILED, Status::ProbeFailed),
+            (MISSING_DIRECTORY, Status::ProbeFailed),
+            (DIRECTORY_UNAVAILABLE, Status::ProbeFailed),
         ] {
             assert_eq!(
                 failure(code, "Host key verification failed; permission denied").0,
@@ -1624,6 +1669,130 @@ exit "$DELUX_TEST_CODE"
         let cancel = Cancel::new();
         cancel.cancel();
         assert!(agent_status(&cancel, &worker).is_err());
+    }
+
+    #[test]
+    fn creation_remote_reports_preflight_and_uncertain_errors_without_retry() {
+        let _env = env_write();
+        let root = TempDir::new();
+        let ssh = root.path().join("ssh");
+        fs::write(
+            &ssh,
+            r#"#!/bin/sh
+for arg; do [ "$arg" != -O ] || exit 0; done
+printf x >> "$DELUX_TEST_CALLS"
+[ "$SSH_ASKPASS_REQUIRE" = never ] || exit 99
+if IFS= read -r input; then exit 99; fi
+printf '%s' "$DELUX_TEST_OUTPUT"
+printf '%s' "$DELUX_TEST_ERROR" >&2
+exit "$DELUX_TEST_CODE"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+        let calls = root.path().join("calls");
+        let _path = EnvVar::set("PATH", root.path());
+        let _calls = EnvVar::set("DELUX_TEST_CALLS", &calls);
+        let worker = Worker {
+            key: "remote:host".into(),
+            name: "host".into(),
+            destination: Some("user@host".into()),
+            online: Some(true),
+        };
+        let mut request = NewSession {
+            name: "created".into(),
+            directory: "/missing/nested".into(),
+            create_directory: false,
+            command: "exec sleep 120".into(),
+        };
+        let mut expected_calls = String::new();
+        for (code, stdout, stderr, expected_status, expected_uncertain) in [
+            (MISSING_DIRECTORY, "", "", Status::ProbeFailed, false),
+            (
+                DIRECTORY_UNAVAILABLE,
+                "",
+                "mkdir: Permission denied",
+                Status::ProbeFailed,
+                false,
+            ),
+            (MISSING_TMUX, "", "", Status::MissingTmux, false),
+            (
+                UNSUPPORTED_TMUX,
+                "",
+                "Upgrade tmux",
+                Status::ProbeFailed,
+                false,
+            ),
+            (MISSING_TOOLS, "", "", Status::MissingTools, false),
+            (1, "", "Permission denied", Status::AuthRequired, true),
+            (255, "", "Connection refused", Status::Unreachable, true),
+            (PROBE_FAILED, "", "", Status::ProbeFailed, true),
+            (
+                MISSING_TOOLS,
+                "DELUX_CREATED_1\n$7 1234 1700000000 1700000001\n",
+                "",
+                Status::MissingTools,
+                true,
+            ),
+            (
+                0,
+                "malformed creation response",
+                "",
+                Status::ProbeFailed,
+                true,
+            ),
+        ] {
+            let _code = EnvVar::set("DELUX_TEST_CODE", code.to_string());
+            let _output = EnvVar::set("DELUX_TEST_OUTPUT", stdout);
+            let _error = EnvVar::set("DELUX_TEST_ERROR", stderr);
+            let error = create_session(&Cancel::new(), &worker, &request).unwrap_err();
+            if code == MISSING_DIRECTORY {
+                assert_eq!(error, CreateError::MissingDirectory);
+                request.create_directory = true;
+            } else {
+                let CreateError::Failed {
+                    status,
+                    detail,
+                    uncertain,
+                } = error
+                else {
+                    panic!("unexpected missing-directory result");
+                };
+                assert_eq!(status, expected_status);
+                assert_eq!(uncertain, expected_uncertain);
+                assert_eq!(
+                    detail.contains("Rescan before retrying"),
+                    expected_uncertain,
+                    "{detail}"
+                );
+                if code == DIRECTORY_UNAVAILABLE {
+                    assert_eq!(detail, stderr);
+                }
+            }
+            expected_calls.push('x');
+            assert_eq!(fs::read_to_string(&calls).unwrap(), expected_calls);
+        }
+        request.name.clear();
+        assert!(matches!(
+            create_session(&Cancel::new(), &worker, &request),
+            Err(CreateError::Failed {
+                status: Status::ProbeFailed,
+                uncertain: false,
+                ..
+            })
+        ));
+        assert_eq!(fs::read_to_string(&calls).unwrap(), expected_calls);
+        request.name = "created".into();
+        let cancel = Cancel::new();
+        cancel.cancel();
+        assert!(matches!(
+            create_session(&cancel, &worker, &request),
+            Err(CreateError::Failed {
+                uncertain: true,
+                ..
+            })
+        ));
+        assert_eq!(fs::read_to_string(calls).unwrap(), expected_calls);
     }
 
     #[test]

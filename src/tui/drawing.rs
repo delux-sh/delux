@@ -61,6 +61,14 @@ impl Picker {
             confirmation.render(frame, area, tint);
             return;
         }
+        if let Some(form) = &mut self.creation
+            && form.confirming_directory()
+        {
+            self.preview_visible = false;
+            self.list_height = 0;
+            form.render_directory_confirmation(frame, area, tint);
+            return;
+        }
         let signing_in = self.input.as_ref().is_some_and(|input| input.connect);
         let creating = self.creation.is_some();
         if creating && area.height < 5 {

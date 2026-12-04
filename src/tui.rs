@@ -9,7 +9,7 @@ use ratatui::crossterm::event::{KeyEvent, MouseEvent};
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 
-use crate::app::{AttachOutcome, Choice, Inventory, Status};
+use crate::app::{AttachOutcome, Choice, CreateError, Inventory, Status};
 use crate::cancel::Cancel;
 use crate::display::display;
 use crate::embedded::EmbeddedTerminal;
@@ -325,7 +325,7 @@ enum Message {
     },
     Created {
         worker: Worker,
-        result: Result<(Session, Vec<Session>), (Status, String)>,
+        result: Result<(Session, Vec<Session>), CreateError>,
     },
     Ended {
         worker: Worker,
@@ -931,7 +931,19 @@ impl Picker {
             }
             Message::Created { worker, result } => {
                 let pending = self.creation_pending.take()?;
+                let safe_failure = matches!(
+                    &result,
+                    Err(CreateError::MissingDirectory
+                        | CreateError::Failed {
+                            uncertain: false,
+                            ..
+                        })
+                );
                 if pending.is_cancelled() {
+                    if safe_failure {
+                        self.notice = "Creation cancelled.".into();
+                        return None;
+                    }
                     self.notice = "Creation stopped; it may already exist. Rescanning.".into();
                     return Some(self.rescan(false));
                 }
@@ -940,7 +952,7 @@ impl Picker {
                 }) else {
                     self.creation = None;
                     self.notice = "Computer changed; rescan before trying creation again.".into();
-                    return Some(self.rescan(false));
+                    return (!safe_failure).then(|| self.rescan(false));
                 };
                 match result {
                     Ok((session, sessions)) => {
@@ -971,7 +983,16 @@ impl Picker {
                             session: Some(session),
                         }));
                     }
-                    Err((status, detail)) => {
+                    Err(CreateError::MissingDirectory) => {
+                        if let Some(form) = &mut self.creation {
+                            form.confirm_missing_directory();
+                        }
+                    }
+                    Err(CreateError::Failed {
+                        status,
+                        detail,
+                        uncertain,
+                    }) => {
                         let needs_sign_in = worker.destination.is_some()
                             && matches!(status, Status::AuthRequired | Status::HostTrust);
                         if needs_sign_in {
@@ -991,8 +1012,10 @@ impl Picker {
                             }
                         }
                         self.rebuild();
-                        // A failed response cannot prove the remote mutation did not commit.
-                        return Some(self.rescan(false));
+                        if uncertain {
+                            // The remote mutation may have committed despite the failure.
+                            return Some(self.rescan(false));
+                        }
                     }
                 }
             }

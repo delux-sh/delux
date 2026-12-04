@@ -87,6 +87,7 @@ pub struct Session {
 pub struct NewSession {
     pub name: String,
     pub directory: String,
+    pub create_directory: bool,
     pub command: String,
 }
 
@@ -486,6 +487,11 @@ pub fn create_script(request: &NewSession) -> Result<String, String> {
     script.push_str(encoding_prelude!());
     script.push_str(") || exit $?\ndirectory=");
     script.push_str(&shell_quote(&request.directory));
+    script.push_str(if request.create_directory {
+        "\ncreate_directory=true"
+    } else {
+        "\ncreate_directory=false"
+    });
     script.push_str(
         r#"
 case "$directory" in
@@ -494,13 +500,37 @@ case "$directory" in
 esac
 case "$directory" in
     /*) ;;
-    *) printf '%s\n' 'The target computer HOME is not an absolute directory.' >&2; exit 1 ;;
+    *) printf '%s\n' 'The target computer HOME is not an absolute directory.' >&2; exit 76 ;;
 esac
+directory_unavailable() {
+    printf '%s\n' 'The requested directory is not accessible or could not be created.' >&2
+    exit 76
+}
 # Use the client's cwd, not -c: tmux expands formats in -c, including #(jobs).
-# cd validates the directory before starting a server or creating a session.
-if ! CDPATH= cd "$directory" 2>/dev/null; then
-    printf '%s\n' 'The requested directory does not exist or is not accessible.' >&2
-    exit 1
+# A failed cd alone cannot distinguish missing paths from inaccessible ones.
+if ! { [ -x "$directory" ] && CDPATH= cd "$directory" 2>/dev/null; }; then
+    ancestor=$directory
+    while :; do
+        case "$ancestor" in
+            /) ;;
+            */) ancestor=${ancestor%/}; continue ;;
+        esac
+        # -L also detects dangling symlinks, which mkdir must not replace.
+        if [ -e "$ancestor" ] || [ -L "$ancestor" ]; then
+            [ -d "$ancestor" ] && [ -x "$ancestor" ] &&
+                (CDPATH= cd "$ancestor" 2>/dev/null) || directory_unavailable
+            break
+        fi
+        ancestor=${ancestor%/*}
+        [ -n "$ancestor" ] || ancestor=/
+    done
+    if [ "$create_directory" != true ]; then
+        printf '%s\n' 'The requested directory does not exist.' >&2
+        exit 75
+    fi
+    command mkdir -p "$directory" || directory_unavailable
+    [ -x "$directory" ] && CDPATH= cd "$directory" 2>/dev/null ||
+        directory_unavailable
 fi
 created=$(command tmux -u -L default new-session -d -P -F '#{session_id} #{pid} #{start_time} #{session_created}' -s "#,
     );
@@ -512,7 +542,7 @@ created=$(command tmux -u -L default new-session -d -P -F '#{session_id} #{pid} 
         script.push_str(&creation_argument(&request.command));
     }
     script.push_str(
-        ") || exit $?\n\
+        ") || exit 1\n\
          printf '%s\\n' 'DELUX_CREATED_1' \"$created\"\n",
     );
     script.push_str(INVENTORY_SCRIPT);
@@ -1229,6 +1259,7 @@ mod tests {
         let valid = NewSession {
             name: "雪 ; '$HOME' #{pid}".into(),
             directory: "~/literal $HOME".into(),
+            create_directory: false,
             command: "printf '%s' \"ready\"; exec sleep 120".into(),
         };
         assert!(valid.validate().is_ok());
@@ -2296,6 +2327,7 @@ esac
         let mut request = NewSession {
             name: original.name.clone(),
             directory: f._temp.path().to_str().unwrap().into(),
+            create_directory: false,
             command: format!(
                 "touch {}; exec sleep 120",
                 shell_quote(marker.to_str().unwrap())
@@ -2315,16 +2347,211 @@ esac
             .unwrap()
             .into();
         let invalid = f.script(&create_script(&request).unwrap());
-        assert_ne!(invalid.status, 0, "{invalid:?}");
+        assert_eq!(
+            invalid.status,
+            crate::exit_codes::MISSING_DIRECTORY,
+            "{invalid:?}"
+        );
+        assert!(!Path::new(&request.directory).exists());
         assert!(!marker.exists());
         assert_eq!(f.session(), original);
         f.must_tmux(&["kill-server"]);
         let invalid = f.script(&create_script(&request).unwrap());
-        assert_ne!(invalid.status, 0, "{invalid:?}");
+        assert_eq!(
+            invalid.status,
+            crate::exit_codes::MISSING_DIRECTORY,
+            "{invalid:?}"
+        );
+        assert!(!Path::new(&request.directory).exists());
         assert!(
             f.sessions().is_empty(),
             "invalid directory started a server"
         );
+    }
+
+    #[test]
+    fn creation_missing_directory_requires_confirmation_and_preserves_literal_paths() {
+        let _env = env_read();
+        let Some(mut f) = Fixture::new() else {
+            return;
+        };
+        f.env
+            .insert("HOME".into(), f._temp.path().as_os_str().into());
+        let original = f.session();
+        let literal = "nested ' quotes $HOME $(exit 99) #{pid} #(exit 99) * ;";
+        for (index, directory) in [
+            f._temp.path().join("absolute").join(literal).join("child"),
+            PathBuf::from("~/tilde").join(literal).join("child"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let expected = if index == 0 {
+                directory.clone()
+            } else {
+                f._temp.path().join("tilde").join(literal).join("child")
+            };
+            let mut request = NewSession {
+                name: format!("confirmed-{index}"),
+                directory: directory.to_str().unwrap().into(),
+                create_directory: false,
+                command: "exec sleep 120".into(),
+            };
+            let missing = f.script(&create_script(&request).unwrap());
+            assert_eq!(
+                missing.status,
+                crate::exit_codes::MISSING_DIRECTORY,
+                "{missing:?}"
+            );
+            assert!(!expected.parent().unwrap().exists());
+            assert_eq!(f.session(), original);
+
+            request.create_directory = true;
+            let result = f.script(&create_script(&request).unwrap());
+            assert_eq!(result.status, 0, "{result:?}");
+            let (created, _) = parse_created_session(&result.stdout).unwrap();
+            assert_eq!(
+                fs::canonicalize(&created.path).unwrap(),
+                fs::canonicalize(&expected).unwrap()
+            );
+            f.must_tmux(&["kill-session", "-t", &created.id]);
+
+            // Confirmation is still valid when another actor created the path.
+            let sentinel = expected.join("keep");
+            fs::write(&sentinel, "unchanged").unwrap();
+            fs::set_permissions(&expected, fs::Permissions::from_mode(0o700)).unwrap();
+            let result = f.script(&create_script(&request).unwrap());
+            assert_eq!(result.status, 0, "{result:?}");
+            let (created, _) = parse_created_session(&result.stdout).unwrap();
+            assert_eq!(fs::read_to_string(&sentinel).unwrap(), "unchanged");
+            assert_eq!(
+                fs::metadata(&expected).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            f.must_tmux(&["kill-session", "-t", &created.id]);
+        }
+    }
+
+    #[test]
+    fn creation_rejects_files_and_dangling_symlinks_without_mutation() {
+        let _env = env_read();
+        let Some(f) = Fixture::new() else {
+            return;
+        };
+        let original = f.session();
+        let file = f._temp.path().join("regular-file");
+        let dangling = f._temp.path().join("dangling");
+        let target = f._temp.path().join("absent-target");
+        fs::write(&file, "unchanged").unwrap();
+        symlink(&target, &dangling).unwrap();
+        for path in [&file, &dangling] {
+            for suffix in ["", "/", "/nested/child"] {
+                for create_directory in [false, true] {
+                    let request = NewSession {
+                        name: "unavailable".into(),
+                        directory: format!("{}{suffix}", path.display()),
+                        create_directory,
+                        command: "exec sleep 120".into(),
+                    };
+                    let result = f.script(&create_script(&request).unwrap());
+                    assert_eq!(
+                        result.status,
+                        crate::exit_codes::DIRECTORY_UNAVAILABLE,
+                        "{request:?}: {result:?}"
+                    );
+                    assert_eq!(f.session(), original);
+                }
+            }
+        }
+        assert_eq!(fs::read_to_string(file).unwrap(), "unchanged");
+        assert_eq!(fs::read_link(dangling).unwrap(), target);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn creation_rejects_inaccessible_paths_and_failed_mkdir_before_mutation() {
+        let _env = env_read();
+        let Some(f) = Fixture::new() else {
+            return;
+        };
+        let original = f.session();
+        let parent = f._temp.path().join("restricted");
+        fs::create_dir(&parent).unwrap();
+        fs::create_dir(parent.join("existing")).unwrap();
+        for (mode, permission) in [(0o600, "-x"), (0o500, "-w")] {
+            fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).unwrap();
+            let allowed = f.script(&format!(
+                "[ {permission} {} ]",
+                shell_quote(parent.to_str().unwrap())
+            ));
+            // Privileged test runners can bypass these filesystem permissions.
+            if allowed.status == 0 {
+                fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+                continue;
+            }
+            let mut results = Vec::new();
+            for suffix in ["", "/existing", "/missing/nested"] {
+                for create_directory in [false, true] {
+                    if permission == "-w" && (suffix != "/missing/nested" || !create_directory) {
+                        continue;
+                    }
+                    let request = NewSession {
+                        name: "unavailable".into(),
+                        directory: format!("{}{suffix}", parent.display()),
+                        create_directory,
+                        command: "exec sleep 120".into(),
+                    };
+                    results.push(f.script(&create_script(&request).unwrap()));
+                }
+            }
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+            for result in results {
+                assert_eq!(
+                    result.status,
+                    crate::exit_codes::DIRECTORY_UNAVAILABLE,
+                    "{result:?}"
+                );
+                assert!(result.stdout.is_empty(), "{result:?}");
+            }
+            assert!(!parent.join("missing").exists());
+            assert_eq!(f.session(), original);
+        }
+    }
+
+    #[test]
+    fn creation_missing_mkdir_is_a_preflight_failure() {
+        let _env = env_read();
+        let Some(mut f) = Fixture::new() else {
+            return;
+        };
+        let original = f.session();
+        let bin = f._temp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        symlink(&f.binary, bin.join("tmux")).unwrap();
+        for name in ["base64", "tr"] {
+            let Some(binary) = which(name) else {
+                eprintln!("skipping: {name} unavailable");
+                return;
+            };
+            symlink(binary, bin.join(name)).unwrap();
+        }
+        f.env.insert("PATH".into(), bin.as_os_str().into());
+        let directory = f._temp.path().join("missing/nested");
+        let request = NewSession {
+            name: "missing-mkdir".into(),
+            directory: directory.to_str().unwrap().into(),
+            create_directory: true,
+            command: "exec sleep 120".into(),
+        };
+        let result = f.script(&create_script(&request).unwrap());
+        assert_eq!(
+            result.status,
+            crate::exit_codes::DIRECTORY_UNAVAILABLE,
+            "{result:?}"
+        );
+        assert!(result.stdout.is_empty(), "{result:?}");
+        assert!(!directory.parent().unwrap().exists());
+        assert_eq!(f.session(), original);
     }
 
     #[test]
@@ -2341,6 +2568,7 @@ esac
         let request = NewSession {
             name: literal.into(),
             directory: directory.to_str().unwrap().into(),
+            create_directory: false,
             command: format!(
                 "printf '%s' {} >> {}; exec sleep 120;",
                 shell_quote(literal),
@@ -2406,6 +2634,7 @@ esac
             let request = NewSession {
                 name: format!("created-{index}"),
                 directory: directory.into(),
+                create_directory: false,
                 command: String::new(),
             };
             let result = f.script(&create_script(&request).unwrap());
