@@ -19,9 +19,9 @@ pub(super) struct Panes {
 
 pub(super) fn panes(body: Rect, rows: usize, active: bool, focused: bool) -> Panes {
     // Keep the sidebar stable through scans, filtering, and selection changes.
-    // At 80 columns it leaves 48 for the preview or terminal.
     let width = 32;
     let beside = body.width.saturating_sub(width) >= 48;
+    // Both layouts leave at least 48 columns for the preview or terminal.
     let (list_area, preview_area) = if focused && (!beside || body.height < 3) && body.height < 24 {
         (Rect::default(), Some(body))
     } else if beside {

@@ -32,6 +32,9 @@ impl Picker {
         if self.creation.is_some() {
             return self.creation_key(key);
         }
+        if self.group_dialog.is_some() {
+            return self.group_key(key);
+        }
         if key.code == KeyCode::BackTab
             || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
         {
@@ -143,19 +146,26 @@ impl Picker {
             KeyCode::Down | KeyCode::Char('j') => self.move_cursor(1),
             KeyCode::PageUp => self.move_cursor(-self.page()),
             KeyCode::PageDown => self.move_cursor(self.page()),
-            KeyCode::Home | KeyCode::Char('g') => self.move_cursor(-(self.rows.len() as isize)),
-            KeyCode::End | KeyCode::Char('G') => self.move_cursor(self.rows.len() as isize),
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.cursor = self.rows.iter().copied().position(Self::selectable);
+                self.remember();
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                self.cursor = self.rows.iter().copied().rposition(Self::selectable);
+                self.remember();
+            }
             KeyCode::Tab => {
-                if self
-                    .current_row()
-                    .is_some_and(|row| self.session(row).is_some())
-                {
+                if self.current_row().is_some_and(|row| {
+                    self.session(row).is_some() || row.kind == RowKind::CreateSession
+                }) {
                     return self.activate();
                 } else if self.active.is_some() {
                     self.terminal_focused = true;
                 }
             }
             KeyCode::Char('v') => self.switch_view(),
+            KeyCode::Char(' ') => self.toggle_mark(),
+            KeyCode::Char('m') => self.open_group_management(),
             KeyCode::Char('s') if self.view == View::Attention => {
                 return Some(self.start_reporting_setup());
             }
@@ -172,6 +182,9 @@ impl Picker {
                 if !self.filter.is_empty() {
                     self.filter.clear();
                     self.rebuild();
+                } else if !self.marked.is_empty() {
+                    self.marked.clear();
+                    self.notice = "Selection cleared.".into();
                 }
             }
             KeyCode::Char('f') => self.toggle_pin(),
@@ -222,11 +235,35 @@ impl Picker {
             self.notice = "Waiting for the previous creation request to stop…".into();
             return None;
         }
+        if !self.state.groups.groups.is_empty() {
+            self.start_group_creation();
+            return None;
+        }
         let Some(row) = self.current_row() else {
             self.notice = "Select a computer before creating a session.".into();
             return None;
         };
-        let entry = &self.entries[row.entry];
+        let directory = self
+            .session(row)
+            .map_or("", |session| session.path.as_str())
+            .to_owned();
+        let entry = self.row_entry(row)?;
+        let worker = entry.worker.clone();
+        self.creation_group = None;
+        self.create_on(worker, directory)
+    }
+
+    pub(super) fn create_on(
+        &mut self,
+        worker: crate::workers::Worker,
+        directory: String,
+    ) -> Option<Command> {
+        let Some(entry) = self.entries.iter().find(|entry| {
+            entry.worker.key == worker.key && entry.worker.destination == worker.destination
+        }) else {
+            self.notice = "Computer changed. Select it again before creating a session.".into();
+            return None;
+        };
         if entry.status() != Status::Ready {
             self.notice = if entry.worker.destination.is_some() {
                 "Connect to this computer with Enter before creating a session.".into()
@@ -235,10 +272,6 @@ impl Picker {
             };
             return None;
         }
-        let directory = self
-            .session(row)
-            .map_or("", |session| session.path.as_str());
-        let directory = directory.to_owned();
         let worker = entry.worker.clone();
         self.stop_directory_completion();
         self.stop_launcher_lookup();
@@ -262,6 +295,7 @@ impl Picker {
                 self.stop_directory_completion();
                 self.stop_launcher_lookup();
                 self.creation = None;
+                self.creation_group = None;
                 if let Some(cancel) = &self.creation_pending {
                     cancel.cancel();
                     self.notice =
@@ -413,6 +447,9 @@ impl Picker {
 
     pub(super) fn mouse(&mut self, event: MouseEvent) -> Option<Command> {
         self.show_scroll_hint = false;
+        if self.group_dialog.is_some() {
+            return None;
+        }
         if self.workspace_ui.panel.is_some() {
             self.workspace_mouse(event);
             return None;
@@ -464,6 +501,14 @@ impl Picker {
             }
             if self.list_area.contains(position) {
                 self.terminal_focused = false;
+                let index = self.list_state.offset() + usize::from(event.row - self.list_area.y);
+                if self.rows.get(index).is_some_and(|row| {
+                    matches!(row.kind, RowKind::CreateGroup | RowKind::CreateSession)
+                }) {
+                    self.cursor = Some(index);
+                    self.remember();
+                    return self.activate();
+                }
             }
         }
         if let Some(event) = self.terminal_mouse_event(event) {
@@ -516,6 +561,7 @@ impl Picker {
             || self.ending.is_some()
             || self.add_input.is_some()
             || self.filtering
+            || self.group_dialog.is_some()
         {
             return None;
         }
@@ -538,6 +584,10 @@ impl Picker {
     }
 
     pub(super) fn paste(&mut self, text: &str) -> Option<Command> {
+        if self.group_dialog.is_some() {
+            self.group_paste(text);
+            return None;
+        }
         if self.workspace_ui.panel.is_some() {
             self.workspace_paste(text);
             return None;
@@ -736,7 +786,11 @@ impl Picker {
         let row = self.current_row()?;
         if !matches!(
             row.kind,
-            RowKind::Computer | RowKind::Session | RowKind::Pinned | RowKind::AttentionSession
+            RowKind::Computer
+                | RowKind::Session
+                | RowKind::GroupSession(_)
+                | RowKind::Pinned
+                | RowKind::AttentionSession
         ) {
             return None;
         }

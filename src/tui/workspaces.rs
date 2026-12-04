@@ -88,7 +88,7 @@ impl Picker {
     pub(super) fn open_workspace_settings(&mut self) {
         let computer = self
             .current_row()
-            .and_then(|row| self.entries.get(row.entry))
+            .and_then(|row| self.row_entry(row))
             .or_else(|| self.entries.first())
             .map(|entry| key(&entry.worker));
         self.workspace_ui.panel = Some(Panel::Settings {

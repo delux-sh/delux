@@ -10,6 +10,7 @@ mod display;
 mod embedded;
 mod exit_codes;
 mod files;
+mod groups;
 mod lan;
 mod launcher;
 mod options;

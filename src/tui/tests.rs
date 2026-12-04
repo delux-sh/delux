@@ -12,6 +12,8 @@ use ratatui::style::Modifier;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+#[path = "group_tests.rs"]
+mod groups;
 const NOW: i64 = 1_000_000;
 
 fn worker(key: &str, name: &str) -> Worker {
@@ -140,7 +142,7 @@ impl Harness {
             }),
             add_computer_unavailable: None,
             update_state: Box::new(move |change| {
-                saved_state.apply(change);
+                saved_state.apply(change)?;
                 states.borrow_mut().states.push(saved_state.clone());
                 Ok(saved_state.clone())
             }),
@@ -1439,7 +1441,7 @@ fn filter_selects_exact_computer_and_session() {
         ),
         (
             "cleared filter",
-            vec!["/", "nope", "esc", "down", "down", "enter"],
+            vec!["/", "nope", "esc", "down", "down", "down", "enter"],
             "$2",
         ),
         (
@@ -1568,9 +1570,9 @@ fn sidebar_groups_unavailable_computers_and_skips_the_divider() {
             .all(|ch| ch == ' '),
         "a blank sidebar line separates the sections:\n{view}"
     );
-    harness.press(&["/", "empty", "enter", "esc", "down"]);
+    harness.press(&["/", "empty", "enter", "esc", "down", "down"]);
     assert_eq!(harness.picker.selection, Selection::Computer("auth".into()));
-    harness.press(&["up"]);
+    harness.press(&["up", "up"]);
     assert_eq!(
         harness.picker.selection,
         Selection::Computer("empty".into())
@@ -1619,10 +1621,11 @@ fn sidebar_status_moves_keep_the_selected_computer() {
         Status::Unreachable,
         "Connection lost",
     )));
-    let row = harness.picker.current_row().unwrap();
-    assert!(row.kind == RowKind::Computer);
-    assert_eq!(harness.picker.entries[row.entry].worker.key, "recovering");
+    assert!(harness.picker.current_row().is_none());
     assert_eq!(harness.picker.selection, selected);
+    harness.press(&["enter"]);
+    assert!(harness.picker.input.is_none());
+    assert!(harness.launched().is_empty());
     harness.picker.update(Message::Checked(ready(
         &recovering,
         vec![session("$1", "first"), session("$2", "recovered")],
@@ -1632,7 +1635,7 @@ fn sidebar_status_moves_keep_the_selected_computer() {
         harness.picker.selected_session().unwrap().1.name,
         "recovered"
     );
-    harness.press(&["up", "up", "enter"]);
+    harness.press(&["up", "up", "up", "enter"]);
     assert_eq!(harness.launched()[0].worker.key, "working");
 }
 
@@ -1712,7 +1715,7 @@ fn unified_list_orders_computers_and_authenticates_inline() {
         .map(|name| view.find(name).unwrap_or_else(|| panic!("{name}:\n{view}")))
         .collect();
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{view}");
-    harness.press(&["down", "down"]);
+    harness.press(&["down", "down", "down"]);
     let view = harness.rendered(160, 30);
     assert!(
         view.contains("Permission denied") && view.contains("Press u"),
@@ -1726,7 +1729,7 @@ fn unified_list_orders_computers_and_authenticates_inline() {
     assert_eq!(launched[0].worker.key, "auth");
     assert!(launched[0].session.is_none());
     // Enter on an empty computer opens a form without creating anything.
-    harness.press(&["up", "enter"]);
+    harness.press(&["up", "up", "enter"]);
     assert_eq!(harness.launched().len(), 1);
     assert_eq!(
         harness.picker.creation.as_ref().unwrap().worker.key,
@@ -1742,7 +1745,7 @@ fn unified_list_orders_computers_and_authenticates_inline() {
         harness.picker.selection,
         Selection::Computer("empty".into())
     );
-    harness.press(&["esc", "up", "enter"]);
+    harness.press(&["esc", "/", "new-work", "enter", "enter"]);
     let launched = harness.launched();
     assert_eq!(launched[1].worker.key, "auth");
     assert_eq!(launched[1].session.as_ref().unwrap().id, "$9");
@@ -1809,7 +1812,6 @@ fn rescan_expands_selected_computer_and_ignores_stale_results() {
         Selection::Session {
             worker: "dev".into(),
             session: "$9".into(),
-            pinned: false
         }
     );
     assert!(harness.press(&["q"]));
@@ -2271,7 +2273,6 @@ fn preview_access_failure_offers_sign_in_and_recovers_sessions() {
             Selection::Session {
                 worker: "a".into(),
                 session: "$1".into(),
-                pinned: false,
             }
         );
         assert_eq!(harness.picker.screen().signal, Signal::Tuning);
@@ -2420,22 +2421,37 @@ fn moving_away_cancels_an_inflight_preview() {
 
 #[test]
 fn adding_saves_mapping_rescans_without_reordering_and_selects_new_computer() {
-    for (status, has_sessions) in [
+    for (status, has_sessions, with_groups) in [
         (Status::Ready, true),
         (Status::Ready, false),
         (Status::AuthRequired, false),
         (Status::HostTrust, false),
         (Status::Unreachable, false),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|(status, has_sessions)| {
+        [false, true].map(move |with_groups| (status, has_sessions, with_groups))
+    }) {
         let root = crate::test_support::TempDir::new();
         let path = root.path().join("custom-cli.json");
         let path = path.to_str().unwrap().to_owned();
         let alpha = remote("alpha", "alpha", "alpha");
         let beta = remote("beta", "beta", "beta");
         let added = remote("alice@build-box", "alice@build-box", "alice@build-box");
-        let mut harness = Harness::new(
+        let mut state = State::default();
+        if with_groups {
+            state
+                .groups
+                .apply(GroupChange::Create {
+                    name: "Project",
+                    sessions: &[],
+                })
+                .unwrap();
+        }
+        let mut harness = Harness::with_state(
             vec![alpha.clone(), beta.clone()],
             vec![ready(&alpha, vec![]), ready(&beta, vec![])],
+            state,
         );
         let saved_path = path.clone();
         let effects = harness.effects.clone();
@@ -2950,10 +2966,16 @@ fn pinned_rows_keep_their_computer_visible_in_the_sidebar() {
         .iter()
         .position(|line| line.trim() == "Computers")
         .expect("computer section");
-    assert_eq!(computers, header + 5, "one blank line after the pins");
+    let groups = sidebar
+        .iter()
+        .position(|line| line.trim() == "Groups")
+        .expect("groups section");
+    assert_eq!(groups, header + 5, "one blank line after the pins");
+    assert!(sidebar[groups + 1].contains("Create new group"));
+    assert_eq!(computers, groups + 3);
     assert!(sidebar[computers - 1].trim().is_empty());
     assert!(sidebar[computers + 1].contains("studio"));
-    harness.press(&["down", "down", "down", "enter"]);
+    harness.press(&["g", "down", "down", "down", "down", "down", "enter"]);
     let launched = harness.launched();
     assert_eq!(launched[0].worker.key, "a");
     assert_eq!(launched[0].session.as_ref().unwrap().id, "$0");
@@ -3292,6 +3314,7 @@ fn agent_markers_keep_columns_and_waiting_header_in_both_layouts() {
         session("$4", "quiet"),
     ];
     let mut harness = Harness::new(vec![computer.clone()], vec![ready(&computer, sessions)]);
+    harness.press(&["G"]);
     for width in [70, 120] {
         let buffer = harness.buffer(width, 30);
         let lines: Vec<String> = (0..30)
@@ -3380,15 +3403,15 @@ fn agent_markers_keep_columns_and_waiting_header_in_both_layouts() {
             .rows
             .iter()
             .position(|row| {
-                harness
-                    .picker
-                    .session(*row)
-                    .is_some_and(|session| session.agent.is_some_and(|agent| agent.state == state))
+                row.kind == RowKind::Session
+                    && harness.picker.session(*row).is_some_and(|session| {
+                        session.agent.is_some_and(|agent| agent.state == state)
+                    })
             })
             .unwrap();
         let cell = &buffer[(
             harness.picker.list_area.x + 2,
-            harness.picker.list_area.y + index as u16,
+            harness.picker.list_area.y + (index - harness.picker.list_state.offset()) as u16,
         )];
         assert_eq!(cell.fg, expected.fg.unwrap());
     }
@@ -4572,7 +4595,7 @@ fn browse_attention_removal_hides_empty_section_without_retargeting_enter() {
     assert!(harness.picker.current_row().is_none());
     harness.press(&["enter", "1"]);
     assert_eq!(harness.launched().len(), 1);
-    assert!(harness.picker.rows[0].kind == RowKind::ComputersHeader);
+    assert!(harness.picker.rows[0].kind == RowKind::GroupsHeader);
     assert!(!harness.picker.rows.iter().any(|row| matches!(
         row.kind,
         RowKind::NeedsInputHeader | RowKind::AttentionSession
@@ -5461,7 +5484,6 @@ fn pane_body_clicks_switch_between_browse_and_connected_terminal() {
     harness.picker.selection = Selection::Session {
         worker: "box".into(),
         session: "$0".into(),
-        pinned: false,
     };
     harness.picker.rebuild();
     for (width, height) in [(120, 30), (70, 40)] {
