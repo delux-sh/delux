@@ -206,7 +206,8 @@ class TmuxWorkspaceTests(WorkspaceTests):
         self.addCleanup(self.factory.stop)
         self.addCleanup(lambda: subprocess.run(['tmux', '-S', self.socket, 'kill-server'], stdout=subprocess.DEVNULL,
                                                stderr=subprocess.DEVNULL, timeout=3))
-        self.tmux.call('new-session', '-d', '-s', 'external', '-x', '100', '-y', '32', '-c', str(self.home), '--', '/bin/sh')
+        self.tmux.call('new-session', '-d', '-s', 'external', '-n', 'first', '-x', '100', '-y', '32',
+                       '-c', str(self.home), '--', '/bin/sh')
         self.session = self.tmux.sessions()[0]
         self.pane = self.tmux.field(self.session['id'] + ':', 'pane_id')
         self.tmux.call('split-window', '-d', '-h', '-t', self.pane, '-c', str(self.home), '--', '/bin/sh')

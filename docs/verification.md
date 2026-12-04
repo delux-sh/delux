@@ -1,5 +1,15 @@
 # Verification record
 
+## CLI 0.4.1 release preparation (December 3, 2026)
+
+The patch release includes the merged persistent-display-name fix from PR #26. `cargo clippy --all-targets --locked -- -D warnings` passed after updating the package and lockfile to 0.4.1.
+
+Nonpublishing [Release run 47217866101](https://github.com/delux-sh/delux/actions/runs/47217866101), at `caaf0e130856b0f34fc14dba677a2608f1342fd5`, passed macOS/Linux CI, the minimum Rust check, archive generation, and all four native package gates: macOS Apple Silicon and Intel, and Linux ARM64 and x86_64. Each package job installed the generated formula with dependencies, ran `brew test` and `brew audit --strict`, and exercised the installed CLI/picker in isolation. Publication was skipped as intended. Downloaded artifacts passed all four SHA-256 checks; each archive contained the binary, README, and project/dependency/Rust/musl notices. Staged release notes matched `docs/releases/0.4.1.md`.
+
+The separate preparation PR's first macOS CI run exposed an existing workspace fixture race: an automatically named first window changed from `kernel_task` to `bash` between the initial scan and Stop's fresh capture. With maintainer approval, the fixture now names its first window explicitly, just as it already named its second. Production capture/restore behavior and all assertions remain unchanged. After that edit, `python3 -m unittest discover -s adapters -p test_workspaces.py` passed all 37 tests with private HOME, daemon directory, and tmux sockets. An initial local invocation used a dotted temporary-directory prefix, which the command-injection test incorporated into a session name rejected by existing validation; a valid sandbox prefix resolved that setup error without changing the test.
+
+Tag publication and the separate Homebrew tap update still require their release approvals and checks. No installed user binary, active configuration, or real tmux/OMP session was modified.
+
 ## Persistent CLI computer display names (December 3, 2026)
 
 SSH-user edits now save the friendly name separately from the stable routing key in the optional `names` configuration map. Configured fallback, explicit host selection, and matching Tailscale discovery retain that label without changing destinations, pin identities, or peer trust rules. Existing identity-only mappings can be given a label under the same key once the updated CLI is installed.
