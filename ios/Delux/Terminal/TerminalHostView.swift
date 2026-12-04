@@ -205,8 +205,74 @@ final class TerminalContainerView: UIView {
 
 /// Reports the emulator grid after every layout so the first attach uses the
 /// real size even when it happens to equal SwiftTerm's 80x25 default.
-final class DeluxTerminalView: TerminalView {
+final class DeluxTerminalView: TerminalView, UIGestureRecognizerDelegate {
     var onGridChange: ((Int, Int) -> Void)?
+    private var scrollRemainder: CGFloat = 0
+    private lazy var remoteScrollGesture: UIPanGestureRecognizer = {
+        let gesture = UIPanGestureRecognizer(target: self, action: #selector(scrollRemoteTerminal(_:)))
+        gesture.maximumNumberOfTouches = 1
+        gesture.isEnabled = false
+        gesture.delegate = self
+        addGestureRecognizer(gesture)
+        panGestureRecognizer.require(toFail: gesture)
+        return gesture
+    }()
+
+    override func mouseModeChanged(source: Terminal) {
+        // SwiftTerm's default pan reports a left-button drag, which starts tmux selection.
+        remoteScrollGesture.isEnabled = source.mouseMode != .off
+        scrollRemainder = 0
+    }
+
+    override func selectionChanged(source: Terminal) {
+        allowMouseReporting = !selection.active
+        super.selectionChanged(source: source)
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === remoteScrollGesture else {
+            return super.gestureRecognizerShouldBegin(gestureRecognizer)
+        }
+        return allowMouseReporting && !selection.active
+    }
+
+    @objc private func scrollRemoteTerminal(_ gesture: UIPanGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            scrollRemainder = 0
+        case .changed:
+            scrollRemote(by: gesture.translation(in: self).y, at: gesture.location(in: self))
+            gesture.setTranslation(.zero, in: self)
+        case .ended, .cancelled, .failed:
+            scrollRemainder = 0
+        default:
+            break
+        }
+    }
+
+    func scrollRemote(by distance: CGFloat, at point: CGPoint) {
+        let terminal = getTerminal()
+        guard terminal.mouseMode != .off, allowMouseReporting, !selection.active else { return }
+        let size = getOptimalFrameSize().size
+        let cellHeight = size.height / CGFloat(terminal.rows)
+        let cellWidth = size.width / CGFloat(terminal.cols)
+        scrollRemainder += distance
+        let lines = Int(scrollRemainder / cellHeight)
+        guard lines != 0 else { return }
+        scrollRemainder -= CGFloat(lines) * cellHeight
+        let x = point.x - contentOffset.x
+        let y = point.y - contentOffset.y
+        let column = min(terminal.cols - 1, max(0, Int(x / cellWidth)))
+        let row = min(terminal.rows - 1, max(0, Int(y / cellHeight)))
+        let scale = window?.contentScaleFactor ?? 1
+        let pixelX = Int(min(size.width - 1, max(0, x)) * scale)
+        let pixelY = Int(min(size.height - 1, max(0, y)) * scale)
+        let flags = terminal.encodeButton(button: lines > 0 ? 4 : 5, release: false,
+                                          shift: false, meta: false, control: false)
+        for _ in 0..<abs(lines) {
+            terminal.sendEvent(buttonFlags: flags, x: column, y: row, pixelX: pixelX, pixelY: pixelY)
+        }
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
