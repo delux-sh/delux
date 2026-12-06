@@ -18,6 +18,8 @@ Deferred until after 0.1.0: a settings panel and configurable scrolling, includi
 
 You need Rust 1.88 or newer and tmux 3.2 or newer (`rustup` is recommended for Rust). The SSH authentication regression also needs OpenSSH's client, `ssh-keygen`, and `/usr/sbin/sshd`; it starts a loopback server with temporary keys, not your normal SSH service. CI installs these dependencies on Linux. The full suite runs on macOS and Linux.
 
+Install `direnv` to run the command-session environment regressions, including allowed and blocked `.envrc` files. CI installs it on both platforms. Delux itself does not require direnv.
+
 ```bash
 cargo build
 ```

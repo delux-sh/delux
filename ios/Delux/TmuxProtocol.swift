@@ -207,7 +207,12 @@ enum TmuxProtocol {
         created=$(command tmux -u -L default new-session -d -P -F '#{session_id} #{pid} #{start_time} #{session_created}' -s
         """#
         script += " " + creationArgument(name.replacingOccurrences(of: "#", with: "##")) + " --"
-        if !command.isEmpty { script += " " + creationArgument(command) }
+        if !command.isEmpty {
+            let wrapper = #"if command -v direnv >/dev/null 2>&1; then exec direnv exec . "$SHELL" -c "$1"; fi; exec "$SHELL" -c "$1""#
+            for argument in ["/bin/sh", "-c", wrapper, "delux", command] {
+                script += " " + creationArgument(argument)
+            }
+        }
         script += ") || exit $?\nprintf '%s\\n' 'DELUX_CREATED_1' \"$created\"\n"
         return shell(script + inventory)
     }
