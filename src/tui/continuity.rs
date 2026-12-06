@@ -340,27 +340,10 @@ impl Picker {
         parts.join(" · ")
     }
 
-    pub(super) fn cached_named(&self, worker: &str, name: &str) -> Option<usize> {
-        self.continuity
-            .catalog
-            .work
-            .iter()
-            .enumerate()
-            .filter(|(_, work)| {
-                work.host.key == worker && work.name == name && self.work_is_cached(work)
-            })
-            .max_by_key(|(_, work)| work.last_seen)
-            .map(|(index, _)| index)
-    }
-
     fn selected_work(&self) -> Option<usize> {
         let row = self.current_row()?;
         if let RowKind::Cached(index, _) = row.kind {
             return Some(index);
-        }
-        if let RowKind::Unavailable(index) = row.kind {
-            let key = &self.unavailable[index];
-            return self.cached_named(&key.worker, &key.session);
         }
         let session = self.session(row)?;
         let worker = &self.row_entry(row)?.worker;

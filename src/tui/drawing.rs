@@ -557,6 +557,17 @@ impl Picker {
                 ("r", "rescan"),
                 ("q", "quit"),
             ]
+        } else if self
+            .current_row()
+            .is_some_and(|row| matches!(row.kind, RowKind::Reconnect { .. }))
+        {
+            &[
+                ("enter/tab", "reconnect"),
+                ("i", "computer details"),
+                ("/", "filter"),
+                ("r", "rescan"),
+                ("q", "quit"),
+            ]
         } else if let Some(Row {
             kind: RowKind::Cached(index, _),
             ..
@@ -602,11 +613,6 @@ impl Picker {
                 ("r", "rescan"),
                 ("q", "quit"),
             ]
-        } else if self
-            .current_row()
-            .is_some_and(|row| matches!(row.kind, RowKind::Unavailable(_)))
-        {
-            &[("r", "rescan"), ("n", "new session"), ("q", "quit")]
         } else if self.current_row().is_some_and(|row| {
             row.kind == RowKind::Computer
                 && self
@@ -676,7 +682,12 @@ impl Picker {
                 "full terminal"
             },
         ));
-        let focus = (browsing && self.active.is_some()).then_some((
+        let focus = (browsing
+            && self.active.is_some()
+            && !self
+                .current_row()
+                .is_some_and(|row| matches!(row.kind, RowKind::Reconnect { .. })))
+        .then_some((
             "tab",
             if width < 80 {
                 "terminal"
@@ -698,8 +709,7 @@ impl Picker {
         .then_some(("n", "new session"));
         let mark_hint = (browsing
             && self.current_row().is_some_and(|row| {
-                self.session(row).is_some()
-                    || matches!(row.kind, RowKind::Cached(_, _) | RowKind::Unavailable(_))
+                self.session(row).is_some() || matches!(row.kind, RowKind::Cached(_, _))
             }))
         .then_some(("space", "select"));
         let workspace_hint = browsing.then_some(("w", "Resume"));
@@ -723,7 +733,10 @@ impl Picker {
         });
         let prioritize_action = signing_in
             || self.current_row().is_none_or(|row| {
-                matches!(row.kind, RowKind::Cached(_, _) | RowKind::SessionHistory(_))
+                matches!(
+                    row.kind,
+                    RowKind::Cached(_, _) | RowKind::SessionHistory(_) | RowKind::Reconnect { .. }
+                )
             });
         let help_hint = ("f1", "help");
         let (early_primary, late_primary) = if prioritize_action {
@@ -1157,7 +1170,7 @@ impl Picker {
                     | RowKind::Cached(_, _)
                     | RowKind::SessionHistory(_)
                     | RowKind::GroupSession(_)
-                    | RowKind::Unavailable(_) => {
+                    | RowKind::Reconnect { .. } => {
                         unreachable!(
                             "group rows and attention headings are rendered before computer lookup"
                         )

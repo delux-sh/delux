@@ -280,6 +280,7 @@ impl Picker {
                 | Selection::Grouped { .. }
                 | Selection::Pinned(_)
                 | Selection::Cached(_, _, _)
+                | Selection::Reconnect { .. }
                 | Selection::SessionHistory(_)
                 | Selection::CreateSession(_)
                 | Selection::CreateGroup => false,

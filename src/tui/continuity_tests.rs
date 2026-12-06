@@ -97,7 +97,7 @@ fn continuity_cached_pins_and_groups_survive_failure_empty_inventory_and_restart
     refresh_failure(&mut harness, &computer);
     let view = harness.rendered(120, 40);
     assert!(
-        view.contains("project") && view.contains("Cached") && view.contains("Pinned"),
+        view.contains("1 saved session") && view.contains("Pinned"),
         "{view}"
     );
     assert!(harness.picker.entries[0].sessions().is_empty());
@@ -120,12 +120,19 @@ fn continuity_cached_pins_and_groups_survive_failure_empty_inventory_and_restart
     restarted.picker.rebuild();
     let view = restarted.rendered(120, 40);
     assert!(
-        view.contains("Project group") && view.contains("project") && view.contains("Cached"),
+        view.contains("Project group") && view.contains("Session history"),
         "{view}"
     );
     assert!(
-        view.contains("Computers") && view.contains("project") && view.contains("Cached"),
+        !view.contains("Cached") && !view.contains("Pinned sessions"),
         "{view}"
+    );
+    restarted.select_history("node-id");
+    restarted.press(&["enter"]);
+    let history = restarted.rendered(120, 40);
+    assert!(
+        history.contains("project") && history.contains("Cached"),
+        "{history}"
     );
     assert!(restarted.picker.entries[0].sessions().is_empty());
 }
@@ -496,11 +503,15 @@ fn continuity_removed_routes_stay_cached_without_becoming_probe_targets() {
             assert!(!view.contains("cached-project"), "{view}");
             assert!(!view.contains("Old computer"), "{view}");
         } else {
-            assert!(
-                view.contains("cached-project") && view.contains("Cached"),
-                "{view}"
-            );
-            assert!(view.contains("Pinned"), "{view}");
+            assert!(!view.contains("Cached ·"), "{view}");
+            assert!(!view.contains("Pinned sessions"), "{view}");
+            assert!(view.contains("Session history (1)"), "{view}");
+            assert!(harness.picker.state.is_pinned(&old.key, &live.name));
+            harness.picker.selection = Selection::SessionHistory(old.key.clone());
+            harness.picker.rebuild();
+            harness.press(&["enter"]);
+            let history = harness.rendered(120, 40);
+            assert!(history.contains("Cached · cached-project"), "{history}");
             let remembered = harness
                 .picker
                 .entries
@@ -948,7 +959,7 @@ fn continuity_explicit_username_change_authorizes_only_its_confirmed_route() {
 }
 
 #[test]
-fn continuity_cached_selection_attaches_exact_runtime_in_its_browse_section() {
+fn continuity_cached_history_selection_attaches_exact_runtime() {
     let computer = worker("local", "Laptop");
     let target = session("$3", "project");
     let other = session("$9", "different-work");
@@ -956,63 +967,38 @@ fn continuity_cached_selection_attaches_exact_runtime_in_its_browse_section() {
         vec![computer.clone()],
         vec![ready(&computer, vec![target.clone(), other.clone()])],
     );
-    harness.picker.persist_group(GroupChange::Create {
-        name: "Project group",
-        sessions: &[SessionKey {
-            worker: "local".into(),
-            session: "project".into(),
-        }],
-    });
-    harness.picker.persist_state(StateChange::TogglePin {
-        worker: "local",
-        session: "project",
-    });
-    let group = harness.picker.state.groups.groups[0].id;
-    for section in [
+    harness
+        .picker
+        .update(Message::Checked(ready(&computer, vec![])));
+    harness.select_history("local");
+    harness.press(&["enter"]);
+    let selected = Selection::Cached(
+        WorkspaceHost::from_worker(&computer),
+        WorkId::Runtime(Identity::from_session(&target)),
         WorkSection::Computer,
-        WorkSection::Pinned,
-        WorkSection::Group(group),
-    ] {
+    );
+    harness.picker.selection = selected.clone();
+    harness.picker.rebuild();
+    assert_eq!(
         harness
             .picker
-            .update(Message::Checked(ready(&computer, vec![])));
-        if section == WorkSection::Computer {
-            harness.select_history("local");
-            harness.press(&["enter"]);
-        }
-        let selected = Selection::Cached(
-            WorkspaceHost::from_worker(&computer),
-            WorkId::Runtime(Identity::from_session(&target)),
-            section,
-        );
-        harness.picker.selection = selected.clone();
-        harness.picker.rebuild();
-        assert_eq!(
-            harness
-                .picker
-                .selection_of(harness.picker.current_row().unwrap()),
-            selected
-        );
-        harness.picker.update(Message::Checked(ready(
-            &computer,
-            vec![other.clone(), target.clone()],
-        )));
-        assert_eq!(harness.picker.selection, selected);
-        let expected = match section {
-            WorkSection::Computer => RowKind::Session,
-            WorkSection::Pinned => RowKind::Pinned,
-            WorkSection::Group(group) => RowKind::GroupSession(group),
-        };
-        assert!(harness.picker.current_row().unwrap().kind == expected);
-        let Some(Command::Launch(choice)) = harness
-            .picker
-            .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-        else {
-            panic!("fresh exact cached target must become attachable");
-        };
-        assert_eq!(choice.worker, computer);
-        assert_eq!(choice.session, Some(target.clone()));
-    }
+            .selection_of(harness.picker.current_row().unwrap()),
+        selected
+    );
+    harness.picker.update(Message::Checked(ready(
+        &computer,
+        vec![other, target.clone()],
+    )));
+    assert_eq!(harness.picker.selection, selected);
+    assert!(harness.picker.current_row().unwrap().kind == RowKind::Session);
+    let Some(Command::Launch(choice)) = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    else {
+        panic!("fresh exact cached target must become attachable");
+    };
+    assert_eq!(choice.worker, computer);
+    assert_eq!(choice.session, Some(target));
 }
 
 #[test]

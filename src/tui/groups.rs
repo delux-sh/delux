@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -45,6 +45,7 @@ impl Picker {
             | RowKind::ComputerHeading
             | RowKind::CreateSession
             | RowKind::SessionHistory(_)
+            | RowKind::Reconnect { .. }
             | RowKind::Session
             | RowKind::GroupSession(_)
             | RowKind::Pinned
@@ -61,9 +62,6 @@ impl Picker {
                 session: work.name.clone(),
             });
         }
-        if let RowKind::Unavailable(index) = row.kind {
-            return self.unavailable.get(index).cloned();
-        }
         let session = self.session(row)?;
         Some(SessionKey {
             worker: self.entries[row.entry].worker.key.clone(),
@@ -76,9 +74,6 @@ impl Picker {
             return self
                 .session_key(row)
                 .is_some_and(|key| self.marked.contains(&key));
-        }
-        if let RowKind::Unavailable(index) = row.kind {
-            return self.marked.contains(&self.unavailable[index]);
         }
         self.session(row).is_some_and(|session| {
             self.marked.iter().any(|key| {
@@ -116,11 +111,48 @@ impl Picker {
         self.state.groups.collapsed.contains(&group)
     }
 
+    pub(super) fn reconnect_entry(&self, worker: &str, name: &str) -> Option<usize> {
+        self.entries.iter().position(|entry| {
+            if entry.worker.key != worker
+                || entry.status() == Status::Ready
+                || !self.host_in_scope(&entry.worker)
+                || !self.can_probe(&entry.worker)
+            {
+                return false;
+            }
+            let mut observed = false;
+            for work in &self.continuity.catalog.work {
+                if work.host.key == worker && work.name == name {
+                    observed = true;
+                    if work.host.matches(&entry.worker) {
+                        return true;
+                    }
+                }
+            }
+            !observed
+        })
+    }
+
+    pub(super) fn push_reconnect(rows: &mut Vec<Row>, entry: usize, section: WorkSection) {
+        for row in rows.iter_mut() {
+            if row.entry == entry
+                && let RowKind::Reconnect {
+                    count,
+                    section: current,
+                } = &mut row.kind
+                && *current == section
+            {
+                *count += 1;
+                return;
+            }
+        }
+        rows.push(Row::new(RowKind::Reconnect { count: 1, section }, entry, 0));
+    }
+
     pub(super) fn append_group_rows(&mut self, query: &str) {
         let matches =
             |text: &str| query.is_empty() || caseless::default_case_fold_str(text).contains(query);
         let mut children: BTreeMap<GroupId, Vec<Row>> = BTreeMap::new();
-        let mut live = HashSet::new();
         for (i, entry) in self.entries.iter().enumerate() {
             for (j, session) in entry.sessions().iter().enumerate() {
                 let Some(group) = self
@@ -130,7 +162,6 @@ impl Picker {
                 else {
                     continue;
                 };
-                live.insert((entry.worker.key.as_str(), session.name.as_str()));
                 if matches(self.group_name(Some(group)))
                     || matches(&session.name)
                     || matches(&entry.worker.name)
@@ -145,75 +176,24 @@ impl Picker {
                 }
             }
         }
-        for (index, work) in self.continuity.catalog.work.iter().enumerate() {
-            if !self.work_is_cached(work) {
-                continue;
-            }
-            live.insert((work.host.key.as_str(), work.name.as_str()));
-            let Some(group) = self.state.groups.group_for(&work.host.key, &work.name) else {
-                continue;
-            };
-            if matches(self.group_name(Some(group)))
-                || matches(&work.name)
-                || matches(&work.host.name)
-                || matches(&work.host.key)
-                || work.host.destination.as_deref().is_some_and(matches)
-            {
-                children.entry(group).or_default().push(Row::new(
-                    RowKind::Cached(index, WorkSection::Group(group)),
-                    usize::MAX,
-                    0,
-                ));
-            }
-        }
-        self.unavailable.clear();
         for (worker, sessions) in &self.state.groups.memberships {
-            if !self.host_in_scope(
-                &self
-                    .entries
-                    .iter()
-                    .find(|entry| entry.worker.key == *worker)
-                    .map(|entry| entry.worker.clone())
-                    .unwrap_or(crate::workers::Worker {
-                        key: worker.clone(),
-                        name: worker.clone(),
-                        destination: Some(worker.clone()),
-                        online: None,
-                    }),
-            ) {
-                continue;
-            }
-            let entry = self
-                .entries
-                .iter()
-                .find(|entry| entry.worker.key == *worker);
-            if entry.is_some_and(|entry| entry.status() == Status::Ready) {
-                continue;
-            }
             for (session, group) in sessions {
-                if live.contains(&(worker.as_str(), session.as_str())) {
+                let Some(index) = self.reconnect_entry(worker, session) else {
                     continue;
-                }
-                if !matches(self.group_name(Some(*group)))
-                    && !matches(session)
-                    && !matches(worker)
-                    && !entry.is_some_and(|entry| {
-                        matches(&entry.worker.name)
-                            || entry.worker.destination.as_deref().is_some_and(matches)
-                    })
+                };
+                let entry = &self.entries[index];
+                if matches(self.group_name(Some(*group)))
+                    || matches(session)
+                    || matches(worker)
+                    || matches(&entry.worker.name)
+                    || entry.worker.destination.as_deref().is_some_and(matches)
                 {
-                    continue;
+                    Self::push_reconnect(
+                        children.entry(*group).or_default(),
+                        index,
+                        WorkSection::Group(*group),
+                    );
                 }
-                let index = self.unavailable.len();
-                self.unavailable.push(SessionKey {
-                    worker: worker.clone(),
-                    session: session.clone(),
-                });
-                children.entry(*group).or_default().push(Row::new(
-                    RowKind::Unavailable(index),
-                    0,
-                    0,
-                ));
             }
         }
         let mut heading_added = false;
@@ -261,7 +241,12 @@ impl Picker {
 
     fn selected_group(&self) -> Option<GroupId> {
         let row = self.current_row()?;
-        if let RowKind::GroupHeader(group) = row.kind {
+        if let RowKind::GroupHeader(group)
+        | RowKind::Reconnect {
+            section: WorkSection::Group(group),
+            ..
+        } = row.kind
+        {
             return Some(group);
         }
         let key = self.session_key(row)?;
@@ -473,6 +458,39 @@ impl Picker {
     }
 
     pub(super) fn group_screen(&self, row: Row) -> Option<Screen> {
+        if let RowKind::Reconnect { count, .. } = row.kind {
+            let entry = &self.entries[row.entry];
+            let worker = &entry.worker;
+            return Some(Screen {
+                label: format!("{count} saved session{}", if count == 1 { "" } else { "s" }),
+                detail: format!("{} · availability unknown", display(&worker.name, 120)),
+                lines: vec![
+                    Line::styled(
+                        format!(
+                            "Computer: {}",
+                            display(worker.destination.as_deref().unwrap_or(&worker.name), 200)
+                        ),
+                        theme::muted(),
+                    ),
+                    Line::styled("Saved names, not confirmed live sessions.", theme::muted()),
+                    Line::styled(
+                        if entry.status() == Status::Scanning || self.scanning {
+                            "Probing this computer; wait for results."
+                        } else if worker.destination.is_some() {
+                            "Enter/Tab: sign in and check. Sessions may have ended."
+                        } else {
+                            "Enter/Tab: rescan. Sessions may have ended."
+                        },
+                        theme::muted(),
+                    ),
+                    Line::styled(
+                        "Session history keeps individual observations.",
+                        theme::muted(),
+                    ),
+                ],
+                signal: Signal::Standby,
+            });
+        }
         let (label, detail, hint) = match row.kind {
             RowKind::Cached(index, _) => {
                 let work = &self.continuity.catalog.work[index];
@@ -505,14 +523,6 @@ impl Picker {
                 "Organize sessions across computers".into(),
                 "Enter: name a group. No session is created.",
             ),
-            RowKind::Unavailable(index) => {
-                let key = &self.unavailable[index];
-                (
-                    display(&key.session, 160),
-                    self.unavailable_detail(key),
-                    "Unavailable. r refresh · m move group.",
-                )
-            }
             _ => return None,
         };
         Some(Screen {
@@ -521,17 +531,6 @@ impl Picker {
             lines: vec![Line::styled(hint, theme::muted())],
             signal: Signal::Standby,
         })
-    }
-
-    fn unavailable_detail(&self, key: &SessionKey) -> String {
-        match self
-            .entries
-            .iter()
-            .find(|entry| entry.worker.key == key.worker)
-        {
-            Some(entry) => format!("{} · {}", display(&entry.worker.name, 120), entry.status()),
-            None => format!("{} · computer unavailable", display(&key.worker, 120)),
-        }
     }
 
     pub(super) fn render_group_row(
@@ -604,21 +603,19 @@ impl Picker {
                 ),
                 if inactive { style } else { self.tint.heading() },
             ))),
-            RowKind::Unavailable(index) => {
-                let key = &self.unavailable[index];
-                let host = self
-                    .entries
-                    .iter()
-                    .find(|entry| entry.worker.key == key.worker)
-                    .map_or(key.worker.as_str(), |entry| entry.worker.name.as_str());
-                let room = width.saturating_sub(19);
+            RowKind::Reconnect { count, .. } => {
+                let worker = &self.entries[row.entry].worker;
+                let full = format!("{count} saved session{}", if count == 1 { "" } else { "s" });
+                let label = if width
+                    >= full.len() + 3 + unicode_width::UnicodeWidthStr::width(worker.name.as_str())
+                {
+                    full
+                } else {
+                    format!("{count} saved")
+                };
+                let room = width.saturating_sub(label.len() + 3);
                 Some(ListItem::new(Line::styled(
-                    format!(
-                        "{} ? {} · {} unavailable",
-                        if self.row_marked(row) { "+" } else { " " },
-                        fit(&key.session, room / 2),
-                        fit(host, room - room / 2)
-                    ),
+                    format!("{label} · {}", fit(&worker.name, room)),
                     style,
                 )))
             }

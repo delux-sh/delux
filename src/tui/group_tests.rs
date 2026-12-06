@@ -196,12 +196,16 @@ fn groups_refresh_unavailable_and_rediscovery_preserve_target_and_never_fabricat
         "offline",
     )));
     assert!(harness.picker.selected_session().is_none());
-    assert!(harness.rendered(120, 30).contains("Cached"));
+    assert!(harness.rendered(120, 30).contains("1 saved session"));
     harness.press(&["enter"]);
-    assert!(harness.rendered(120, 30).contains("Work: alpha"));
-    harness.press(&["esc", "x", "f"]);
+    assert_eq!(
+        harness.picker.input.as_ref().unwrap().destination,
+        "user@buildbox"
+    );
+    harness.press(&["esc", "x", "f", " "]);
     assert!(harness.picker.ending.is_none());
-    assert!(harness.picker.state.is_pinned("right", "alpha"));
+    assert!(harness.picker.marked.is_empty());
+    assert!(!harness.picker.state.is_pinned("right", "alpha"));
     assert!(harness.launched().is_empty());
     assert_eq!(
         harness.picker.state.groups.group_for("right", "alpha"),
@@ -212,7 +216,13 @@ fn groups_refresh_unavailable_and_rediscovery_preserve_target_and_never_fabricat
         generation: harness.picker.generation,
         result: Ok(discovery(vec![left], String::new())),
     });
-    assert!(harness.rendered(120, 30).contains("Cached"));
+    assert!(
+        !harness
+            .picker
+            .rows
+            .iter()
+            .any(|row| matches!(row.kind, RowKind::Reconnect { .. }))
+    );
     assert!(harness.picker.activate().is_none());
     harness.press(&["esc"]);
     harness.picker.update(Message::Discovered {
@@ -478,10 +488,10 @@ fn groups_pinned_selection_cannot_jump_to_another_live_session_during_outage() {
         "offline",
     )));
     assert!(harness.picker.selected_session().is_none());
-    harness.press(&["enter"]);
+    assert!(harness.rendered(120, 40).contains("1 saved session"));
+    let command = harness.picker.activate();
+    assert!(matches!(command, Some(Command::Discover { .. })));
     assert!(harness.launched().is_empty());
-    assert!(harness.rendered(120, 40).contains("Work: alpha"));
-    harness.press(&["esc"]);
     assert_eq!(
         harness.picker.state.groups.group_for("left", "alpha"),
         Some(id)
@@ -489,9 +499,12 @@ fn groups_pinned_selection_cannot_jump_to_another_live_session_during_outage() {
     harness
         .picker
         .update(Message::Checked(ready(&left, vec![session("$8", "alpha")])));
-    harness.press(&["enter"]);
+    assert!(matches!(
+        harness.picker.current_row().unwrap().kind,
+        RowKind::Pinned
+    ));
     assert!(harness.launched().is_empty());
-    harness.press(&["esc", "g", "enter"]);
+    harness.press(&["enter"]);
     assert_eq!(harness.launched()[0].worker.key, "left");
     assert_eq!(harness.launched()[0].session.as_ref().unwrap().id, "$8");
 }
@@ -638,15 +651,12 @@ fn browse_sections_keep_groups_and_all_computers_together() {
     .collect();
     assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{view}");
     assert!(!view.contains("Ungrouped"), "{view}");
-    assert!(view.contains("unavailable"), "{view}");
+    assert!(view.contains("1 saved session"), "{view}");
     harness.press(&["g", "down", "down", "enter"]);
-    assert!(
-        !harness
-            .picker
-            .rows
-            .iter()
-            .any(|row| matches!(row.kind, RowKind::GroupSession(_) | RowKind::Unavailable(_)))
-    );
+    assert!(!harness.picker.rows.iter().any(|row| matches!(
+        row.kind,
+        RowKind::GroupSession(_) | RowKind::Reconnect { .. }
+    )));
     harness.press(&["down", "down", "enter"]);
     assert_eq!(harness.launched()[0].worker.key, "left");
     harness.press(&["G", "enter"]);
@@ -778,14 +788,7 @@ fn duplicate_rows_retain_their_section_across_refresh_filter_and_disappearance()
         harness
             .picker
             .update(Message::Checked(ready(&left, vec![])));
-        if matches!(kind, RowKind::AttentionSession | RowKind::Session) {
-            assert!(harness.picker.current_row().is_none());
-        } else {
-            assert!(matches!(
-                harness.picker.current_row().unwrap().kind,
-                RowKind::Cached(_, _)
-            ));
-        }
+        assert!(harness.picker.current_row().is_none());
         harness.press(&["enter"]);
         assert!(harness.launched().is_empty());
         assert!(harness.picker.creation.is_none());
@@ -1380,5 +1383,392 @@ fn trailing_create_actions_keep_targets_through_filter_rescan_and_reorder() {
         }
         assert!(harness.launched().is_empty());
         assert!(harness.picker.creation_pending.is_none());
+    }
+}
+
+fn reconnect_fixture() -> (Harness, Worker, GroupId) {
+    let local = worker("local", "Laptop");
+    let computer = remote("box", "d3vbox", "alice@d3vbox");
+    let (mut state, group) = grouped_state(&[
+        key("local", "running"),
+        key("box", "alpha"),
+        key("box", "beta"),
+    ]);
+    for name in ["alpha", "beta", "alpha"] {
+        state.pins.push(Pin {
+            worker: "box".into(),
+            session: name.into(),
+        });
+    }
+    let mut harness = Harness::with_state(
+        vec![local.clone(), computer.clone()],
+        vec![
+            ready(&local, vec![session("$1", "running")]),
+            ready(
+                &computer,
+                vec![session("$2", "alpha"), session("$3", "beta")],
+            ),
+        ],
+        state,
+    );
+    let mut replacement = session("$2", "alpha");
+    replacement.created += 1;
+    harness.picker.update(Message::Checked(ready(
+        &computer,
+        vec![replacement, session("$3", "beta")],
+    )));
+    harness.picker.update(Message::Checked(failed(
+        &computer,
+        Status::Unreachable,
+        "connection refused",
+    )));
+    (harness, computer, group)
+}
+
+fn select_reconnect(harness: &mut Harness, section: WorkSection) {
+    let index = harness.picker.rows.iter().position(|row| {
+        matches!(row.kind, RowKind::Reconnect { section: current, .. } if current == section)
+    }).expect("saved-session summary");
+    harness.picker.cursor = Some(index);
+    harness.picker.remember();
+}
+
+#[test]
+fn reconnect_summaries_count_names_filter_members_and_preserve_collapse() {
+    let (mut harness, _, group) = reconnect_fixture();
+    let view = harness.rendered(120, 40);
+    assert!(
+        view.contains("2 saved sessions") && !view.contains("3 saved sessions"),
+        "{view}"
+    );
+    assert!(
+        view.contains("running") && view.contains("d3vbox"),
+        "{view}"
+    );
+    assert!(
+        !view.contains("Cached") && !view.contains("alpha"),
+        "{view}"
+    );
+    select_reconnect(&mut harness, WorkSection::Group(group));
+    let selected = harness.picker.selection.clone();
+    for (query, count) in [("ALPHA", 1), ("beta", 1), ("Project", 2), ("d3vbox", 2)] {
+        harness.press(&["/", query]);
+        for section in [WorkSection::Pinned, WorkSection::Group(group)] {
+            assert!(harness.picker.rows.iter().any(|row| {
+                matches!(row.kind, RowKind::Reconnect { count: current, section: s } if current == count && s == section)
+            }), "{query}");
+        }
+        harness.press(&["esc"]);
+        assert_eq!(harness.picker.selection, selected);
+    }
+    harness
+        .picker
+        .persist_group(GroupChange::ToggleCollapsed(group));
+    harness.picker.rebuild();
+    assert!(harness.picker.current_row().is_none());
+    harness.press(&["enter"]);
+    assert!(harness.picker.input.is_none());
+    harness.press(&["/", "alpha"]);
+    assert!(harness.picker.current_row().is_some());
+    assert!(harness.picker.state.groups.collapsed.contains(&group));
+    harness.press(&["esc"]);
+    assert!(harness.picker.current_row().is_none());
+    harness
+        .picker
+        .persist_group(GroupChange::ToggleCollapsed(group));
+    harness.picker.rebuild();
+    assert_eq!(harness.picker.selection, selected);
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn reconnect_summary_sign_in_cancel_failure_and_refresh_keep_exact_section() {
+    for section_is_pin in [false, true] {
+        let (mut harness, computer, group) = reconnect_fixture();
+        let section = if section_is_pin {
+            WorkSection::Pinned
+        } else {
+            WorkSection::Group(group)
+        };
+        select_reconnect(&mut harness, section);
+        let selected = harness.picker.selection.clone();
+        let state = harness.picker.state.clone();
+        harness.press(&[" ", "f", "x", "m"]);
+        assert!(harness.picker.marked.is_empty());
+        assert!(harness.picker.ending.is_none());
+        let Some(super::super::groups::Dialog::Manage { sessions, cursor }) =
+            &harness.picker.group_dialog
+        else {
+            panic!("group management");
+        };
+        assert!(sessions.is_empty());
+        assert_eq!(*cursor, if section_is_pin { 0 } else { 1 });
+        harness.press(&["esc", "tab"]);
+        let input = harness.picker.input.as_ref().unwrap();
+        assert!(input.connect);
+        assert_eq!(input.destination, "alice@d3vbox");
+        harness.press(&["esc"]);
+        assert_eq!(harness.picker.selection, selected);
+        assert_eq!(harness.picker.state.pins, state.pins);
+        assert_eq!(harness.picker.state.groups, state.groups);
+        assert!(harness.launched().is_empty());
+        harness.press(&["enter", "enter"]);
+        assert_eq!(harness.launched().len(), 1);
+        assert_eq!(harness.launched()[0].worker, computer);
+        assert!(harness.launched()[0].session.is_none());
+        harness.picker.update(Message::Checked(failed(
+            &computer,
+            Status::AuthRequired,
+            "permission denied",
+        )));
+        assert_eq!(harness.picker.selection, selected);
+        assert!(matches!(
+            harness.picker.current_row().unwrap().kind,
+            RowKind::Reconnect { count: 2, .. }
+        ));
+        let command = harness.picker.rescan(false);
+        assert!(matches!(command, Command::Discover { .. }));
+        assert!(harness.picker.activate().is_none());
+        assert!(harness.picker.notice.contains("Still probing"));
+        assert!(harness.picker.input.is_none());
+        harness.picker.update(Message::Checked(ready(
+            &computer,
+            vec![session("$9", "beta"), session("$8", "alpha")],
+        )));
+        let row = harness.picker.current_row().unwrap();
+        assert!(match section {
+            WorkSection::Pinned => row.kind == RowKind::Pinned,
+            WorkSection::Group(id) => row.kind == RowKind::GroupSession(id),
+            WorkSection::Computer => false,
+        });
+        assert_eq!(harness.picker.selected_session().unwrap().0, computer);
+        assert_eq!(harness.launched().len(), 1, "refresh must not attach");
+    }
+}
+
+#[test]
+fn reconnect_summaries_exclude_ended_absent_retired_and_out_of_scope_routes() {
+    for change in ["ready", "absent", "route", "local-only", "invalid"] {
+        let (mut harness, computer, _) = reconnect_fixture();
+        let state = harness.picker.state.clone();
+        match change {
+            "ready" => {
+                harness
+                    .picker
+                    .update(Message::Checked(ready(&computer, vec![])));
+            }
+            "absent" => {
+                harness.picker.update(Message::Discovered {
+                    generation: harness.picker.generation,
+                    result: Ok(discovery(vec![], String::new())),
+                });
+            }
+            "route" => {
+                let replacement = remote("box", "d3vbox", "other@replacement");
+                harness.picker.update(Message::Discovered {
+                    generation: harness.picker.generation,
+                    result: Ok(discovery(vec![replacement.clone()], String::new())),
+                });
+                harness.picker.update(Message::Checked(failed(
+                    &replacement,
+                    Status::AuthRequired,
+                    "sign in",
+                )));
+            }
+            "local-only" => {
+                let mut report = discovery(vec![computer], String::new());
+                report.scope = crate::workers::DiscoveryScope::new(
+                    &Default::default(),
+                    &crate::options::Options {
+                        local_only: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                harness.picker.update(Message::Discovered {
+                    generation: harness.picker.generation,
+                    result: Ok(report),
+                });
+            }
+            "invalid" => {
+                harness.picker.update(Message::Discovered {
+                    generation: harness.picker.generation,
+                    result: Err("configuration unavailable".into()),
+                });
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            !harness
+                .picker
+                .rows
+                .iter()
+                .any(|row| matches!(row.kind, RowKind::Reconnect { .. })),
+            "{change}"
+        );
+        assert_eq!(harness.picker.state.pins, state.pins);
+        assert_eq!(harness.picker.state.groups, state.groups);
+        assert!(harness.launched().is_empty());
+        if change == "ready" {
+            harness.select_history("box");
+            harness.press(&["enter"]);
+            let view = harness.rendered(120, 40);
+            assert!(view.contains("Cached") && view.contains("alpha"), "{view}");
+        }
+    }
+}
+
+#[test]
+fn reconnect_activation_rechecks_scope_and_prompt_rechecks_route() {
+    let (mut harness, computer, group) = reconnect_fixture();
+    select_reconnect(&mut harness, WorkSection::Group(group));
+    harness.picker.continuity.probe_targets.clear();
+    assert!(harness.picker.activate().is_none());
+    assert!(harness.picker.input.is_none());
+    assert!(harness.picker.notice.contains("remembered only"));
+    harness
+        .picker
+        .continuity
+        .probe_targets
+        .push(crate::state::WorkspaceHost::from_worker(&computer));
+    harness.press(&["enter"]);
+    assert!(harness.picker.input.is_some());
+    let replacement = remote("box", "d3vbox", "other@replacement");
+    harness.picker.update(Message::Discovered {
+        generation: harness.picker.generation,
+        result: Ok(discovery(vec![replacement], String::new())),
+    });
+    harness.press(&["enter"]);
+    assert!(harness.launched().is_empty());
+    assert!(harness.picker.notice.contains("changed"));
+    harness.press(&["esc"]);
+    assert!(harness.picker.input.is_none());
+}
+
+#[test]
+fn reconnect_summary_mouse_selects_then_connects_and_compact_hints_name_action() {
+    let (mut harness, _, group) = reconnect_fixture();
+    for width in [60, 100, 120] {
+        select_reconnect(&mut harness, WorkSection::Group(group));
+        let view = harness.rendered(width, 30);
+        assert!(
+            view.contains("d3vbox") && view.contains("reconnect"),
+            "{view}"
+        );
+        assert!(
+            !view.contains("end session") && !view.contains("space select"),
+            "{view}"
+        );
+    }
+    let screen = harness.picker.screen();
+    assert!(screen.detail.contains("unknown"));
+    assert!(
+        screen
+            .lines
+            .iter()
+            .any(|line| line.to_string().contains("alice@d3vbox"))
+    );
+    let computer = harness
+        .picker
+        .entries
+        .iter()
+        .position(|entry| entry.worker.key == "box")
+        .unwrap();
+    let original = std::mem::replace(
+        &mut harness.picker.entries[computer].worker.name,
+        "group-fixture".into(),
+    );
+    let compact = harness.rendered(80, 24);
+    assert!(compact.contains("2 saved · group-fixture"), "{compact}");
+    harness.picker.entries[computer].worker.name = original;
+    harness.press(&["g"]);
+    harness.buffer(120, 40);
+    let index = harness.picker.rows.iter().position(|row| {
+        matches!(row.kind, RowKind::Reconnect { section: WorkSection::Group(id), .. } if id == group)
+    }).unwrap();
+    let click = harness.row_click(index);
+    assert!(harness.picker.mouse(click).is_none());
+    assert!(harness.picker.input.is_none());
+    assert!(harness.launched().is_empty());
+    assert!(harness.picker.mouse(click).is_none());
+    assert_eq!(
+        harness.picker.input.as_ref().unwrap().destination,
+        "alice@d3vbox"
+    );
+    harness.press(&["esc", "i"]);
+    assert!(matches!(
+        harness.picker.continuity.panel,
+        Some(super::super::continuity::Panel::Computer(_))
+    ));
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn reconnect_all_offline_and_empty_groups_keep_metadata_without_session_actions() {
+    let computer = remote("box", "d3vbox", "alice@d3vbox");
+    let (mut state, group) =
+        grouped_state(&[key("box", "never-observed"), key("missing", "absent")]);
+    state
+        .groups
+        .apply(GroupChange::Create {
+            name: "Empty",
+            sessions: &[],
+        })
+        .unwrap();
+    let mut harness = Harness::with_state(
+        vec![computer.clone()],
+        vec![failed(&computer, Status::Unreachable, "offline")],
+        state,
+    );
+    let view = harness.rendered(120, 30);
+    assert!(
+        view.contains("Project") && view.contains("Empty") && view.contains("1 saved session"),
+        "{view}"
+    );
+    assert!(
+        !view.contains("never-observed") && !view.contains("absent"),
+        "{view}"
+    );
+    select_reconnect(&mut harness, WorkSection::Group(group));
+    harness.press(&[" ", "f", "x", "enter"]);
+    assert!(harness.picker.marked.is_empty());
+    assert!(harness.picker.state.pins.is_empty());
+    assert!(harness.picker.ending.is_none());
+    assert_eq!(
+        harness.picker.input.as_ref().unwrap().destination,
+        "alice@d3vbox"
+    );
+    assert_eq!(
+        harness.picker.state.groups.group_for("missing", "absent"),
+        Some(group)
+    );
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn reconnect_sign_in_terminal_failure_and_cancel_preserve_group_selection() {
+    let _environment = crate::test_support::env_read();
+    for result in [Ok(exit_codes::INTERRUPTED), Err("Connection lost".into())] {
+        let mut harness = sign_in_harness();
+        harness.picker.persist_group(GroupChange::Create {
+            name: "Remote work",
+            sessions: &[key("box", "saved-name")],
+        });
+        let group = harness.picker.state.groups.groups[0].id;
+        harness.picker.rebuild();
+        select_reconnect(&mut harness, WorkSection::Group(group));
+        let selected = harness.picker.selection.clone();
+        harness.picker.terminal_focused = false;
+        assert!(harness.picker.activate().is_none());
+        assert!(harness.picker.terminal_focused);
+        assert!(harness.picker.input.is_none());
+        assert!(harness.picker.finish_terminal(result).is_none());
+        assert_eq!(harness.picker.selection, selected);
+        assert!(harness.picker.active.is_none());
+        assert!(matches!(
+            harness.picker.current_row().unwrap().kind,
+            RowKind::Reconnect { count: 1, .. }
+        ));
+        assert!(harness.launched().is_empty());
     }
 }

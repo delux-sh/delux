@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import signal
@@ -53,6 +54,7 @@ class Journey:
                                'set-window-option -g remain-on-exit on\n')
         self.group_path = self.local / "state/delux/state.json.groups.json"
         self.state_path = self.local / "state/delux/state.json"
+        self.continuity_path = self.local / "state/delux/state.json.continuity.json"
         self.picker_started = False
         self.record("binary", path=str(binary), sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
 
@@ -119,6 +121,7 @@ class Journey:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
         user = self.run("/usr/bin/id", "-un").stdout.strip()
+        self.ssh_port, self.ssh_user = port, user
         force = self.root / "remote-command"
         assignments = " ".join(shlex.quote(f"{key}={value}") for key, value in self.remote_env.items())
         force.write_text(f'#!/bin/sh\nexec /usr/bin/env -i {assignments} /bin/sh -c "$SSH_ORIGINAL_COMMAND"\n')
@@ -143,19 +146,41 @@ class Journey:
         wrapper = self.bin / "ssh"
         wrapper.write_text(f'#!/bin/sh\nexec /usr/bin/ssh -F {shlex.quote(str(client_config))} "$@"\n')
         wrapper.chmod(0o700)
-        log = (self.evidence / "sshd.log").open("w")
-        self.sshd = subprocess.Popen(["/usr/sbin/sshd", "-D", "-e", "-f", str(config)],
-                                     env=self.remote_env, stdin=subprocess.DEVNULL,
-                                     stdout=subprocess.DEVNULL, stderr=log)
+        self.listen_ssh()
+
+    def listen_ssh(self):
+        log = (self.evidence / "sshd.log").open("a")
+        self.sshd = subprocess.Popen(
+            ["/usr/sbin/sshd", "-D", "-e", "-f", str(self.root / "sshd_config")],
+            env=self.remote_env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=log)
         log.close()
         def listening():
             require(self.sshd.poll() is None, "private sshd exited; inspect sshd.log")
-            try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                    return True
-            except OSError:
-                return False
+            return self.ssh_listening()
         self.wait("private loopback SSH listener", listening)
+
+    def ssh_listening(self):
+        try:
+            with socket.create_connection(("127.0.0.1", self.ssh_port), timeout=0.2):
+                return True
+        except OSError:
+            return False
+
+    def close_ssh_masters(self):
+        for control in (self.local / "delux").glob("*/*"):
+            if control.is_socket():
+                self.run(self.bin / "ssh", "-S", control, "-O", "exit", "group-fixture", check=False)
+
+    def pause_ssh(self):
+        self.sshd.terminate()
+        self.sshd.wait(timeout=5)
+        self.close_ssh_masters()
+        self.wait("private loopback SSH listener stopped", lambda: not self.ssh_listening())
+        result = self.run(self.bin / "ssh", "-o", "ConnectTimeout=2", "group-fixture", "true",
+                          check=False)
+        require(result.returncode != 0 and "Connection refused" in result.stderr,
+                "private remote is still reachable after stopping its listener")
 
     def identities(self):
         return [self.control(server, "list-panes", "-a", "-F",
@@ -476,6 +501,208 @@ class Journey:
         self.quit()
         self.record("group-journey-passed", group_ids=[multiples, parity])
 
+    def saved_pins(self):
+        if not self.state_path.exists():
+            return []
+        return json.loads(self.state_path.read_text()).get("pins", [])
+
+    def remote_work(self):
+        if not self.continuity_path.exists():
+            return []
+        return [work for work in json.loads(self.continuity_path.read_text())["work"]
+                if work["host"]["key"] == "group-fixture"]
+
+    def remote_work_identities(self):
+        return sorted((work["name"], json.dumps(work["host"], sort_keys=True),
+                       json.dumps(work["id"], sort_keys=True),
+                       json.dumps(work["runtime"], sort_keys=True)) for work in self.remote_work())
+
+    def select_remote_session(self, name):
+        self.find("group-fixture")
+        matches = [(index, row) for index, row in self.sidebar_rows()
+                   if re.search(rf"\b{re.escape(name)}\b", row)]
+        require(matches, f"remote {name} is not visible in the host-filtered list")
+        index, row = matches[-1]
+        if "❯" not in row:
+            self.click_at(5, index, f"remote {name}")
+        self.wait(f"remote {name} selected without attaching", lambda:
+                  any(row_index == index and "❯" in text
+                      for row_index, text in self.sidebar_rows()))
+
+    def top_rows(self):
+        rows = self.sidebar()
+        end = next((index for index, row in enumerate(rows)
+                    if row in ("Computers", "Other computers")), len(rows))
+        return rows[:end]
+
+    def reconnect_counts(self):
+        return [int(match[1]) for row in self.top_rows()
+                if (match := re.search(r"\b(\d+) saved(?: sessions?)?\b", row))]
+
+    def wait_sign_in(self):
+        self.wait("reconnect opens the existing remote username prompt", lambda:
+                  f"Remote username: {self.ssh_user}" in self.screen()
+                  and "group-fixture" in self.screen()
+                  and "Reading SSH settings" not in self.screen())
+
+    def exercise_reconnect(self):
+        group_name = "Reconnect lab"
+        expected_pins = [{"computer": "group-fixture", "session": name}
+                         for name in ("alpha", "gamma")]
+        for name, pin in zip(("alpha", "gamma"), expected_pins):
+            self.select_remote_session(name)
+            self.keys("f")
+            self.wait(f"remote {name} pinned through the picker", lambda pin=pin:
+                      pin in self.saved_pins())
+            self.keys("Space")
+        self.keys("m")
+        self.wait("both remote sessions selected for grouping", lambda:
+                  "Groups · 2 selected" in self.screen())
+        self.keys("n")
+        self.wait("reconnect group name input", lambda:
+                  "Create group" in self.screen() and "Name:" in self.screen())
+        self.text(group_name)
+        self.keys("Enter")
+        self.wait("remote pair assigned to the UI-created group", lambda:
+                  any(group["name"] == group_name for group in self.catalog().get("groups", []))
+                  and all(self.assigned("group-fixture", name) == self.group_id(group_name)
+                          for name in ("alpha", "gamma")))
+        group = self.group_id(group_name)
+        self.clear_filter()
+        self.wait("real discovery persisted both remote observations", lambda:
+                  {"alpha", "gamma"} <= {work["name"] for work in self.remote_work()})
+        before_sessions = self.identities()
+        before_work = self.remote_work_identities()
+        before_groups = self.catalog()
+        before_state = json.loads(self.state_path.read_text())
+        self.snapshot("reconnect-live")
+        self.quit()
+        self.launch()
+        require(self.catalog() == before_groups, "restart changed reconnect group metadata")
+        require(json.loads(self.state_path.read_text()) == before_state,
+                "restart changed saved pins")
+        self.pause_ssh()
+        require(self.identities() == before_sessions, "SSH outage changed tmux identities")
+        self.keys("r")
+        self.wait("offline pins and group each aggregate two saved sessions", lambda:
+                  self.inventory_settled() and self.reconnect_counts() == [2, 2])
+        self.click_sidebar("Session history")
+        self.wait("expanded history retains both individual cached observations", lambda:
+                  all(any(f"Cached · {name}" in row for row in self.sidebar()[len(self.top_rows()):])
+                      for name in ("alpha", "gamma")))
+        self.find("group-fixture")
+        self.wait("host search retains both reconnect summaries", lambda:
+                  self.reconnect_counts() == [2, 2])
+        require(not any(re.search(r"\b(alpha|gamma)\b", row) for row in self.top_rows()),
+                "individual cached remote sessions leaked into Pins or Groups")
+        rows = self.sidebar()
+        history = rows[len(self.top_rows()):]
+        require(all(any(name in row for row in history) for name in ("alpha", "gamma")),
+                "filtered computer history lost detailed remote observations")
+        self.snapshot("reconnect-offline")
+        self.find("gamma")
+        self.wait("member-name search counts only its matching saved session", lambda:
+                  self.reconnect_counts() == [1, 1])
+        require(not any(re.search(r"\b(alpha|gamma)\b", row) for row in self.top_rows()),
+                "member-name search exposed individual cached rows in top sections")
+        self.snapshot("reconnect-member-search")
+        self.find(group_name)
+        self.wait("group-name search retains both matching members", lambda:
+                  self.reconnect_counts() == [2, 2])
+        self.snapshot("reconnect-group-search")
+        self.clear_filter()
+        self.click_sidebar(group_name)
+        self.wait("offline group collapse saved", lambda: group in self.catalog()["collapsed"])
+        self.wait("collapsed group hides only its own summary", lambda:
+                  self.reconnect_counts() == [2])
+        self.find(group_name)
+        self.wait("group search temporarily reveals collapsed reconnect members", lambda:
+                  self.reconnect_counts() == [2, 2])
+        require(group in self.catalog()["collapsed"], "search rewrote group collapse preference")
+        self.clear_filter()
+        self.click_sidebar(group_name)
+        self.wait("offline group expansion saved", lambda: group not in self.catalog()["collapsed"])
+        self.find("group-fixture")
+        self.keys("Home")
+        self.control(self.viewer, "resize-window", "-t", "picker:0", "-x", "80", "-y", "24")
+        self.wait("compact reconnect summaries retain count, destination, and action", lambda:
+                  len(self.screen().splitlines()) == 24 and self.reconnect_counts() == [2, 2]
+                  and "group-fixture" in self.screen() and "reconnect" in self.screen().lower()
+                  and "enter" in self.screen().lower())
+        require(all("group-fixture" in row for row in self.top_rows()
+                    if re.search(r"\b2 saved(?: sessions?)?\b", row)),
+                "compact summary truncated its destination")
+        screen = self.screen().lower()
+        require(any(word in screen for word in ("unknown", "unverified", "not verified", "not live")),
+                "compact reconnect preview does not explain unknown session liveness")
+        footer = screen.splitlines()[-1]
+        require(not re.search(r"\b(pin|unpin|end|mark)\b", footer),
+                "aggregate footer advertises individual-session actions")
+        self.snapshot("reconnect-80x24")
+        self.control(self.viewer, "resize-window", "-t", "picker:0", "-x", "120", "-y", "40")
+        self.wait("full reconnect list restored", lambda: len(self.screen().splitlines()) == 40)
+        self.keys("f", "Space", "x", "m")
+        self.wait("aggregate cannot be pinned, marked, or ended as a session", lambda:
+                  "Groups · 0 selected" in self.screen())
+        require(json.loads(self.state_path.read_text()) == before_state,
+                "pinning a reconnect summary changed saved session pins")
+        self.keys("Escape")
+        self.wait("aggregate action check returns to Browse", lambda:
+                  self.reconnect_counts() == [2, 2])
+        self.keys("Home")
+        summary_rows = [(index, row) for index, row in self.sidebar_rows()
+                        if re.search(r"\b2 saved(?: sessions?)?\b", row)]
+        require(len(summary_rows) == 2, "expected one summary in Pins and one in the group")
+        group_row = summary_rows[1][0]
+        self.click_at(5, group_row, "first click selects the group reconnect summary")
+        self.wait("first summary click selects without opening sign-in", lambda:
+                  any(index == group_row and "❯" in row for index, row in self.sidebar_rows())
+                  and "Remote username:" not in self.screen())
+        self.click_at(5, group_row, "second click reconnects")
+        self.wait_sign_in()
+        self.snapshot("reconnect-prompt")
+        self.keys("Escape")
+        self.wait("Escape cancels reconnect and retains selected group summary", lambda:
+                  "Remote username:" not in self.screen() and self.reconnect_counts() == [2, 2]
+                  and any(index == group_row and "❯" in row for index, row in self.sidebar_rows()))
+        require(self.catalog() == before_groups, "cancelled reconnect changed group metadata")
+        require(self.remote_work_identities() == before_work,
+                "offline discovery discarded or replaced remote observations")
+        self.keys("Tab")
+        self.wait_sign_in()
+        self.keys("Enter")
+        self.wait("offline reconnect reports unreachable and retains both summaries", lambda:
+                  "group-fixture: unreachable" in self.screen()
+                  and "Remote username:" not in self.screen()
+                  and self.reconnect_counts() == [2, 2])
+        require(self.identities() == before_sessions, "failed reconnect changed tmux identities")
+        self.snapshot("reconnect-failed")
+        self.listen_ssh()
+        self.keys("Home", "Enter")
+        self.wait_sign_in()
+        self.keys("Enter")
+        self.wait("summary reconnect restores live sessions without auto-attaching", lambda:
+                  "group-fixture is ready" in self.screen()
+                  and "Remote username:" not in self.screen() and not self.reconnect_counts())
+        self.clear_filter()
+        self.wait("original remote pair returns to both Pins and its group", lambda:
+                  all(sum(name in row for row in self.top_rows()) == 2
+                      for name in ("alpha", "gamma")))
+        require(self.identities() == before_sessions, "reconnect replaced a tmux session or pane")
+        require(self.remote_work_identities() == before_work, "reconnect changed observed runtime identities")
+        require(self.catalog() == before_groups, "reconnect changed group identities or memberships")
+        require(json.loads(self.state_path.read_text()) == before_state, "reconnect changed saved pins")
+        for server in self.sockets:
+            require(all(line == "0" for line in self.control(
+                server, "list-sessions", "-F", "#{session_attached}").stdout.splitlines()),
+                "reconnect attached to a session without consent")
+        self.snapshot("reconnect-restored")
+        shutil.copyfile(self.group_path, self.evidence / "reconnect-groups.json")
+        shutil.copyfile(self.state_path, self.evidence / "reconnect-pins.json")
+        shutil.copyfile(self.continuity_path, self.evidence / "reconnect-continuity.json")
+        self.record("reconnect-journey-passed", group=group, identities=before_work)
+        self.quit()
+
     def quit(self):
         self.keys("q")
         self.wait("clean picker exit", lambda: self.control(
@@ -489,9 +716,7 @@ class Journey:
             self.snapshot("cleanup")
         for server in [self.viewer, *self.sockets]:
             self.control(server, "kill-server", check=False)
-        for control in (self.local / "delux").glob("*/*"):
-            if control.is_socket():
-                self.run(self.bin / "ssh", "-S", control, "-O", "exit", "group-fixture", check=False)
+        self.close_ssh_masters()
         if self.sshd is not None:
             self.sshd.terminate()
             self.sshd.wait(timeout=5)
@@ -510,12 +735,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--evidence", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--reconnect-only", action="store_true",
+                      help="run only the saved-session reconnect continuation with UI-created groups")
+    mode.add_argument("--groups-only", action="store_true",
+                      help="run the original group creation, editing, and embedded-session journey")
     args = parser.parse_args()
     binary = args.binary.resolve()
     evidence = args.evidence.resolve()
     require(binary.is_file(), "build Delux before running this journey")
     evidence.mkdir(parents=True, exist_ok=False)
-    root = Path(tempfile.mkdtemp(prefix="dg-", dir="/tmp")).resolve()
+    root = Path(tempfile.mkdtemp(prefix="dg-", dir="/tmp"))
     journey = None
     summary = {"passed": False, "cleanup_passed": False, "scratch": str(root), "binary": str(binary)}
     def interrupted(signum, _frame):
@@ -527,7 +757,12 @@ def main():
         journey = Journey(binary, evidence, root)
         journey.seed()
         journey.launch()
-        journey.exercise_groups()
+        if not args.reconnect_only:
+            journey.exercise_groups()
+        if not args.groups_only:
+            if not args.reconnect_only:
+                journey.launch()
+            journey.exercise_reconnect()
         summary["passed"] = True
     finally:
         signal.alarm(0)

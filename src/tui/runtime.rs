@@ -62,7 +62,9 @@ impl Picker {
             return self.update(Message::Attached(result.map(AttachOutcome::Exited)));
         }
         let active = self.active.take()?;
-        if self.terminal_focused {
+        if self.terminal_focused
+            && !matches!(&self.selection, Selection::Reconnect { host, .. } if host.matches(&active.worker))
+        {
             self.selection = Selection::Computer(active.worker.key.clone());
         }
         self.terminal_focused = false;

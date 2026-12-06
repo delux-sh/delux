@@ -198,7 +198,8 @@ impl Picker {
             }
             KeyCode::Tab => {
                 if self.current_row().is_some_and(|row| {
-                    self.session(row).is_some() || row.kind == RowKind::CreateSession
+                    self.session(row).is_some()
+                        || matches!(row.kind, RowKind::CreateSession | RowKind::Reconnect { .. })
                 }) {
                     return self.activate();
                 } else if self.active.is_some() {
@@ -882,6 +883,7 @@ impl Picker {
         if !matches!(
             row.kind,
             RowKind::Computer
+                | RowKind::Reconnect { .. }
                 | RowKind::Session
                 | RowKind::GroupSession(_)
                 | RowKind::Pinned

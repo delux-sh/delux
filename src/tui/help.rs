@@ -159,7 +159,7 @@ const SECTIONS: &[Section] = &[
             ),
             (
                 "Tab",
-                "From the list, open the selected live session or + New session… row; otherwise focus the connected terminal.",
+                "From the list, open the selected live session, reconnect summary or + New session… row; otherwise focus the connected terminal.",
             ),
             (
                 "Other keys / paste",
@@ -211,7 +211,7 @@ const SECTIONS: &[Section] = &[
             ),
             (
                 "Enter",
-                "Activate the selected row: open a live session, connect a computer, create, expand a group/history, or review cached work.",
+                "Activate the selected row: open a live session, reconnect a computer, create, expand a group/history, or review cached work. Saved-session summaries do not promise sessions are still running.",
             ),
             (
                 "1-9",
@@ -225,7 +225,7 @@ const SECTIONS: &[Section] = &[
             ),
             (
                 "Space",
-                "Mark/unmark the selected session or cached/unavailable work for grouping.",
+                "Mark/unmark the selected live session or individual cached work for grouping. Reconnect summaries are computer actions, not sessions.",
             ),
             ("m", "Manage groups / assign marked sessions."),
             ("f", "Toggle the selected session or cached work's pin."),
