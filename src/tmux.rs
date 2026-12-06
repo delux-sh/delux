@@ -538,8 +538,16 @@ created=$(command tmux -u -L default new-session -d -P -F '#{session_id} #{pid} 
     script.push_str(&creation_argument(&request.name.replace('#', "##")));
     script.push_str(" --");
     if !request.command.is_empty() {
-        script.push(' ');
-        script.push_str(&creation_argument(&request.command));
+        for argument in [
+            "/bin/sh",
+            "-c",
+            r#"if command -v direnv >/dev/null 2>&1; then exec direnv exec . "$SHELL" -c "$1"; fi; exec "$SHELL" -c "$1""#,
+            "delux",
+            &request.command,
+        ] {
+            script.push(' ');
+            script.push_str(&creation_argument(argument));
+        }
     }
     script.push_str(
         ") || exit 1\n\
@@ -1948,6 +1956,10 @@ esac
 
     impl Fixture {
         fn new() -> Option<Self> {
+            Self::with_environment(environment(&[]))
+        }
+
+        fn with_environment(mut env: Environment) -> Option<Self> {
             let Some(binary) = which("tmux") else {
                 eprintln!("skipping: tmux integration requires tmux");
                 return None;
@@ -1956,11 +1968,13 @@ esac
             let root = temp.path().join("#{pid},}'\t\n雪");
             fs::create_dir(&root).unwrap();
             fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-            let env = environment(&[
+            for (key, value) in [
                 ("TMUX_TMPDIR", root.as_os_str()),
                 ("TERM", OsStr::new("xterm")),
                 ("LC_ALL", OsStr::new("C")),
-            ]);
+            ] {
+                env.insert(key.into(), value.into());
+            }
             // Drop is installed before startup, including assertion failures.
             let fixture = Self {
                 env,
@@ -2612,6 +2626,156 @@ esac
             f.script(&preview_script(&created).unwrap()).status,
             SESSION_CHANGED
         );
+    }
+
+    #[test]
+    fn creation_commands_respect_direnv_and_configured_shell() {
+        let _env = env_read();
+        let temp = TempDir::new();
+        let bin = temp.path().join("bin");
+        let config = temp.path().join("config");
+        let data = temp.path().join("data");
+        for directory in [&bin, &config, &data] {
+            fs::create_dir(directory).unwrap();
+        }
+        for name in ["tmux", "bash", "base64", "tr", "sleep", "mkdir"] {
+            let Some(path) = which(name) else {
+                eprintln!("skipping: command creation requires {name}");
+                return;
+            };
+            symlink(path, bin.join(name)).unwrap();
+        }
+        let shell = fs::read_link(bin.join("bash")).unwrap();
+        let shell = shell.to_str().unwrap();
+        let env = [
+            ("PATH", bin.as_os_str()),
+            ("HOME", temp.path().as_os_str()),
+            ("XDG_CONFIG_HOME", config.as_os_str()),
+            ("DIRENV_CONFIG", config.as_os_str()),
+            ("XDG_DATA_HOME", data.as_os_str()),
+            ("OMP_PROFILE", OsStr::new("default")),
+            ("SHELL", OsStr::new("/bin/sh")),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect();
+        let Some(f) = Fixture::with_environment(env) else {
+            return;
+        };
+        let original = f.session();
+        f.must_tmux(&["set-option", "-g", "default-shell", shell]);
+        f.must_tmux(&["set-option", "-g", "remain-on-exit", "on"]);
+        for (index, (name, profile, expected, create_directory)) in [
+            ("without-direnv", Some("paritytech"), Some("default"), false),
+            ("allowed", Some("paritytech"), Some("paritytech"), false),
+            (
+                "created-child",
+                Some("parent-profile"),
+                Some("parent-profile"),
+                true,
+            ),
+            (
+                "other-project",
+                Some("other-profile"),
+                Some("other-profile"),
+                false,
+            ),
+            ("no-envrc", None, Some("default"), false),
+            ("blocked", Some("must-not-run"), None, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index == 1 {
+                let Some(direnv) = which("direnv") else {
+                    eprintln!("skipping: allowed/blocked envrc cases require real direnv");
+                    break;
+                };
+                symlink(direnv, bin.join("direnv")).unwrap();
+            }
+            let project = temp.path().join(name);
+            fs::create_dir(&project).unwrap();
+            if let Some(profile) = profile {
+                fs::write(
+                    project.join(".envrc"),
+                    format!("export OMP_PROFILE={profile}\n"),
+                )
+                .unwrap();
+                if index > 0 && expected.is_some() {
+                    let allowed = run(
+                        &f.env,
+                        bin.join("direnv"),
+                        &["allow", project.to_str().unwrap()],
+                    );
+                    assert_eq!(allowed.status, 0, "{allowed:?}");
+                }
+            }
+            let directory = if create_directory {
+                project.join("missing/child")
+            } else {
+                project
+            };
+            assert_eq!(directory.exists(), !create_directory);
+            let marker = directory.join("observed");
+            let request = NewSession {
+                name: name.into(),
+                directory: directory.to_str().unwrap().into(),
+                create_directory,
+                command: format!(
+                    "values=(configured shell); set -- --profile 'explicit profile'; \
+                     printf '%s\\n' \"${{values[*]}}\" \"$OMP_PROFILE\" \"$SHELL\" \"$(pwd -P)\" \"$@\" > {}; \
+                     exec sleep 120",
+                    shell_quote(marker.to_str().unwrap()),
+                ),
+            };
+            let result = f.script(&create_script(&request).unwrap());
+            assert_eq!(result.status, 0, "{name}: {result:?}");
+            let (created, _) = parse_created_session(&result.stdout).unwrap();
+            assert_eq!(created.server_pid, original.server_pid);
+            assert_eq!(created.socket_path, original.socket_path);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            if let Some(profile) = expected {
+                let expected = format!(
+                    "configured shell\n{profile}\n{shell}\n{}\n--profile\nexplicit profile\n",
+                    fs::canonicalize(&directory).unwrap().display(),
+                );
+                while fs::read_to_string(&marker).unwrap_or_default() != expected {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{name}: expected {expected:?}, observed {:?}",
+                        fs::read_to_string(&marker)
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+            } else {
+                loop {
+                    let pane = f.tmux(&[
+                        "display-message",
+                        "-p",
+                        "-t",
+                        &format!("{}:", created.id),
+                        "#{pane_dead} #{pane_dead_status}",
+                    ]);
+                    assert_eq!(pane.status, 0, "{pane:?}");
+                    if let Some(status) = pane.stdout.trim().strip_prefix("1 ") {
+                        assert_ne!(status.parse::<i32>().unwrap(), 0, "{pane:?}");
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "blocked direnv did not exit: {pane:?}"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(!marker.exists(), "blocked direnv ran the authored command");
+            }
+            let profile = f.tmux(&["show-environment", "-g", "OMP_PROFILE"]);
+            assert_eq!(profile.status, 0, "{profile:?}");
+            assert_eq!(profile.stdout.trim(), "OMP_PROFILE=default");
+            let configured_shell = f.tmux(&["show-option", "-gqv", "default-shell"]);
+            assert_eq!(configured_shell.status, 0, "{configured_shell:?}");
+            assert_eq!(configured_shell.stdout.trim(), shell);
+        }
     }
 
     #[test]
