@@ -80,8 +80,10 @@ Press `s` in Attention to **Set up reporting**. Delux checks native support and 
 | --- | --- |
 | ↑ / ↓ or `j` / `k` | Move |
 | `enter` | Open a session, sign in, or create on an empty ready computer |
-| `tab` | Open the highlighted session, reusing its connection if already attached |
+| `tab` | Open the highlighted session from the sidebar; ordinary completion/input inside either terminal |
 | `shift-tab` | Return to the list without disconnecting |
+| `F4` | Open a shell beside the connected session, or switch focus between shell and agent |
+| `shift-→` / `shift-←` | Focus the current session's open shell / agent; otherwise passed to the terminal |
 | `F2` | Settings, including experimental workspace recovery |
 | `w` | Saved workspaces, when Remember workspaces is enabled |
 | `1`–`9` | Open the numbered Needs input session (sidebar focus only) |
@@ -109,6 +111,14 @@ When the terminal has focus, the sidebar turns gray and typing goes to the sessi
 
 The panel title distinguishes **Preview** (Enter to attach), **Connected** (Tab to interact), and **Active** (Shift-Tab for the list). Inactive borders and titles are muted; session output stays readable.
 
+**Shell beside agent:** click **Open shell · F4** on the connected panel's bottom border, or press `F4`. Delux opens an interactive shell on that session's computer using a separate SSH connection, without attaching to or changing tmux. Local sessions get a local shell. SSH may ask you to authenticate again; commands and passwords go only to the focused pane. Nothing from the agent's output is executed automatically.
+
+The shell appears on the right, or below the agent in narrow windows; very small windows show only the focused pane. With a companion shell open, press `Shift-Right` to focus it and `Shift-Left` to focus the agent. `F4` opens or toggles the shell; clicking either terminal's body focuses it, and `Shift-Tab` returns to the sidebar. Tab remains ordinary terminal input for completion in both panes. Without a companion shell for the current session, Shift-Left/Right also go to the terminal.
+
+Each shell belongs to the exact tmux session that opened it. Browsing another session hides it; attaching to another session parks it without interrupting its SSH connection or running commands. Return to the original session to restore the same shell. Each session can have its own shell, including sessions on the same computer. A new session reusing an old name or ID does not inherit the old shell. Hidden shells continue processing output. Click **Close shell** on the shell's bottom border to close it, even while a program is running. The confirmation defaults to Cancel; use Tab or arrows to select Close shell, then Enter. Only that shell closes—the agent and other shells stay running. F4 afterward opens a fresh shell. Typing `exit` at the shell prompt also closes it. Ending its owning session or quitting Delux closes it and may terminate its commands. Failed or offline computer checks alone never close parked shells. These shells are not persistent or part of saved workspace recovery.
+
+When opening or closing the shell resizes the agent pane, Delux briefly keeps its last frame visible while the redraw settles, instead of showing intermediate history replays. Input and output processing continue; resize smoothing is capped at one second for silent or continuously streaming programs.
+
 Scroll with the pointer over the focused panel. Scrolling over an inactive preview or terminal shows a centered message in that panel: **Press Enter to attach** or **Press Tab to interact**. A keypress dismisses it; the message does not connect, change focus, or resize the terminal. For tmux scrollback, run `tmux set -g mouse on` on the session's computer, or use copy mode (usually Ctrl-B, then `[`). The list also supports wheel navigation.
 
 **Sign in** and **Trust key** show the **remote username** before connecting. It comes from your saved `user@host` destination or SSH settings/default; confirm it rather than assuming a saved key identifies the account. Ctrl-U changes it; Enter confirms and opens SSH prompts. Only username overrides are saved to Delux. Passwords stay hidden; Ctrl-C cancels sign-in. Verify host-key fingerprints before accepting them.
@@ -123,13 +133,17 @@ If creation interrupts an unfinished tool check and then fails, Delux resumes th
 
 **Start** shows the available launchers as indented options, with the selected one marked. Up/Down moves focus without changing the selection; Space selects the focused option. Enter selects it and advances to the next setting. Tab leaves the choices without selecting a different launcher. OMP, Claude and Codex start in the chosen directory; Resume OMP opens OMP's own conversation picker on that computer. An optional OMP profile selects its isolated history and settings; leave it blank to use OMP's normal profile/environment. Custom command can run other installed terminal tools, such as `gemini`.
 
+When `direnv` is installed on the selected computer, command sessions load the chosen directory's allowed `.envrc` before starting the program. A blank OMP profile honors `OMP_PROFILE` from direnv; an explicit profile overrides it. Delux does not approve blocked `.envrc` files. Shell sessions keep their normal shell startup behavior.
+
 Select **Use as default** with Space to remember Start and its profile or custom command after successful session creation. The default applies to future sessions on all computers from this Delux client; names and directories are never saved as defaults. One-off changes, cancellation, and failed creation do not replace your saved choice. Shell remains the initial default. The program must be installed and authenticated on the selected computer; when it exits, its tmux session may end. Launching a tool does not install its Attention reporter.
+
+If the chosen directory is missing, Delux asks before creating it and any missing parent directories on the selected computer. **Cancel** is selected initially; select **Create directory and session** to continue. Cancelling returns to the form without creating anything. Existing files and inaccessible paths are errors, not creation offers. A directory created with your approval remains if session creation later fails; uncertain session failures still require a rescan before retrying.
 
 In Directory, **Tab completes paths on the selected computer**—including over SSH—and shows matching directories directly beneath the path, with completion feedback below the matches. Type more to narrow multiple matches, then press Tab again. Feedback distinguishes an existing directory, no matches, and a lookup or connection error. Spaces and special characters are literal; do not shell-escape the path. Lookups happen only when you press Tab. Use Up/Down to move through settings and launcher options; Tab moves to the next setting outside Directory. Enter in a text field or on Use as default advances to the next setting—it never creates a session. When ready, focus **Create session** at the bottom and press Enter or Space to create and attach. Esc, Ctrl-C or Shift-Tab cancels from anywhere. Sign in first if needed.
 
 Long directory matches use their actual wrapped height. When the suggestions exceed the available rows, `… more results` marks the hidden results; type more of the directory name and press Tab to narrow them.
 
-**End session:** with the list focused, press `x`. Check the session and computer in the confirmation: ending a session closes all its windows and panes and can terminate running programs or agents, losing unsaved work. **Cancel** is selected initially; use Tab or an arrow key to select **End session**, then Enter. Esc cancels. Delux verifies the captured session identity before ending it; a replacement is never selected by name. If the connection fails, the operation may already have happened: Delux rescans without automatically retrying. Detach and quit still leave sessions running.
+**End session:** with the list focused, press `x`. Check the session and computer in the confirmation: ending a session closes all its windows, panes and companion shell and can terminate running programs or agents, losing unsaved work. **Cancel** is selected initially; use Tab or an arrow key to select **End session**, then Enter. Esc cancels. Delux verifies the captured session identity before ending it; a replacement is never selected by name. If the connection fails, the operation may already have happened: Delux rescans without automatically retrying. Detach and quit still leave tmux sessions running.
 
 ### Experimental workspaces
 

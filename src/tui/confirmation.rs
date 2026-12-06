@@ -23,6 +23,7 @@ pub(super) enum ConfirmationAction {
 pub(super) struct EndConfirmation {
     pub worker: Worker,
     pub session: Session,
+    pub shell_only: bool,
     pub busy: bool,
     pub error: String,
     end_selected: bool,
@@ -34,10 +35,18 @@ impl EndConfirmation {
         Self {
             worker,
             session,
+            shell_only: false,
             busy: false,
             error: String::new(),
             end_selected: false,
             can_confirm: false,
+        }
+    }
+
+    pub fn shell(worker: Worker, session: Session) -> Self {
+        Self {
+            shell_only: true,
+            ..Self::new(worker, session)
         }
     }
 
@@ -83,7 +92,11 @@ impl EndConfirmation {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(theme::warning())
-            .title(" End session… ")
+            .title(if self.shell_only {
+                " Close shell? "
+            } else {
+                " End session… "
+            })
             .style(tint.text());
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -112,13 +125,21 @@ impl EndConfirmation {
         lines.push(Line::raw(""));
         wrap_line(
             &mut lines,
-            "This closes all windows and panes and can terminate running programs or agents, losing unsaved work.",
+            if self.shell_only {
+                "Close this shell? Running commands may stop and unsaved work may be lost."
+            } else {
+                "This closes all windows, panes and this session's companion shell, and can terminate running programs or agents, losing unsaved work."
+            },
             inner.width,
             theme::warning(),
         );
         wrap_line(
             &mut lines,
-            "This cannot be undone. Other sessions are not ended.",
+            if self.shell_only {
+                "Only this companion shell closes. The agent session and other shells stay running. F4 opens a fresh shell."
+            } else {
+                "This cannot be undone. Other sessions are not ended."
+            },
             inner.width,
             tint.text(),
         );
@@ -142,7 +163,11 @@ impl EndConfirmation {
                 ),
                 Span::raw("   "),
                 Span::styled(
-                    "[ End session ]",
+                    if self.shell_only {
+                        "[ Close shell ]"
+                    } else {
+                        "[ End session ]"
+                    },
                     if self.end_selected {
                         tint.selected()
                     } else {

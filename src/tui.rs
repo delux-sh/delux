@@ -9,7 +9,7 @@ use ratatui::crossterm::event::{KeyEvent, MouseEvent};
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 
-use crate::app::{AttachOutcome, Choice, Inventory, Status};
+use crate::app::{AttachOutcome, Choice, CreateError, Inventory, Status};
 use crate::cancel::Cancel;
 use crate::display::display;
 use crate::embedded::EmbeddedTerminal;
@@ -27,6 +27,7 @@ mod input;
 mod layout;
 mod reporting_setup;
 mod runtime;
+mod shell;
 mod workspaces;
 
 pub use runtime::run_picker;
@@ -36,6 +37,7 @@ mod tests;
 
 use attention::View;
 use confirmation::EndConfirmation;
+use shell::ShellTerminal;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// A selection must rest this long before its preview is fetched.
@@ -221,7 +223,7 @@ struct ActiveTerminal {
     started: Instant,
     terminal: EmbeddedTerminal,
     // Fields drop in declaration order: release the master only after the client.
-    _attachment: crate::ssh_mux::AttachmentGuard,
+    attachment: crate::ssh_mux::AttachmentGuard,
 }
 
 impl ActiveTerminal {
@@ -323,7 +325,7 @@ enum Message {
     },
     Created {
         worker: Worker,
-        result: Result<(Session, Vec<Session>), (Status, String)>,
+        result: Result<(Session, Vec<Session>), CreateError>,
     },
     Ended {
         worker: Worker,
@@ -460,6 +462,14 @@ struct Picker {
     preview_target: Option<(PreviewKey, Instant)>,
     preview_visible: bool,
     active: Option<ActiveTerminal>,
+    shell: Option<ShellTerminal>,
+    parked_shells: Vec<ShellTerminal>,
+    shell_focused: bool,
+    shell_visible: bool,
+    shell_area: Rect,
+    shell_action_area: Rect,
+    shell_close_area: Rect,
+    shell_error: Option<String>,
     terminal_focused: bool,
     terminal_visible: bool,
     terminal_area: Rect,
@@ -538,6 +548,14 @@ impl Picker {
             preview_target: None,
             preview_visible: false,
             active: None,
+            shell: None,
+            parked_shells: Vec::new(),
+            shell_focused: false,
+            shell_visible: false,
+            shell_area: Rect::default(),
+            shell_action_area: Rect::default(),
+            shell_close_area: Rect::default(),
+            shell_error: None,
             terminal_focused: false,
             terminal_visible: false,
             terminal_area: Rect::default(),
@@ -784,13 +802,14 @@ impl Picker {
                     return None;
                 };
                 if self.pending.remove(&inventory.worker.key)
-                    && let Some(entry) = self.entries.iter_mut().find(|entry| {
+                    && let Some(index) = self.entries.iter().position(|entry| {
                         entry.worker.key == inventory.worker.key
                             && entry.worker.destination == inventory.worker.destination
                     })
                 {
-                    self.status_errors.remove(&entry.worker.key);
-                    entry.update_inventory(inventory, self.reorder_on_scan);
+                    self.reconcile_shells(&inventory);
+                    self.status_errors.remove(&inventory.worker.key);
+                    self.entries[index].update_inventory(inventory, self.reorder_on_scan);
                 }
                 if self.reorder_on_scan {
                     self.entries.sort_by_key(Entry::rank);
@@ -912,7 +931,19 @@ impl Picker {
             }
             Message::Created { worker, result } => {
                 let pending = self.creation_pending.take()?;
+                let safe_failure = matches!(
+                    &result,
+                    Err(CreateError::MissingDirectory
+                        | CreateError::Failed {
+                            uncertain: false,
+                            ..
+                        })
+                );
                 if pending.is_cancelled() {
+                    if safe_failure {
+                        self.notice = "Creation cancelled.".into();
+                        return None;
+                    }
                     self.notice = "Creation stopped; it may already exist. Rescanning.".into();
                     return Some(self.rescan(false));
                 }
@@ -921,7 +952,7 @@ impl Picker {
                 }) else {
                     self.creation = None;
                     self.notice = "Computer changed; rescan before trying creation again.".into();
-                    return Some(self.rescan(false));
+                    return (!safe_failure).then(|| self.rescan(false));
                 };
                 match result {
                     Ok((session, sessions)) => {
@@ -952,7 +983,16 @@ impl Picker {
                             session: Some(session),
                         }));
                     }
-                    Err((status, detail)) => {
+                    Err(CreateError::MissingDirectory) => {
+                        if let Some(form) = &mut self.creation {
+                            form.confirm_missing_directory();
+                        }
+                    }
+                    Err(CreateError::Failed {
+                        status,
+                        detail,
+                        uncertain,
+                    }) => {
                         let needs_sign_in = worker.destination.is_some()
                             && matches!(status, Status::AuthRequired | Status::HostTrust);
                         if needs_sign_in {
@@ -972,8 +1012,10 @@ impl Picker {
                             }
                         }
                         self.rebuild();
-                        // A failed response cannot prove the remote mutation did not commit.
-                        return Some(self.rescan(false));
+                        if uncertain {
+                            // The remote mutation may have committed despite the failure.
+                            return Some(self.rescan(false));
+                        }
                     }
                 }
             }
@@ -986,6 +1028,7 @@ impl Picker {
                 self.ending = None;
                 match result {
                     Ok(()) => {
+                        self.close_session_shell(&worker, &session);
                         if self
                             .active
                             .as_ref()
@@ -994,6 +1037,7 @@ impl Picker {
                             // Drop only this client; tmux may otherwise switch it
                             // to a surviving session when detach-on-destroy is off.
                             self.active = None;
+                            self.sync_shell();
                             self.terminal_focused = false;
                             self.terminal_visible = false;
                             self.terminal_error = None;
@@ -1032,6 +1076,7 @@ impl Picker {
             }
             Message::Attached(result) => {
                 self.active = None;
+                self.sync_shell();
                 self.terminal_focused = false;
                 self.terminal_visible = false;
                 self.terminal_error = None;
@@ -1061,6 +1106,7 @@ impl Picker {
                     self.notice = "Computer configuration changed; rescanning.".into();
                     return Some(self.rescan(false));
                 }
+                self.reconcile_shells(&inventory);
                 let name = display(&inventory.worker.name, 80);
                 let session = (inventory.status == Status::Ready)
                     .then(|| most_recent(&inventory.sessions).cloned())
@@ -1517,6 +1563,7 @@ impl Picker {
         let entry = &self.entries[row.entry];
         let worker = entry.worker.clone();
         if let Some(session) = self.session(row).cloned() {
+            self.shell_focused = false;
             if self
                 .active
                 .as_ref()
@@ -1546,6 +1593,7 @@ impl Picker {
                     .as_ref()
                     .is_some_and(|active| active.matches(&worker, None))
                 {
+                    self.shell_focused = false;
                     self.terminal_focused = true;
                     return None;
                 }

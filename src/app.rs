@@ -11,7 +11,8 @@ use unicode_width::UnicodeWidthStr;
 use crate::cancel::Cancel;
 use crate::display::display;
 use crate::exit_codes::{
-    INTERRUPTED, MISSING_TMUX, MISSING_TOOLS, PROBE_FAILED, SESSION_CHANGED, UNSUPPORTED_TMUX,
+    DIRECTORY_UNAVAILABLE, INTERRUPTED, MISSING_DIRECTORY, MISSING_TMUX, MISSING_TOOLS,
+    PROBE_FAILED, SESSION_CHANGED, UNSUPPORTED_TMUX,
 };
 use crate::options::{Options, parse_options, print_help};
 use crate::process::{CommandError, CommandResult, run_command};
@@ -61,12 +62,39 @@ pub struct Inventory {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateError {
+    MissingDirectory,
+    Failed {
+        status: Status,
+        detail: String,
+        uncertain: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
     pub worker: Worker,
     pub session: Option<Session>,
 }
 
 pub fn ssh_command(worker: &Worker, script: &str, interactive: bool, attach: bool) -> Vec<String> {
+    let mut args = ssh_transport_command(worker, interactive, attach, Connection::Shared);
+    args.push(format!("/bin/sh -c {}", shell_quote(script)));
+    args
+}
+
+#[derive(Clone, Copy)]
+enum Connection {
+    Shared,
+    Dedicated,
+}
+
+fn ssh_transport_command(
+    worker: &Worker,
+    interactive: bool,
+    attach: bool,
+    connection: Connection,
+) -> Vec<String> {
     let tty = if attach { "-tt" } else { "-T" };
     let trust = if interactive {
         "StrictHostKeyChecking=ask"
@@ -97,13 +125,36 @@ pub fn ssh_command(worker: &Worker, script: &str, interactive: bool, attach: boo
     if !interactive {
         args.extend(["-o", "BatchMode=yes"].into_iter().map(str::to_owned));
     }
-    crate::ssh_mux::add_options(
-        &mut args,
-        worker
-            .destination
-            .as_deref()
-            .expect("ssh_command requires a remote computer"),
-    );
+    if let Connection::Shared = connection {
+        crate::ssh_mux::add_options(
+            &mut args,
+            worker
+                .destination
+                .as_deref()
+                .expect("ssh_command requires a remote computer"),
+        );
+    } else {
+        args.extend(
+            [
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ControlPath=none",
+                "-o",
+                "ControlPersist=no",
+                "-o",
+                "BatchMode=no",
+                "-o",
+                "RemoteCommand=none",
+                "-o",
+                "ServerAliveInterval=5",
+                "-o",
+                "ServerAliveCountMax=2",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+    }
     args.extend(
         [
             "-o",
@@ -124,9 +175,21 @@ pub fn ssh_command(worker: &Worker, script: &str, interactive: bool, attach: boo
             .expect("ssh_command requires a remote computer")
             .clone(),
     );
-    args.push(format!("/bin/sh -c {}", shell_quote(script)));
     args
 }
+
+pub(crate) fn shell_command(worker: &Worker) -> Vec<String> {
+    if worker.destination.is_some() {
+        ssh_transport_command(worker, true, true, Connection::Dedicated)
+    } else {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|shell| !shell.is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_owned());
+        vec![shell, "-i".to_owned(), "-l".to_owned()]
+    }
+}
+
 pub(crate) fn computer_command(
     worker: &Worker,
     script: &str,
@@ -188,6 +251,21 @@ pub fn failure(code: i32, stderr: &str) -> (Status, String) {
             if stderr.trim().is_empty() {
                 "Delux requires tmux 3.2 or newer with -N support; upgrade tmux on this computer and retry."
                     .to_owned()
+            } else {
+                stderr.trim().to_owned()
+            },
+        );
+    }
+    if matches!(code, MISSING_DIRECTORY | DIRECTORY_UNAVAILABLE) {
+        return (
+            Status::ProbeFailed,
+            if stderr.trim().is_empty() {
+                if code == MISSING_DIRECTORY {
+                    "The requested directory does not exist."
+                } else {
+                    "The requested directory is not accessible or could not be created."
+                }
+                .to_owned()
             } else {
                 stderr.trim().to_owned()
             },
@@ -277,25 +355,42 @@ pub fn create_session(
     cancel: &Cancel,
     worker: &Worker,
     request: &NewSession,
-) -> Result<(Session, Vec<Session>), (Status, String)> {
-    let script = create_script(request).map_err(|error| (Status::ProbeFailed, error))?;
-    let uncertain = |(status, detail): (Status, String)| {
-        (
-            status,
-            format!(
-                "{}. Rescan before retrying: the session may have been created.",
-                detail.trim_end_matches('.')
-            ),
-        )
+) -> Result<(Session, Vec<Session>), CreateError> {
+    let script = create_script(request).map_err(|detail| CreateError::Failed {
+        status: Status::ProbeFailed,
+        detail,
+        uncertain: false,
+    })?;
+    let uncertain = |(status, detail): (Status, String)| CreateError::Failed {
+        status,
+        detail: format!(
+            "{}. Rescan before retrying: the session may have been created.",
+            detail.trim_end_matches('.')
+        ),
+        uncertain: true,
     };
     let result = run_computer_command(cancel, worker, &script, Duration::from_secs(12), false)
         .map_err(|error| uncertain((Status::ProbeFailed, error.to_string())))?;
     if result.code != 0 {
-        let error = failure(result.code, &result.stderr);
-        return Err(match result.code {
-            MISSING_TMUX | UNSUPPORTED_TMUX | MISSING_TOOLS => error,
-            _ => uncertain(error),
-        });
+        // Inventory repeats prerequisite checks after the creation acknowledgment.
+        // Only a failure before any output can prove that no session was created.
+        if result.stdout.is_empty() {
+            if result.code == MISSING_DIRECTORY {
+                return Err(CreateError::MissingDirectory);
+            }
+            if matches!(
+                result.code,
+                MISSING_TMUX | UNSUPPORTED_TMUX | MISSING_TOOLS | DIRECTORY_UNAVAILABLE
+            ) {
+                let (status, detail) = failure(result.code, &result.stderr);
+                return Err(CreateError::Failed {
+                    status,
+                    detail,
+                    uncertain: false,
+                });
+            }
+        }
+        return Err(uncertain(failure(result.code, &result.stderr)));
     }
     parse_created_session(&result.stdout).map_err(|error| uncertain((Status::ProbeFailed, error)))
 }
@@ -920,6 +1015,113 @@ mod tests {
     }
 
     #[test]
+    fn shell_command_local_executes_literal_shell_with_interactive_login_flags() {
+        let _env = env_write();
+        let root = TempDir::new();
+        let shell = root.path().join("shell with spaces");
+        fs::write(&shell, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
+        let _shell = EnvVar::set("SHELL", &shell);
+        let args = shell_command(&local_worker());
+        let output = Command::new(&args[0]).args(&args[1..]).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"-i\n-l\n");
+    }
+
+    #[test]
+    fn shell_command_local_defaults_to_sh_for_missing_or_empty_shell() {
+        let _env = env_write();
+        let _missing = EnvVar::remove("SHELL");
+        assert_eq!(shell_command(&local_worker()), ["/bin/sh", "-i", "-l"]);
+        let _empty = EnvVar::set("SHELL", "");
+        assert_eq!(shell_command(&local_worker()), ["/bin/sh", "-i", "-l"]);
+    }
+
+    #[test]
+    fn shell_command_remote_overrides_ssh_config_without_a_remote_command() {
+        let _env = env_write();
+        let root = TempDir::new();
+        let config = root.path().join("ssh_config");
+        fs::write(
+            &config,
+            "\
+Host *
+    ControlMaster auto
+    ControlPath /tmp/delux-shell-must-not-use.sock
+    ControlPersist 600
+    BatchMode yes
+    StrictHostKeyChecking no
+    RemoteCommand echo must-not-run
+    RequestTTY no
+    ForwardAgent yes
+    ForwardX11 yes
+    ClearAllForwardings no
+    LocalForward 127.0.0.1:54321 127.0.0.1:12345
+    ServerAliveInterval 0
+    ServerAliveCountMax 99
+",
+        )
+        .unwrap();
+        let worker = Worker {
+            key: "remote:shell-test.invalid".into(),
+            name: "shell-test".into(),
+            destination: Some("user@shell-test.invalid".into()),
+            online: Some(true),
+        };
+        let args = shell_command(&worker);
+        assert_eq!(&args[args.len() - 2..], ["--", "user@shell-test.invalid"]);
+        for option in ["ControlMaster=no", "ControlPath=none", "ControlPersist=no"] {
+            assert!(args.windows(2).any(|pair| pair == ["-o", option]));
+        }
+        let output = match Command::new(&args[0])
+            .arg("-G")
+            .arg("-F")
+            .arg(config)
+            .args(&args[1..])
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                eprintln!("skipping: ssh unavailable");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let settings = String::from_utf8(output.stdout).unwrap();
+        for setting in [
+            "user user",
+            "hostname shell-test.invalid",
+            "controlmaster false",
+            "controlpersist no",
+            "batchmode no",
+            "stricthostkeychecking ask",
+            "requesttty force",
+            "clearallforwardings yes",
+            "forwardagent no",
+            "forwardx11 no",
+            "serveraliveinterval 5",
+            "serveralivecountmax 2",
+        ] {
+            assert!(settings.lines().any(|line| line == setting), "{settings}");
+        }
+        assert!(
+            !settings.contains("delux-shell-must-not-use.sock"),
+            "{settings}"
+        );
+        assert!(!settings.contains("must-not-run"), "{settings}");
+        assert!(
+            !settings
+                .lines()
+                .any(|line| line.starts_with("localforward "))
+        );
+    }
+
+    #[test]
     fn attachment_selects_exact_names_or_numeric_ids() {
         let mut named = session();
         named.name = "$work".into();
@@ -1155,6 +1357,8 @@ mod tests {
             (UNSUPPORTED_TMUX, Status::ProbeFailed),
             (MISSING_TOOLS, Status::MissingTools),
             (PROBE_FAILED, Status::ProbeFailed),
+            (MISSING_DIRECTORY, Status::ProbeFailed),
+            (DIRECTORY_UNAVAILABLE, Status::ProbeFailed),
         ] {
             assert_eq!(
                 failure(code, "Host key verification failed; permission denied").0,
@@ -1465,6 +1669,130 @@ exit "$DELUX_TEST_CODE"
         let cancel = Cancel::new();
         cancel.cancel();
         assert!(agent_status(&cancel, &worker).is_err());
+    }
+
+    #[test]
+    fn creation_remote_reports_preflight_and_uncertain_errors_without_retry() {
+        let _env = env_write();
+        let root = TempDir::new();
+        let ssh = root.path().join("ssh");
+        fs::write(
+            &ssh,
+            r#"#!/bin/sh
+for arg; do [ "$arg" != -O ] || exit 0; done
+printf x >> "$DELUX_TEST_CALLS"
+[ "$SSH_ASKPASS_REQUIRE" = never ] || exit 99
+if IFS= read -r input; then exit 99; fi
+printf '%s' "$DELUX_TEST_OUTPUT"
+printf '%s' "$DELUX_TEST_ERROR" >&2
+exit "$DELUX_TEST_CODE"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+        let calls = root.path().join("calls");
+        let _path = EnvVar::set("PATH", root.path());
+        let _calls = EnvVar::set("DELUX_TEST_CALLS", &calls);
+        let worker = Worker {
+            key: "remote:host".into(),
+            name: "host".into(),
+            destination: Some("user@host".into()),
+            online: Some(true),
+        };
+        let mut request = NewSession {
+            name: "created".into(),
+            directory: "/missing/nested".into(),
+            create_directory: false,
+            command: "exec sleep 120".into(),
+        };
+        let mut expected_calls = String::new();
+        for (code, stdout, stderr, expected_status, expected_uncertain) in [
+            (MISSING_DIRECTORY, "", "", Status::ProbeFailed, false),
+            (
+                DIRECTORY_UNAVAILABLE,
+                "",
+                "mkdir: Permission denied",
+                Status::ProbeFailed,
+                false,
+            ),
+            (MISSING_TMUX, "", "", Status::MissingTmux, false),
+            (
+                UNSUPPORTED_TMUX,
+                "",
+                "Upgrade tmux",
+                Status::ProbeFailed,
+                false,
+            ),
+            (MISSING_TOOLS, "", "", Status::MissingTools, false),
+            (1, "", "Permission denied", Status::AuthRequired, true),
+            (255, "", "Connection refused", Status::Unreachable, true),
+            (PROBE_FAILED, "", "", Status::ProbeFailed, true),
+            (
+                MISSING_TOOLS,
+                "DELUX_CREATED_1\n$7 1234 1700000000 1700000001\n",
+                "",
+                Status::MissingTools,
+                true,
+            ),
+            (
+                0,
+                "malformed creation response",
+                "",
+                Status::ProbeFailed,
+                true,
+            ),
+        ] {
+            let _code = EnvVar::set("DELUX_TEST_CODE", code.to_string());
+            let _output = EnvVar::set("DELUX_TEST_OUTPUT", stdout);
+            let _error = EnvVar::set("DELUX_TEST_ERROR", stderr);
+            let error = create_session(&Cancel::new(), &worker, &request).unwrap_err();
+            if code == MISSING_DIRECTORY {
+                assert_eq!(error, CreateError::MissingDirectory);
+                request.create_directory = true;
+            } else {
+                let CreateError::Failed {
+                    status,
+                    detail,
+                    uncertain,
+                } = error
+                else {
+                    panic!("unexpected missing-directory result");
+                };
+                assert_eq!(status, expected_status);
+                assert_eq!(uncertain, expected_uncertain);
+                assert_eq!(
+                    detail.contains("Rescan before retrying"),
+                    expected_uncertain,
+                    "{detail}"
+                );
+                if code == DIRECTORY_UNAVAILABLE {
+                    assert_eq!(detail, stderr);
+                }
+            }
+            expected_calls.push('x');
+            assert_eq!(fs::read_to_string(&calls).unwrap(), expected_calls);
+        }
+        request.name.clear();
+        assert!(matches!(
+            create_session(&Cancel::new(), &worker, &request),
+            Err(CreateError::Failed {
+                status: Status::ProbeFailed,
+                uncertain: false,
+                ..
+            })
+        ));
+        assert_eq!(fs::read_to_string(&calls).unwrap(), expected_calls);
+        request.name = "created".into();
+        let cancel = Cancel::new();
+        cancel.cancel();
+        assert!(matches!(
+            create_session(&cancel, &worker, &request),
+            Err(CreateError::Failed {
+                uncertain: true,
+                ..
+            })
+        ));
+        assert_eq!(fs::read_to_string(calls).unwrap(), expected_calls);
     }
 
     #[test]

@@ -1,5 +1,27 @@
 # Verification record
 
+## CLI 0.5.1 missing-directory confirmation
+
+New session offers to create missing directories on the selected computer. Cancel is selected initially. Known directory failures no longer carry the warning that a session might have been created.
+
+- Formatting, Clippy with warnings denied, the build, and 63 focused tests passed after the version change. The tests cover literal and nested paths, target HOME expansion, cancellation, inaccessible paths, files, dangling symlinks, failed directory creation, and uncertain session creation.
+- An independent [real-terminal verification of PR #40](https://github.com/delux-sh/delux/pull/40#issuecomment-7426769051) passed at `402c05d836e758f2e924f9803fbd6bf0bb6d8e4f`. It compared exact parent and head builds. The head reported 0.5.1 and created exactly one session in the confirmed literal directory. Cancellation made no directory or session. The parent reproduced the misleading warning. All fixtures used private tmux sockets.
+- Nonpublishing [Release run 47461694462](https://github.com/delux-sh/delux/actions/runs/47461694462), at `96175b8cec339f8d6f20a7285c090daa551547a9`, passed macOS/Linux CI, the minimum Rust check, archive generation, and all four native package gates. Each installed the generated formula with dependencies, ran `brew test` and `brew audit --strict`, and exercised the installed picker. Publication was skipped.
+- All four downloaded archives passed SHA-256 verification and included the binary, README, and project, dependency, Rust, and musl license notices. Staged release notes describe the 0.5.1 change.
+
+The real-terminal feature verification used local sessions, not a separate-computer SSH connection. Focused tests cover the shared creation script and remote error handling. No installed binary or user session was changed during 0.5.1 verification.
+
+## CLI 0.5.0 companion shells
+
+F4 opens a separate same-host shell bound to the exact agent-session lifetime. Shift-arrows choose focus without taking Tab completion away from either terminal. Close shell defaults to Cancel and closes only the companion after confirmation; F4 then opens a fresh shell. Hidden shells keep running, and split-pane resize redraws are smoothed.
+
+- On macOS ARM64, formatting, Clippy with warnings denied, the debug build, and 194 focused app/embedded-terminal/picker tests passed. Coverage includes exact ownership, input isolation, parked shells, close cancellation, clipped warnings, shell exit during confirmation, and bounded resize smoothing.
+- Private real-tmux/PTY journeys at 120 and 70 columns exercised the actual mouse button, default Cancel, Escape, closure of a running foreground process, surviving agent input, and fresh-shell reopening. The same journeys passed against the packaged macOS ARM64 binary from the initial validation run (`delux 0.5.0 (0f734ad9c)`). Fixture sessions were removed; no real user session was used.
+- Nonpublishing [Release run 47412973281](https://github.com/delux-sh/delux/actions/runs/47412973281), at `3109621d910f428367646f071a5a5f1218bc16e3`, passed macOS/Linux CI, the minimum Rust check, archive generation, and all four native package gates. Each installed the generated formula with dependencies, ran `brew test` and `brew audit --strict`, and exercised the installed CLI/picker. Publication was skipped. Downloaded archives passed all four SHA-256 checks, included the binary, README and project/dependency/Rust/musl notices, and carried the committed release notes.
+- The initial validation run timed out during Intel macOS Homebrew dependency compilation: OpenSSL and CMake source builds exhausted the 45-minute job limit. Only the Intel package limit was raised to 90 minutes; Actionlint passed. No dependencies, audits, tests, or runtime checks were skipped.
+
+The new release-candidate UI journeys cover local companion shells, not a separate-computer SSH connection. Remote shell transport options are covered by the focused SSH-configuration tests. Shells are not persistent and are not restored by saved workspace recovery. Publication and the separate tap update remain subject to maintainer approval.
+
 ## CLI 0.4.2 release preparation (December 4, 2026)
 
 The patch release includes the `vt100` emoji crash fix from PR #28 and the reporter and reporting-setup changes from PR #29. `cargo clippy --all-targets --locked -- -D warnings` passed after updating the package and lockfile to 0.4.2.

@@ -32,12 +32,17 @@ impl Picker {
     }
 
     pub(super) fn render(&mut self, frame: &mut Frame<'_>) {
+        self.sync_shell();
         let area = frame.area();
         let tint = self.tint;
         self.terminal_visible = false;
         self.list_area = Rect::default();
         self.view_area = Rect::default();
         self.setup_area = Rect::default();
+        self.shell_visible = false;
+        self.shell_area = Rect::default();
+        self.shell_action_area = Rect::default();
+        self.shell_close_area = Rect::default();
         if self.workspace_ui.panel.is_some() {
             self.preview_visible = false;
             self.list_height = 0;
@@ -54,6 +59,14 @@ impl Picker {
             self.preview_visible = false;
             self.list_height = 0;
             confirmation.render(frame, area, tint);
+            return;
+        }
+        if let Some(form) = &mut self.creation
+            && form.confirming_directory()
+        {
+            self.preview_visible = false;
+            self.list_height = 0;
+            form.render_directory_confirmation(frame, area, tint);
             return;
         }
         let signing_in = self.input.as_ref().is_some_and(|input| input.connect);
@@ -75,7 +88,7 @@ impl Picker {
         if self.active.is_some() && self.terminal_focused && area.height < 5 {
             self.preview_visible = false;
             self.list_height = 0;
-            self.render_terminal(frame, area);
+            self.render_panels(frame, area, self.active.is_some());
             return;
         }
         let mut status_lines: Vec<Line<'static>> = Vec::new();
@@ -269,11 +282,8 @@ impl Picker {
                 form.render(frame, area, tint);
             } else if signing_in {
                 self.render_sign_in(frame, area);
-            } else if show_terminal {
-                self.render_terminal(frame, area);
             } else {
-                self.terminal_area = Block::bordered().inner(area);
-                self.render_preview(frame, area);
+                self.render_panels(frame, area, show_terminal);
             }
         }
         if self.show_scroll_hint
@@ -354,15 +364,104 @@ impl Picker {
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), content);
     }
 
+    fn render_panels(&mut self, frame: &mut Frame<'_>, area: Rect, show_terminal: bool) {
+        let (main, shell) = if !show_terminal || !self.has_session_shell() {
+            (area, Rect::default())
+        } else if area.width >= 80 {
+            let left = area.width / 2;
+            (
+                Rect::new(area.x, area.y, left, area.height),
+                Rect::new(area.x + left, area.y, area.width - left, area.height),
+            )
+        } else if area.height >= 8 {
+            let top = area.height / 2;
+            (
+                Rect::new(area.x, area.y, area.width, top),
+                Rect::new(area.x, area.y + top, area.width, area.height - top),
+            )
+        } else if self.terminal_focused && self.shell_focused {
+            (Rect::default(), area)
+        } else {
+            (area, Rect::default())
+        };
+        if !main.is_empty() {
+            if show_terminal {
+                self.render_terminal(frame, main);
+            } else {
+                self.terminal_area = Block::bordered().inner(main);
+                self.render_preview(frame, main);
+            }
+        } else {
+            self.terminal_area = Rect::default();
+            self.preview_visible = false;
+        }
+        let Some(terminal) = &mut self.shell else {
+            return;
+        };
+        if shell.is_empty() {
+            return;
+        }
+        let focused = self.terminal_focused && self.shell_focused;
+        let style = if focused {
+            self.tint.accent()
+        } else {
+            theme::muted()
+        };
+        let mut block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(style)
+            .title(Line::styled(
+                format!(
+                    " Shell · {} / {} · {} ",
+                    display(&terminal.worker.name, 80),
+                    display(&terminal.session.name, 80),
+                    if focused { "Active" } else { "F4 to interact" },
+                ),
+                style,
+            ));
+        if shell.width >= 9 && shell.height >= 3 {
+            let label = if shell.width >= 15 {
+                " Close shell "
+            } else {
+                " Close "
+            };
+            self.shell_close_area =
+                Rect::new(shell.x + 1, shell.bottom() - 1, label.width() as u16, 1);
+            block = block.title_bottom(Line::styled(label, self.tint.accent()));
+        }
+        let content = if shell.width < 3 || shell.height < 3 {
+            shell
+        } else {
+            let content = block.inner(shell);
+            frame.render_widget(block, shell);
+            content
+        };
+        self.shell_area = content;
+        self.shell_visible = !content.is_empty();
+        if !self.shell_visible {
+            return;
+        }
+        if let Err(error) = terminal.terminal.resize(content.height, content.width) {
+            self.shell_error = Some(error.to_string());
+            self.shell_visible = false;
+            return;
+        }
+        terminal.terminal.render(frame, content, focused);
+    }
+
     fn render_terminal(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        let has_shell = self.has_session_shell();
+        let focused = self.terminal_focused && !self.shell_focused;
         let Some(active) = &mut self.active else {
             return;
         };
         let title = match &active.session {
             Some(session) => format!(
                 " {} · {} / {} ",
-                if self.terminal_focused {
+                if focused {
                     "Active · Shift-Tab for list"
+                } else if has_shell {
+                    "Connected · F4 or click"
                 } else {
                     "Connected · Tab to interact"
                 },
@@ -383,21 +482,33 @@ impl Picker {
                 ),
             ),
         };
-        let block = Block::bordered()
+        let mut block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(if self.terminal_focused {
+            .border_style(if focused {
                 self.tint.accent()
             } else {
                 theme::muted()
             })
             .title(Line::styled(
                 title,
-                if self.terminal_focused {
+                if focused {
                     self.tint.heading()
                 } else {
                     theme::muted()
                 },
             ));
+        if active.session.is_some() && area.width >= 8 && area.height >= 3 {
+            let label = if has_shell && area.width >= 14 {
+                " Shell · F4 "
+            } else if area.width >= 25 {
+                " Open shell · F4 "
+            } else {
+                " F4 "
+            };
+            self.shell_action_area =
+                Rect::new(area.x + 1, area.bottom() - 1, label.width() as u16, 1);
+            block = block.title_bottom(Line::styled(label, self.tint.accent()));
+        }
         let content = if area.width < 3 || area.height < 3 {
             area
         } else {
@@ -415,9 +526,7 @@ impl Picker {
             self.terminal_visible = false;
             return;
         }
-        active
-            .terminal
-            .render(frame, content, self.terminal_focused);
+        active.terminal.render(frame, content, focused);
     }
 
     fn header_line(&self, sessions: usize, computers: usize, setup: usize) -> Line<'static> {
@@ -470,6 +579,12 @@ impl Picker {
                 ("ctrl-u", "clear"),
                 ("ctrl-c/shift-tab", "back"),
             ]
+        } else if self.terminal_focused && self.shell_focused {
+            &[
+                ("shift-←/f4", "agent"),
+                ("shift-tab", "list"),
+                ("exit", "close shell"),
+            ]
         } else if self.terminal_focused
             && self
                 .active
@@ -483,6 +598,14 @@ impl Picker {
         } else if self.terminal_focused {
             &[
                 ("shift-tab", "list · terminal focused"),
+                (
+                    if self.has_session_shell() {
+                        "shift-→/f4"
+                    } else {
+                        "f4"
+                    },
+                    "shell",
+                ),
                 ("tmux prefix d", "detach"),
             ]
         } else if self.input.is_some() || self.add_input.is_some() {
