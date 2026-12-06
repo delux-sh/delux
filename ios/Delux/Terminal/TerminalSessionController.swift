@@ -16,6 +16,7 @@ final class TerminalSessionController {
         /// The remote side closed the channel (tmux detached, server dropped).
         case disconnected(reason: String?)
         case failed(String)
+        case authenticationRequired(SSHAuthenticationError)
         case hostKeyUnknown(fingerprint: String)
         case hostKeyChanged(expected: String, received: String)
 
@@ -25,6 +26,7 @@ final class TerminalSessionController {
     let route: SessionRoute
     private(set) var computer: Computer
     private(set) var state: State = .connecting
+    private(set) var attachmentState: AttachmentState = .idle
 
     var isUsingLAN: Bool {
         state.isConnected && computer.lanAddress != nil &&
@@ -43,6 +45,9 @@ final class TerminalSessionController {
     @ObservationIgnored private var rows = 0
     @ObservationIgnored private var isSuspended = false
     @ObservationIgnored private var isClosed = false
+    @ObservationIgnored private var attachmentTask: Task<Void, Never>?
+    @ObservationIgnored private var stagedAttachment: StagedAttachment?
+    @ObservationIgnored private var bracketedPasteEnabled: (() -> Bool)?
 
     init(computer: Computer, route: SessionRoute) {
         self.computer = computer
@@ -57,8 +62,14 @@ final class TerminalSessionController {
         flushPendingOutput()
     }
 
+    func attachPasteMode(_ mode: @escaping () -> Bool) {
+        bracketedPasteEnabled = mode
+    }
+
     func detachOutput() {
         output = nil
+        bracketedPasteEnabled = nil
+        cancelAttachment()
     }
 
     /// The terminal view reports its grid; the first report starts the attach,
@@ -83,6 +94,91 @@ final class TerminalSessionController {
         enqueue { try await transport.send(data) }
     }
 
+    // MARK: - Attachments
+
+    func beginAttachment(_ source: AttachmentSelection.Source) {
+        guard state.isConnected, transport != nil, !isClosed, !isSuspended else { return }
+        cancelAttachment()
+        attachmentState = .selecting(AttachmentSelection(
+            source: source, computer: computer, route: route, generation: generation
+        ))
+    }
+
+    func cancelAttachment(_ selection: AttachmentSelection? = nil) {
+        if let selection, attachmentState.selection != selection { return }
+        attachmentState = .idle
+        attachmentTask?.cancel()
+        attachmentTask = nil
+        stagedAttachment?.remove()
+        stagedAttachment = nil
+    }
+
+    func attachmentFailed(_ error: Error, selection: AttachmentSelection) {
+        guard acceptsAttachment(selection) else { return }
+        cancelAttachment()
+        attachmentState = .failed(error.localizedDescription)
+    }
+
+    func attachmentInsertionFailed(_ error: Error, attachment: UploadedAttachment) {
+        guard attachmentState == .idle else { return }
+        attachmentState = .failed("The file was uploaded, but path insertion could not be confirmed. Check the terminal before trying again.\nRemote file: \(attachment.remotePath)\n" + error.localizedDescription)
+    }
+
+    func prepareAttachment(
+        _ selection: AttachmentSelection,
+        load: @escaping @Sendable () async throws -> StagedAttachment
+    ) {
+        guard acceptsAttachment(selection), case .selecting = attachmentState, let transport else { return }
+        attachmentState = .preparing(selection)
+        attachmentTask = Task { [weak self] in
+            let uploader = SSHTransport(computer: selection.computer)
+            do {
+                let file = try await load()
+                defer { file.remove() }
+                guard let self, self.acceptsAttachment(selection), !Task.isCancelled else { return }
+                self.stagedAttachment = file
+                self.attachmentState = .uploading(selection, name: file.name, sent: 0, total: file.byteCount)
+                let uploaded = try await uploader.uploadAttachment(file: file.url, filename: file.name) { [weak self] sent, total in
+                    guard let self, self.acceptsAttachment(selection) else { return }
+                    self.attachmentState = .uploading(selection, name: file.name, sent: sent, total: total)
+                }
+                await uploader.disconnect()
+                guard self.acceptsAttachment(selection), !Task.isCancelled else { return }
+                self.stagedAttachment = nil
+                self.attachmentTask = nil
+                self.attachmentState = .inserting(selection, name: file.name)
+                self.enqueue { [weak self] in
+                    guard let self, self.acceptsAttachment(selection), !Task.isCancelled else { return }
+                    do {
+                        let data = AttachmentPaste.data(uploaded, bracketed: self.bracketedPasteEnabled?() ?? false)
+                        // The guarded, single write is the commit point. Cancel only revokes queued work.
+                        self.attachmentState = .idle
+                        try await transport.send(data)
+                    } catch {
+                        self.attachmentInsertionFailed(error, attachment: uploaded)
+                    }
+                }
+            } catch {
+                await uploader.disconnect()
+                guard let self, self.acceptsAttachment(selection), !Task.isCancelled else { return }
+                self.stagedAttachment = nil
+                self.attachmentTask = nil
+                let message: String
+                if case .preparing = self.attachmentState {
+                    message = "The attachment was not uploaded. "
+                } else {
+                    message = "The attachment was not inserted. A file may remain on the computer. "
+                }
+                self.attachmentState = .failed(message + error.localizedDescription)
+            }
+        }
+    }
+
+    private func acceptsAttachment(_ selection: AttachmentSelection) -> Bool {
+        state.isConnected && !isClosed && !isSuspended &&
+            attachmentState.accepts(selection, computer: computer, route: route, generation: generation)
+    }
+
     // MARK: - Connection control
 
     /// Explicit user action after a failure or remote disconnect.
@@ -100,7 +196,7 @@ final class TerminalSessionController {
         switch state {
         case .connecting, .connected, .reconnecting, .disconnected:
             state = .suspended
-        case .suspended, .failed, .hostKeyUnknown, .hostKeyChanged:
+        case .suspended, .failed, .authenticationRequired, .hostKeyUnknown, .hostKeyChanged:
             break
         }
     }
@@ -117,9 +213,10 @@ final class TerminalSessionController {
 
     /// Computer configuration changed (for example a trusted host key); retry if we were stuck on it.
     func computerChanged(_ computer: Computer) {
+        cancelAttachment()
         self.computer = computer
         switch state {
-        case .hostKeyUnknown, .hostKeyChanged, .failed:
+        case .hostKeyUnknown, .hostKeyChanged, .failed, .authenticationRequired:
             if !isSuspended { reconnect() }
         default:
             break
@@ -170,6 +267,8 @@ final class TerminalSessionController {
                 self.transport = nil
                 self.connectTask = nil
                 switch error {
+                case let authentication as SSHAuthenticationError:
+                    self.state = .authenticationRequired(authentication)
                 case HostKeyError.unknown(let fingerprint):
                     self.state = .hostKeyUnknown(fingerprint: fingerprint)
                 case HostKeyError.changed(let expected, let received):
@@ -185,6 +284,7 @@ final class TerminalSessionController {
 
     /// Drop the current transport and ignore anything it still reports.
     private func invalidateConnection() {
+        if attachmentState.selection != nil { cancelAttachment() }
         generation += 1
         connectTask?.cancel()
         connectTask = nil

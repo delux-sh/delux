@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Crypto
 import NIOCore
 import NIOPosix
@@ -56,6 +57,8 @@ final class SSHTransport {
                 await execute(assets.command("respond"), input: input), for: answer)
         } catch let error as HostKeyError {
             throw error
+        } catch let error as SSHAuthenticationError {
+            throw error
         } catch {
             throw SSHTransportError.message("Delivery was not confirmed. \(error.localizedDescription) Check the session before sending again; Delux will not retry automatically.")
         }
@@ -68,6 +71,8 @@ final class SSHTransport {
         } catch let error as HostKeyError {
             // Preserve the explicit host-key trust/blocking flow; no command
             // has been sent when server authentication fails.
+            throw error
+        } catch let error as SSHAuthenticationError {
             throw error
         } catch {
             throw SSHTransportError.message("\(error.localizedDescription) Creation was not confirmed. The command may have run. Refresh sessions before trying again; do not automatically retry.")
@@ -92,6 +97,8 @@ final class SSHTransport {
             try TmuxProtocol.parseEnded(output, session: session)
         } catch let error as HostKeyError {
             throw error
+        } catch let error as SSHAuthenticationError {
+            throw error
         } catch let error as EndSessionError {
             throw error
         } catch {
@@ -108,6 +115,58 @@ final class SSHTransport {
             throw SSHTransportError.message("This reporter has no safe installation action. Check again.")
         }
         return try ReportingSetupProtocol.receipt(await execute(assets.command(token: token)), expectedFiles: target.files)
+    }
+
+    func uploadAttachment(file: URL, filename: String,
+                          progress: @escaping @MainActor (Int64, Int64) -> Void) async throws -> UploadedAttachment {
+        guard terminal == nil, outputTask == nil else {
+            throw SSHTransportError.message("Attachments require a separate SSH connection.")
+        }
+        let reader = AttachmentFileReader()
+        do {
+            let size = try await reader.open(file)
+            let upload = try AttachmentProtocol.Upload(filename: filename, byteCount: size)
+            let connection = try await connected()
+            let deadline = connection.loop.scheduleTask(in: .seconds(600)) {
+                connection.closeWithoutWaiting()
+            }
+            defer { deadline.cancel() }
+            do {
+                let result = try await withTaskCancellationHandler {
+                    try Task.checkCancellation()
+                    let execution = try await connection.open(command: upload.command, size: nil, events: nil).get()
+                    progress(0, size)
+                    var sent: Int64 = 0
+                    while let chunk = try await reader.readChunk() {
+                        try Task.checkCancellation()
+                        var buffer = execution.channel.allocator.buffer(capacity: chunk.count)
+                        buffer.writeBytes(chunk)
+                        try await connection.bounded(execution.channel.writeAndFlush(
+                            SSHChannelData(type: .channel, data: .byteBuffer(buffer))), seconds: 20).get()
+                        sent += Int64(chunk.count)
+                        progress(sent, size)
+                    }
+                    try Task.checkCancellation()
+                    try await connection.bounded(execution.channel.close(mode: .output), seconds: 10).get()
+                    let receipt = try await connection.bounded(execution.result, seconds: 20).get()
+                    try Task.checkCancellation()
+                    return try upload.receipt(receipt)
+                } onCancel: { connection.closeWithoutWaiting() }
+                await reader.close()
+                try Task.checkCancellation()
+                return result
+            } catch {
+                connection.closeWithoutWaiting()
+                if self.connection === connection {
+                    self.connection = nil
+                    connectedAddress = nil
+                }
+                throw error
+            }
+        } catch {
+            await reader.close()
+            throw error
+        }
     }
 
     func attach(session: RemoteSession, columns: Int, rows: Int,
@@ -265,6 +324,57 @@ final class SSHTransport {
     }
 }
 
+actor AttachmentFileReader {
+    private var handle: FileHandle?
+    private var byteCount: Int64 = 0
+    private var consumed: Int64 = 0
+
+    func open(_ url: URL) throws -> Int64 {
+        try Task.checkCancellation()
+        guard url.isFileURL else { throw AttachmentProtocolError.invalidFile }
+        let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else { throw AttachmentProtocolError.invalidFile }
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFREG else {
+            Darwin.close(descriptor)
+            throw AttachmentProtocolError.invalidFile
+        }
+        do {
+            try AttachmentProtocol.validateSize(metadata.st_size)
+        } catch {
+            Darwin.close(descriptor)
+            throw error
+        }
+        handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        byteCount = metadata.st_size
+        consumed = 0
+        return byteCount
+    }
+
+    func readChunk() throws -> Data? {
+        try Task.checkCancellation()
+        guard let handle else { throw AttachmentProtocolError.invalidFile }
+        let count = min(64 * 1024, Int(byteCount - consumed) + 1)
+        let chunk = try handle.read(upToCount: count) ?? Data()
+        consumed += Int64(chunk.count)
+        guard consumed <= byteCount else { throw AttachmentProtocolError.changedFile }
+        if chunk.isEmpty {
+            var metadata = stat()
+            guard consumed == byteCount, fstat(handle.fileDescriptor, &metadata) == 0,
+                  metadata.st_size == byteCount else {
+                throw AttachmentProtocolError.changedFile
+            }
+            return nil
+        }
+        return chunk
+    }
+
+    func close() {
+        try? handle?.close()
+        handle = nil
+    }
+}
+
 private enum SSHTerminalEvent {
     case output(Data)
     case closed(String?)
@@ -285,6 +395,16 @@ struct SSHRoutePlan {
             preferred = canonical
             fallback = nil
         }
+    }
+
+    static func failure(preferred: Error, fallback: Error?) -> Error {
+        guard let fallback else { return preferred }
+        if case HostKeyError.changed = preferred { return preferred }
+        if case HostKeyError.changed = fallback { return fallback }
+        if preferred is HostKeyError { return preferred }
+        if fallback is HostKeyError { return fallback }
+        if preferred is SSHAuthenticationError { return preferred }
+        return fallback
     }
 }
 
@@ -359,12 +479,7 @@ private final class SSHConnectionRace: @unchecked Sendable {
                 self.finished = true
                 self.fallbackTimer?.cancel()
                 self.fallbackTimer = nil
-                // Do not hide a rejected server key behind another route's
-                // timeout when no authenticated route was available.
-                let failure: Error
-                if preferredError is HostKeyError { failure = preferredError }
-                else { failure = self.fallbackError ?? preferredError }
-                self.result.fail(failure)
+                self.result.fail(SSHRoutePlan.failure(preferred: preferredError, fallback: self.fallbackError))
             }
         }
     }
@@ -447,7 +562,10 @@ private final class SSHConnection: @unchecked Sendable {
                     authentication.fail(error)
                     channel.close(promise: nil)
                 }
-            case .failure(let error): authentication.fail(error)
+            case .failure(let error):
+                authentication.fail(SSHTransportError.message(
+                    "Could not reach \(self.address.hostname):\(self.address.port). Check the address, Wi-Fi or VPN, and that SSH (Remote Login on a Mac) is enabled.\n\(error.localizedDescription)"
+                ))
             }
         }
     }
@@ -559,17 +677,22 @@ final class SSHAuthenticationDelegate: NIOSSHClientServerAuthenticationDelegate,
             return
         }
         let method: NIOSSHAvailableUserAuthenticationMethods = computer.authentication == .key ? .publicKey : .password
-        guard !offered, availableMethods.contains(method) else {
-            nextChallengePromise.fail(SSHTransportError.message("SSH authentication failed. Check your username and installed public key or password. Keyboard-interactive and multi-factor authentication are not supported."))
+        let passwordSupported = availableMethods.contains(.password)
+        guard availableMethods.contains(method) else {
+            nextChallengePromise.fail(SSHAuthenticationError.unsupportedMethod(passwordSupported: passwordSupported))
             return
         }
-        offered = true
+        guard !offered else {
+            nextChallengePromise.fail(SSHAuthenticationError.rejected(passwordSupported: passwordSupported))
+            return
+        }
         do {
             let offer: NIOSSHUserAuthenticationOffer.Offer
             switch computer.authentication {
             case .key: offer = .privateKey(.init(privateKey: try CredentialStore.privateKey(for: computer.id)))
             case .password: offer = .password(.init(password: try CredentialStore.password(for: computer.id)))
             }
+            offered = true
             nextChallengePromise.succeed(.init(username: computer.username, serviceName: "ssh-connection", offer: offer))
         } catch {
             nextChallengePromise.fail(error)
@@ -577,7 +700,7 @@ final class SSHAuthenticationDelegate: NIOSSHClientServerAuthenticationDelegate,
     }
 }
 
-private final class SSHAuthenticationHandler: ChannelInboundHandler {
+final class SSHAuthenticationHandler: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
     private var promise: EventLoopPromise<Void>?
     init(promise: EventLoopPromise<Void>) { self.promise = promise }

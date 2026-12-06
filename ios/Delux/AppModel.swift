@@ -27,8 +27,29 @@ enum ConnectionPhase: Equatable {
     case loading
     case loaded
     case failed(String)
+    case authenticationRequired(SSHAuthenticationError)
     case hostKeyUnknown(fingerprint: String)
     case hostKeyChanged(expected: String, received: String)
+
+    static func failure(_ error: Error) -> ConnectionPhase {
+        switch error {
+        case let authentication as SSHAuthenticationError:
+            return .authenticationRequired(authentication)
+        case HostKeyError.unknown(let fingerprint):
+            return .hostKeyUnknown(fingerprint: fingerprint)
+        case HostKeyError.changed(let expected, let received):
+            return .hostKeyChanged(expected: expected, received: received)
+        default:
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    var canRefreshAutomatically: Bool {
+        switch self {
+        case .idle, .loaded, .failed: return true
+        case .loading, .authenticationRequired, .hostKeyUnknown, .hostKeyChanged: return false
+        }
+    }
 }
 
 struct ComputerState: Equatable {
@@ -45,6 +66,26 @@ struct HostKeyPrompt: Identifiable {
     let computer: Computer
     let fingerprint: String
     var id: UUID { computer.id }
+}
+
+struct SignInPrompt: Identifiable {
+    let id = UUID()
+    let computer: Computer
+    let configurationRevision: UUID?
+}
+
+enum SignInError: LocalizedError, Equatable {
+    case stale
+    case missingUsername
+    case missingPassword
+
+    var errorDescription: String? {
+        switch self {
+        case .stale: return "This connection changed. Close Sign In and choose the computer again."
+        case .missingUsername: return "Enter the SSH username."
+        case .missingPassword: return "Enter the password."
+        }
+    }
 }
 
 enum StorageError: LocalizedError, Equatable {
@@ -133,6 +174,9 @@ final class AppModel {
     private(set) var storageError: StorageError?
     var path: [SessionRoute] = []
     var hostKeyPrompt: HostKeyPrompt?
+    private(set) var signInPrompt: SignInPrompt?
+    private(set) var browseRequest = UUID()
+    let nearby = NearbyComputers()
     var endSessionPrompt: EndSessionPrompt?
     var endSessionError: String?
     private(set) var endingSession: EndSessionPrompt?
@@ -183,6 +227,10 @@ final class AppModel {
 
     var waitingCount: Int { attention.waiting.count }
 
+    var nearbyCandidates: [NearbyComputer] {
+        NearbyComputer.unsaved(nearby.computers, among: computers)
+    }
+
     private func updateAttention() {
         attention.update(computers: computers, states: states, isOnline: isOnline)
         if let prompt = endingSession {
@@ -201,6 +249,7 @@ final class AppModel {
         try persist(computers + [computer])
         states[computer.id] = ComputerState()
         computerRevisions[computer.id] = UUID()
+        browseRequest = UUID()
         refresh(computer.id, promptForHostKey: true)
     }
 
@@ -211,11 +260,15 @@ final class AppModel {
         var replacement = computers
         replacement[index] = computer
         try persist(replacement)
+        if previous != computer || credentialsChanged {
+            computerRevisions[computer.id] = UUID()
+            if signInPrompt?.computer.id == computer.id { signInPrompt = nil }
+        }
 
         var renamed = previous
         renamed.name = computer.name
         guard renamed != computer || credentialsChanged else { return }
-        computerRevisions[computer.id] = UUID()
+        browseRequest = UUID()
         reportingSetup.invalidate(computer.id, reason: "The computer configuration changed.")
         attentionCards.invalidate(computer.id)
         interruptEndingSession(on: computer.id, reason: "The computer configuration changed during the request.")
@@ -240,6 +293,7 @@ final class AppModel {
             closeTerminal()
         }
         if hostKeyPrompt?.computer.id == id { hostKeyPrompt = nil }
+        if signInPrompt?.computer.id == id { signInPrompt = nil }
         invalidate(id)
         states[id] = nil
         do {
@@ -262,6 +316,59 @@ final class AppModel {
         }
         try store.save(replacement)
         computers = replacement
+    }
+
+    // MARK: - Sign in
+
+    func requestSignIn(for candidate: NearbyComputer) {
+        guard !NearbyComputer.unsaved([candidate], among: computers).isEmpty else { return }
+        signInPrompt = SignInPrompt(
+            computer: Computer(name: candidate.name, hostname: candidate.address.hostname,
+                               port: candidate.address.port, username: ""),
+            configurationRevision: nil
+        )
+    }
+
+    func requestSignIn(for computer: Computer, after error: SSHAuthenticationError) {
+        guard error.canSignInWithPassword, self.computer(computer.id) == computer,
+              let revision = computerRevisions[computer.id] else { return }
+        signInPrompt = SignInPrompt(computer: computer, configurationRevision: revision)
+    }
+
+    func cancelSignIn(_ prompt: SignInPrompt) {
+        if signInPrompt?.id == prompt.id { signInPrompt = nil }
+    }
+
+    func submitSignIn(_ prompt: SignInPrompt, username: String, password: String) throws {
+        guard signInPrompt?.id == prompt.id else { throw SignInError.stale }
+        if let revision = prompt.configurationRevision {
+            guard computer(prompt.computer.id) == prompt.computer,
+                  computerRevisions[prompt.computer.id] == revision else { throw SignInError.stale }
+        } else {
+            let candidate = NearbyComputer(id: "", name: prompt.computer.name,
+                                          address: SSHAddress(hostname: prompt.computer.hostname, port: prompt.computer.port))
+            guard computer(prompt.computer.id) == nil,
+                  !NearbyComputer.unsaved([candidate], among: computers).isEmpty else { throw SignInError.stale }
+        }
+        guard storageError == nil else { throw StorageError.locked }
+        let username = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !username.isEmpty else { throw SignInError.missingUsername }
+        guard !password.isEmpty else { throw SignInError.missingPassword }
+        var computer = prompt.computer
+        computer.username = username
+        computer.authentication = .password
+        try CredentialStore.setPassword(password, for: computer.id)
+        if prompt.configurationRevision == nil {
+            try add(computer)
+        } else {
+            try update(computer, credentialsChanged: true)
+        }
+        signInPrompt = nil
+    }
+
+    func connect(_ id: UUID) {
+        browseRequest = UUID()
+        refresh(id, promptForHostKey: true)
     }
 
     // MARK: - Host keys
@@ -297,6 +404,7 @@ final class AppModel {
 
     func refreshAll() {
         for computer in computers {
+            if case .authenticationRequired = state(computer.id).phase { continue }
             refresh(computer.id)
         }
     }
@@ -341,20 +449,11 @@ final class AppModel {
             result.phase = .loaded
             result.lastRefresh = Date()
             result.connectedAddress = transport.connectedAddress
-        } catch let error as HostKeyError {
-            keepTransport = false
-            result.connectedAddress = nil
-            switch error {
-            case .unknown(let fingerprint):
-                result.phase = .hostKeyUnknown(fingerprint: fingerprint)
-            case .changed(let expected, let received):
-                result.phase = .hostKeyChanged(expected: expected, received: received)
-            }
         } catch {
             keepTransport = false
             result.connectedAddress = nil
             if Task.isCancelled || error is CancellationError { return }
-            result.phase = .failed(error.localizedDescription)
+            result.phase = .failure(error)
         }
 
         // The computer may have been edited or deleted while we were talking to the old endpoint.
@@ -390,6 +489,9 @@ final class AppModel {
                 case .changed(let expected, let received): state.phase = .hostKeyChanged(expected: expected, received: received)
                 }
                 states[id] = state
+            }
+            if let authentication = error as? SSHAuthenticationError, self.computer(id) == computer {
+                states[id]?.phase = .authenticationRequired(authentication)
             }
             throw error
         }
@@ -509,12 +611,14 @@ final class AppModel {
         case .active:
             guard !isForeground else { return }
             isForeground = true
+            nearby.start()
             attentionCards.setActive(true)
             terminal?.resume()
             refreshAll()
             startPolling()
         case .background:
             isForeground = false
+            nearby.stop()
             attentionCards.setActive(false)
             reportingSetup.stop(reason: "The app went into the background.")
             interruptEndingSession(reason: "The app went into the background before confirmation arrived.")
@@ -548,11 +652,8 @@ final class AppModel {
                 try? await Task.sleep(for: AppModel.pollInterval)
                 guard !Task.isCancelled, let self else { return }
                 for computer in self.computers {
-                    switch self.state(computer.id).phase {
-                    case .loaded, .failed, .idle:
+                    if self.state(computer.id).phase.canRefreshAutomatically {
                         self.refresh(computer.id)
-                    case .loading, .hostKeyUnknown, .hostKeyChanged:
-                        break
                     }
                 }
             }

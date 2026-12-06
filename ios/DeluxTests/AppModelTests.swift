@@ -265,7 +265,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(inbox.waiting.isEmpty)
         XCTAssertEqual(inbox.coverage.first?.availability, .unavailable)
         XCTAssertFalse(inbox.isComplete)
-        for phase in [ConnectionPhase.idle, .loading, .failed("unreachable"),
+        for phase in [ConnectionPhase.idle, .loading, .failed("unreachable"), .authenticationRequired(.missingPassword),
                       .hostKeyUnknown(fingerprint: "key"), .hostKeyChanged(expected: "old", received: "new")] {
             var stale = loaded
             stale.phase = phase
