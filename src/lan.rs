@@ -160,10 +160,59 @@ fn short(hostname: &str) -> &str {
     hostname.split('.').next().unwrap_or(hostname)
 }
 
+fn local_ssh_sockets() -> Vec<SocketAddr> {
+    let mut interfaces = std::ptr::null_mut();
+    // SAFETY: getifaddrs initializes the list pointer on success.
+    if unsafe { libc::getifaddrs(&mut interfaces) } != 0 {
+        return Vec::new();
+    }
+    let mut sockets = Vec::new();
+    let mut current = interfaces;
+    while !current.is_null() {
+        // SAFETY: current belongs to the live getifaddrs list.
+        let interface = unsafe { &*current };
+        if !interface.ifa_addr.is_null() {
+            // SAFETY: each address has the sockaddr layout selected by sa_family.
+            let socket = unsafe {
+                match i32::from((*interface.ifa_addr).sa_family) {
+                    libc::AF_INET => {
+                        let address = &*interface.ifa_addr.cast::<libc::sockaddr_in>();
+                        Some(SocketAddr::new(
+                            std::net::Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes()).into(),
+                            22,
+                        ))
+                    }
+                    libc::AF_INET6 => {
+                        let address = &*interface.ifa_addr.cast::<libc::sockaddr_in6>();
+                        Some(
+                            SocketAddrV6::new(
+                                address.sin6_addr.s6_addr.into(),
+                                22,
+                                0,
+                                address.sin6_scope_id,
+                            )
+                            .into(),
+                        )
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(socket) = socket {
+                sockets.push(socket);
+            }
+        }
+        current = interface.ifa_next;
+    }
+    // SAFETY: release the list exactly once, after all address reads.
+    unsafe { libc::freeifaddrs(interfaces) };
+    sockets
+}
+
 fn plan(
     workers: &mut Vec<Worker>,
     config: &Config,
     services: Vec<Service>,
+    local_sockets: &[SocketAddr],
 ) -> BTreeMap<String, Arc<Candidate>> {
     let mut routes = BTreeMap::new();
     for worker in workers.iter() {
@@ -184,9 +233,8 @@ fn plan(
             .ignore
             .iter()
             .any(|name| name == &service.hostname || name == short(&service.hostname))
-            || workers.iter().any(|worker| {
-                worker.destination.is_none()
-                    && worker.name.eq_ignore_ascii_case(short(&service.hostname))
+            || service.addresses.iter().any(|address| {
+                advertised_socket(address).is_some_and(|socket| local_sockets.contains(&socket))
             })
         {
             continue;
@@ -243,7 +291,12 @@ fn plan(
 }
 
 pub(crate) fn merge(workers: &mut Vec<Worker>, config: &Config, services: Vec<Service>) {
-    let planned = plan(workers, config, services);
+    let local_sockets = if services.is_empty() {
+        Vec::new()
+    } else {
+        local_ssh_sockets()
+    };
+    let planned = plan(workers, config, services, &local_sockets);
     let mut routes = ROUTES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -658,6 +711,7 @@ mod tests {
             &mut workers,
             &Config::default(),
             forward.into_values().collect(),
+            &[],
         );
         assert_eq!(workers.len(), 1);
         assert_eq!(planned["alice@dev.tail.test"].addresses.len(), 4);
@@ -681,7 +735,12 @@ mod tests {
     fn hostname_only_nominates_route_and_preserves_identity() {
         let original = worker();
         let mut workers = vec![original.clone()];
-        let planned = plan(&mut workers, &Config::default(), vec![service(), service()]);
+        let planned = plan(
+            &mut workers,
+            &Config::default(),
+            vec![service(), service()],
+            &[],
+        );
         assert_eq!(workers, [original]);
         assert_eq!(planned.len(), 1);
         assert!(!planned["alice@dev.tail.test"].new_service);
@@ -693,7 +752,7 @@ mod tests {
         let mut second = first.clone();
         second.name = "second local label".into();
         let mut workers = vec![first, second];
-        let planned = plan(&mut workers, &Config::default(), vec![service()]);
+        let planned = plan(&mut workers, &Config::default(), vec![service()], &[]);
         assert_eq!(planned.len(), 1);
         assert_eq!(planned["alice@dev.tail.test"].addresses.len(), 1);
         assert_eq!(workers.len(), 2, "discovery added a duplicate LAN computer");
@@ -706,7 +765,7 @@ mod tests {
             .lan
             .insert("alice@dev.tail.test".into(), address("192.0.2.2"));
         for services in [vec![], vec![service()]] {
-            let planned = plan(&mut vec![worker()], &config, services);
+            let planned = plan(&mut vec![worker()], &config, services, &[]);
             assert_eq!(
                 planned["alice@dev.tail.test"].addresses,
                 [address("192.0.2.2")]
@@ -717,7 +776,12 @@ mod tests {
     #[test]
     fn new_services_need_their_own_trust_and_ambiguous_names_are_not_paired() {
         let mut workers = Vec::new();
-        let planned = plan(&mut workers, &Config::default(), vec![service(), service()]);
+        let planned = plan(
+            &mut workers,
+            &Config::default(),
+            vec![service(), service()],
+            &[],
+        );
         assert_eq!(workers.len(), 1);
         assert!(planned["dev.local"].new_service);
         let mut second = worker();
@@ -726,8 +790,95 @@ mod tests {
             &mut vec![worker(), second],
             &Config::default(),
             vec![service()],
+            &[],
         );
         assert!(planned.is_empty());
+    }
+
+    #[test]
+    fn self_advertisements_use_addresses_not_the_local_display_name() {
+        let local = Worker {
+            key: "local".into(),
+            name: "Mac".into(),
+            destination: None,
+            online: Some(true),
+        };
+        for hostname in ["192.0.2.1", "2001:db8::1", "fe80::1%7"] {
+            let address = address(hostname);
+            let local_socket = advertised_socket(&address).unwrap();
+            for include_local in [false, true] {
+                let mut workers = if include_local {
+                    vec![local.clone()]
+                } else {
+                    Vec::new()
+                };
+                let expected = workers.clone();
+                let planned = plan(
+                    &mut workers,
+                    &Config::default(),
+                    vec![Service {
+                        hostname: "d3vbook.local".into(),
+                        addresses: vec![address.clone()],
+                    }],
+                    &[local_socket],
+                );
+                assert_eq!(workers, expected, "{hostname}, local={include_local}");
+                assert!(planned.is_empty(), "self must not get an SSH route");
+            }
+        }
+    }
+
+    #[test]
+    fn self_filter_preserves_explicit_ssh_and_distinct_endpoints() {
+        let local_socket = "192.0.2.1:22".parse().unwrap();
+        let explicit = Worker {
+            destination: Some("d3vbook.local".into()),
+            ..worker()
+        };
+        let mut workers = vec![explicit.clone()];
+        let planned = plan(
+            &mut workers,
+            &Config::default(),
+            vec![Service {
+                hostname: "d3vbook.local".into(),
+                addresses: vec![address("192.0.2.1")],
+            }],
+            &[local_socket],
+        );
+        assert_eq!(workers, [explicit]);
+        assert!(planned.is_empty());
+
+        for (remote, local_socket) in [
+            (address("192.0.2.2"), local_socket),
+            (
+                Address {
+                    hostname: "192.0.2.1".into(),
+                    port: 2222,
+                },
+                local_socket,
+            ),
+            (address("fe80::1%8"), "[fe80::1%7]:22".parse().unwrap()),
+        ] {
+            let local = Worker {
+                key: "local".into(),
+                name: "d3vbook".into(),
+                destination: None,
+                online: Some(true),
+            };
+            let mut workers = vec![local.clone()];
+            let planned = plan(
+                &mut workers,
+                &Config::default(),
+                vec![Service {
+                    hostname: "d3vbook.local".into(),
+                    addresses: vec![remote.clone()],
+                }],
+                &[local_socket],
+            );
+            assert_eq!(workers[0], local);
+            assert_eq!(workers[1].destination.as_deref(), Some("d3vbook.local"));
+            assert_eq!(planned["d3vbook.local"].addresses, [remote]);
+        }
     }
 
     #[test]
