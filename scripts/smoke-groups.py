@@ -257,10 +257,14 @@ class Journey:
     def keys(self, *keys):
         self.record("keys", keys=keys)
         for key in keys:
+            before = self.screen() if key == "Escape" else None
             self.control(self.viewer, "send-keys", "-t", "picker:0.0", key)
-            if key == "Escape":
-                # ESC and a key read together parse as Alt+key; deliver them separately.
-                time.sleep(0.1)
+            if before is not None:
+                # ESC and a key read together parse as Alt+key. Let the picker handle
+                # ESC first; a no-op Escape changes nothing, so stop waiting after 2s.
+                deadline = time.monotonic() + 2
+                while self.screen() == before and time.monotonic() < deadline:
+                    time.sleep(0.05)
 
     def text(self, text):
         self.record("text-input", text=text)
