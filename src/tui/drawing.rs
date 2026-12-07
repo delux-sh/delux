@@ -33,6 +33,17 @@ impl Picker {
 
     pub(super) fn render(&mut self, frame: &mut Frame<'_>) {
         self.sync_shell();
+        self.render_content(frame);
+        if let Some(help) = &mut self.help {
+            let area = frame.area();
+            frame
+                .buffer_mut()
+                .set_style(area, Style::default().add_modifier(Modifier::DIM));
+            help.render(frame, area, self.tint);
+        }
+    }
+
+    fn render_content(&mut self, frame: &mut Frame<'_>) {
         let area = frame.area();
         let tint = self.tint;
         self.terminal_visible = false;
@@ -43,6 +54,18 @@ impl Picker {
         self.shell_area = Rect::default();
         self.shell_action_area = Rect::default();
         self.shell_close_area = Rect::default();
+        if self.continuity.panel.is_some() {
+            self.preview_visible = false;
+            self.list_height = 0;
+            self.render_continuity(frame, area);
+            return;
+        }
+        if self.group_dialog.is_some() {
+            self.preview_visible = false;
+            self.list_height = 0;
+            self.render_group_dialog(frame, area);
+            return;
+        }
         if self.workspace_ui.panel.is_some() {
             self.preview_visible = false;
             self.list_height = 0;
@@ -85,7 +108,11 @@ impl Picker {
             self.render_sign_in(frame, area);
             return;
         }
-        if self.active.is_some() && self.terminal_focused && area.height < 5 {
+        if self.active.is_some()
+            && self.terminal_focused
+            && !self.terminal_expanded
+            && area.height < 5
+        {
             self.preview_visible = false;
             self.list_height = 0;
             self.render_panels(frame, area, self.active.is_some());
@@ -114,14 +141,14 @@ impl Picker {
                 tint.accent(),
             ));
         }
-        if self.filtering || !self.filter.is_empty() {
+        if !self.terminal_expanded && (self.filtering || !self.filter.is_empty()) {
             status_lines.push(Line::from(vec![
                 Span::styled("/", tint.accent()),
                 Span::raw(display(&self.filter, 200)),
                 Span::styled(if self.filtering { "▏" } else { "" }, tint.accent()),
             ]));
         }
-        for warning in [&self.warning, &self.state_error] {
+        for warning in [&self.warning, &self.state_error, &self.continuity.error] {
             if !warning.is_empty() {
                 status_lines.push(Line::styled(
                     format!("! {}", display(warning, 600)),
@@ -133,7 +160,7 @@ impl Picker {
             status_lines.push(Line::styled(self.notice.clone(), theme::warning()));
         }
         let setup_line = (self.view == View::Attention).then_some(status_lines.len());
-        if self.view == View::Attention {
+        if self.view == View::Attention && !self.terminal_expanded {
             let coverage = self.coverage();
             status_lines.push(Line::styled(
                 "s Set up reporting · inspect computers and reporter files",
@@ -162,6 +189,15 @@ impl Picker {
                     theme::muted(),
                 ));
             }
+        }
+        if self.terminal_expanded {
+            self.preview_visible = false;
+            self.list_height = 0;
+            let [body, status, footer] = layout::expanded_terminal(area, status_lines.len());
+            self.render_panels(frame, body, true);
+            frame.render_widget(Paragraph::new(status_lines), status);
+            frame.render_widget(Paragraph::new(self.footer_line(footer.width)), footer);
+            return;
         }
         let [header, body, status, footer] = layout::chrome(area, status_lines.len());
         let (sessions, computers, setup) = self.counts();
@@ -365,34 +401,41 @@ impl Picker {
     }
 
     fn render_panels(&mut self, frame: &mut Frame<'_>, area: Rect, show_terminal: bool) {
-        let (main, shell) = if !show_terminal || !self.has_session_shell() {
-            (area, Rect::default())
-        } else if area.width >= 80 {
-            let left = area.width / 2;
-            (
-                Rect::new(area.x, area.y, left, area.height),
-                Rect::new(area.x + left, area.y, area.width - left, area.height),
-            )
-        } else if area.height >= 8 {
-            let top = area.height / 2;
-            (
-                Rect::new(area.x, area.y, area.width, top),
-                Rect::new(area.x, area.y + top, area.width, area.height - top),
-            )
-        } else if self.terminal_focused && self.shell_focused {
-            (Rect::default(), area)
-        } else {
-            (area, Rect::default())
-        };
+        let (main, shell) =
+            if self.terminal_expanded && self.shell_focused && self.has_session_shell() {
+                (Rect::default(), area)
+            } else if self.terminal_expanded || !show_terminal || !self.has_session_shell() {
+                (area, Rect::default())
+            } else if area.width >= 80 {
+                let left = area.width / 2;
+                (
+                    Rect::new(area.x, area.y, left, area.height),
+                    Rect::new(area.x + left, area.y, area.width - left, area.height),
+                )
+            } else if area.height >= 8 {
+                let top = area.height / 2;
+                (
+                    Rect::new(area.x, area.y, area.width, top),
+                    Rect::new(area.x, area.y + top, area.width, area.height - top),
+                )
+            } else if self.terminal_focused && self.shell_focused {
+                (Rect::default(), area)
+            } else {
+                (area, Rect::default())
+            };
         if !main.is_empty() {
             if show_terminal {
                 self.render_terminal(frame, main);
             } else {
-                self.terminal_area = Block::bordered().inner(main);
+                if self.help.is_none() {
+                    self.terminal_area = Block::bordered().inner(main);
+                }
                 self.render_preview(frame, main);
             }
         } else {
-            self.terminal_area = Rect::default();
+            if self.help.is_none() {
+                self.terminal_area = Rect::default();
+            }
             self.preview_visible = false;
         }
         let Some(terminal) = &mut self.shell else {
@@ -401,7 +444,7 @@ impl Picker {
         if shell.is_empty() {
             return;
         }
-        let focused = self.terminal_focused && self.shell_focused;
+        let focused = self.terminal_focused && self.shell_focused && self.help.is_none();
         let style = if focused {
             self.tint.accent()
         } else {
@@ -419,7 +462,7 @@ impl Picker {
                 ),
                 style,
             ));
-        if shell.width >= 9 && shell.height >= 3 {
+        if !self.terminal_expanded && shell.width >= 9 && shell.height >= 3 {
             let label = if shell.width >= 15 {
                 " Close shell "
             } else {
@@ -429,19 +472,23 @@ impl Picker {
                 Rect::new(shell.x + 1, shell.bottom() - 1, label.width() as u16, 1);
             block = block.title_bottom(Line::styled(label, self.tint.accent()));
         }
-        let content = if shell.width < 3 || shell.height < 3 {
+        let content = if self.terminal_expanded || shell.width < 3 || shell.height < 3 {
             shell
         } else {
             let content = block.inner(shell);
             frame.render_widget(block, shell);
             content
         };
-        self.shell_area = content;
+        if self.help.is_none() {
+            self.shell_area = content;
+        }
         self.shell_visible = !content.is_empty();
         if !self.shell_visible {
             return;
         }
-        if let Err(error) = terminal.terminal.resize(content.height, content.width) {
+        if self.help.is_none()
+            && let Err(error) = terminal.terminal.resize(content.height, content.width)
+        {
             self.shell_error = Some(error.to_string());
             self.shell_visible = false;
             return;
@@ -451,7 +498,7 @@ impl Picker {
 
     fn render_terminal(&mut self, frame: &mut Frame<'_>, area: Rect) {
         let has_shell = self.has_session_shell();
-        let focused = self.terminal_focused && !self.shell_focused;
+        let focused = self.terminal_focused && !self.shell_focused && self.help.is_none();
         let Some(active) = &mut self.active else {
             return;
         };
@@ -497,7 +544,11 @@ impl Picker {
                     theme::muted()
                 },
             ));
-        if active.session.is_some() && area.width >= 8 && area.height >= 3 {
+        if !self.terminal_expanded
+            && active.session.is_some()
+            && area.width >= 8
+            && area.height >= 3
+        {
             let label = if has_shell && area.width >= 14 {
                 " Shell · F4 "
             } else if area.width >= 25 {
@@ -509,19 +560,23 @@ impl Picker {
                 Rect::new(area.x + 1, area.bottom() - 1, label.width() as u16, 1);
             block = block.title_bottom(Line::styled(label, self.tint.accent()));
         }
-        let content = if area.width < 3 || area.height < 3 {
+        let content = if self.terminal_expanded || area.width < 3 || area.height < 3 {
             area
         } else {
             let content = block.inner(area);
             frame.render_widget(block, area);
             content
         };
-        self.terminal_area = content;
+        if self.help.is_none() {
+            self.terminal_area = content;
+        }
         self.terminal_visible = content.width > 0 && content.height > 0;
         if !self.terminal_visible {
             return;
         }
-        if let Err(error) = active.terminal.resize(content.height, content.width) {
+        if self.help.is_none()
+            && let Err(error) = active.terminal.resize(content.height, content.width)
+        {
             self.terminal_error = Some(error.to_string());
             self.terminal_visible = false;
             return;
@@ -545,6 +600,12 @@ impl Picker {
             spans.push(Span::styled(
                 format!(" · {setup} need{} setup", if setup == 1 { "s" } else { "" }),
                 theme::warning(),
+            ));
+        }
+        if self.state.groups.enabled && !self.marked.is_empty() {
+            spans.push(Span::styled(
+                format!(" · {} selected", self.marked.len()),
+                self.tint.accent(),
             ));
         }
         if self.scanning {
@@ -595,6 +656,8 @@ impl Picker {
                 ("shift-tab", "list · sign-in focused"),
                 ("ctrl-c", "cancel sign-in"),
             ]
+        } else if self.terminal_focused && width < 80 {
+            &[("shift-tab", "list"), ("tmux prefix d", "detach")]
         } else if self.terminal_focused {
             &[
                 ("shift-tab", "list · terminal focused"),
@@ -624,6 +687,81 @@ impl Picker {
                 ("↑↓", "move"),
                 ("enter", "done"),
                 ("esc", "clear"),
+            ]
+        } else if self.current_row().is_none() {
+            &[
+                ("↑↓", "select"),
+                ("/", "filter"),
+                ("r", "rescan"),
+                ("q", "quit"),
+            ]
+        } else if self
+            .current_row()
+            .is_some_and(|row| matches!(row.kind, RowKind::Reconnect { .. }))
+        {
+            &[
+                ("enter/tab", "reconnect"),
+                ("i", "computer details"),
+                ("/", "filter"),
+                ("r", "rescan"),
+                ("q", "quit"),
+            ]
+        } else if let Some(Row {
+            kind: RowKind::Cached(index, _),
+            ..
+        }) = self.current_row()
+        {
+            &[
+                self.cached_work_action(&self.continuity.catalog.work[index])
+                    .map_or(("", "request pending"), |action| ("enter", action.label())),
+                ("/", "filter"),
+                ("f", "pin"),
+                ("r", "rescan"),
+                ("q", "quit"),
+            ]
+        } else if self
+            .current_row()
+            .is_some_and(|row| row.kind == RowKind::CreateSession)
+        {
+            &[
+                ("enter/tab/n", "create session"),
+                ("/", "filter"),
+                ("r", "rescan"),
+                ("q", "quit"),
+            ]
+        } else if self
+            .current_row()
+            .is_some_and(|row| row.kind == RowKind::CreateGroup)
+        {
+            &[
+                ("enter", "create group"),
+                ("a", "add computer"),
+                ("r", "rescan"),
+                ("q", "quit"),
+            ]
+        } else if self.current_row().is_some_and(|row| {
+            matches!(
+                row.kind,
+                RowKind::GroupHeader(_) | RowKind::SessionHistory(_)
+            )
+        }) {
+            &[
+                ("enter", "collapse/expand"),
+                ("/", "filter"),
+                ("r", "rescan"),
+                ("q", "quit"),
+            ]
+        } else if self.current_row().is_some_and(|row| {
+            row.kind == RowKind::Computer
+                && self
+                    .row_entry(row)
+                    .is_some_and(|entry| !self.can_probe(&entry.worker))
+        }) {
+            &[
+                ("r", "rediscover"),
+                ("a", "add computer"),
+                ("u", "ssh user"),
+                ("q", "quit"),
             ]
         } else if self
             .current_row()
@@ -669,7 +807,25 @@ impl Picker {
             && self.creation.is_none()
             && self.add_input.is_none()
             && !self.filtering;
-        let focus = (browsing && self.active.is_some()).then_some((
+        let terminal_view_hint = (self.terminal_focused
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.session.is_some()))
+        .then_some((
+            "f6",
+            if self.terminal_expanded {
+                "restore sidebar"
+            } else {
+                "full terminal"
+            },
+        ));
+        let focus = (browsing
+            && self.active.is_some()
+            && !self
+                .current_row()
+                .is_some_and(|row| matches!(row.kind, RowKind::Reconnect { .. })))
+        .then_some((
             "tab",
             if width < 80 {
                 "terminal"
@@ -683,17 +839,64 @@ impl Picker {
         let shortcut_hint = (browsing && self.rows.iter().any(|row| row.shortcut.is_some()))
             .then_some(("1–9", "needs input"));
         let settings_hint = browsing.then_some(("f2", "settings"));
-        let workspace_hint =
-            (browsing && self.state.remember_workspaces).then_some(("w", "workspaces"));
+        let groups_hint = (browsing && self.state.groups.enabled).then_some(("m", "groups"));
+        let group_creation_hint = (browsing
+            && self
+                .current_row()
+                .is_some_and(|row| matches!(row.kind, RowKind::GroupHeader(_))))
+        .then_some(("n", "new session"));
+        let mark_hint = (browsing
+            && self.state.groups.enabled
+            && self.current_row().is_some_and(|row| {
+                self.session(row).is_some() || matches!(row.kind, RowKind::Cached(_, _))
+            }))
+        .then_some(("space", "select"));
+        let workspace_hint = browsing.then_some(("w", "Resume"));
+        let details_hint = (browsing
+            && self.current_row().is_some_and(|row| {
+                self.row_entry(row).is_some() || matches!(row.kind, RowKind::Cached(_, _))
+            }))
+        .then_some(("i", "details"));
+        let diagnostics_hint = browsing.then_some(("d", "diagnostics"));
         // Hints are priority ordered. Never leave a partial key or description.
         // The open/connect action stays ahead of the digit shortcuts on narrow footers.
-        let (primary, rest) = hints.split_at(usize::from(!hints.is_empty()));
-        for (key, description) in setup_hint
+        let signing_in = self.terminal_focused
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.session.is_none());
+        let (primary, rest) = hints.split_at(if signing_in {
+            hints.len()
+        } else {
+            usize::from(!hints.is_empty())
+        });
+        let prioritize_action = signing_in
+            || self.current_row().is_none_or(|row| {
+                matches!(
+                    row.kind,
+                    RowKind::Cached(_, _) | RowKind::SessionHistory(_) | RowKind::Reconnect { .. }
+                )
+            });
+        let help_hint = ("f1", "help");
+        let (early_primary, late_primary) = if prioritize_action {
+            (primary, &[][..])
+        } else {
+            (&[][..], primary)
+        };
+        for (key, description) in terminal_view_hint
             .iter()
+            .chain(early_primary.iter())
+            .chain(std::iter::once(&help_hint))
+            .chain(setup_hint.iter())
             .chain(focus.iter())
-            .chain(primary.iter())
-            .chain(shortcut_hint.iter())
+            .chain(details_hint.iter())
+            .chain(diagnostics_hint.iter())
             .chain(workspace_hint.iter())
+            .chain(groups_hint.iter())
+            .chain(late_primary.iter())
+            .chain(group_creation_hint.iter())
+            .chain(mark_hint.iter())
+            .chain(shortcut_hint.iter())
             .chain(settings_hint.iter())
             .chain(rest.iter())
         {
@@ -718,8 +921,10 @@ impl Picker {
             "Nothing matches the filter.".into()
         } else if self.scanning {
             "Discovering computers…".into()
+        } else if self.state.groups.enabled {
+            "No computers found. m manage groups · a add computer".into()
         } else {
-            "No computers found.".into()
+            "No computers found. a add computer".into()
         }
     }
 
@@ -741,6 +946,9 @@ impl Picker {
                 signal: Signal::Standby,
             };
         };
+        if let Some(screen) = self.group_screen(row) {
+            return screen;
+        }
         let entry = &self.entries[row.entry];
         if let Some(session) = self.session(row) {
             let key = (entry.worker.key.clone(), session.id.clone());
@@ -781,6 +989,26 @@ impl Picker {
 
     fn computer_screen(&self, entry: &Entry) -> Screen {
         let status = entry.status();
+        if !self.can_probe(&entry.worker) {
+            return Screen {
+                label: format!("{} · availability unknown", entry.worker.name),
+                detail: entry
+                    .worker
+                    .destination
+                    .clone()
+                    .unwrap_or_else(|| "local".into()),
+                lines: vec![
+                    Line::raw(
+                        "Remembered computer. Current discovery has not accepted this route.",
+                    ),
+                    Line::styled(
+                        "Press r to rediscover, or configure this computer before reconnecting.",
+                        theme::muted(),
+                    ),
+                ],
+                signal: Signal::Lost,
+            };
+        }
         if let Some(error) = self.status_errors.get(&entry.worker.key) {
             return Screen {
                 label: format!("{} · status unavailable", entry.worker.name),
@@ -884,8 +1112,14 @@ impl Picker {
                 RowKind::Session => name_width,
                 _ => return None,
             };
-            self.session(row)
-                .map(|session| fit_name(&session.name, width))
+            self.session(row).map(|session| {
+                let annotation = self.work_annotation(row);
+                if annotation.is_empty() {
+                    fit_name(&session.name, width)
+                } else {
+                    fit_name(&format!("{} [{annotation}]", session.name), width)
+                }
+            })
         };
         let mut widths: HashMap<usize, usize> = HashMap::new();
         for row in self.rows.iter().copied() {
@@ -911,6 +1145,21 @@ impl Picker {
             .iter()
             .copied()
             .map(|row| {
+                if let RowKind::Cached(index, _) = row.kind {
+                    let work = &self.continuity.catalog.work[index];
+                    let age = work
+                        .last_seen
+                        .map_or("unknown".into(), |at| short_age(now, at));
+                    let annotation = self.work_annotation(row);
+                    let label = format!(
+                        "Cached · {} · {} · {age} {annotation}",
+                        work.name, work.host.name
+                    );
+                    return ListItem::new(Line::styled(fit_name(&label, content_width), secondary));
+                }
+                if let Some(item) = self.render_group_row(row, content_width, inactive) {
+                    return item;
+                }
                 match row.kind {
                     RowKind::NeedsInputHeader => {
                         return ListItem::new(Line::styled("Needs input", secondary));
@@ -937,6 +1186,7 @@ impl Picker {
                             secondary,
                         ));
                     }
+                    RowKind::Separator => return ListItem::new(Line::default()),
                     _ => {}
                 }
                 let entry = &self.entries[row.entry];
@@ -945,14 +1195,14 @@ impl Picker {
                     RowKind::Separator => Vec::new(),
                     RowKind::ComputersHeader => vec![Span::styled("Computers", secondary)],
                     RowKind::OtherHeader => vec![Span::styled("Other computers", secondary)],
-                    RowKind::Group => vec![Span::styled(
+                    RowKind::ComputerHeading => vec![Span::styled(
                         fit_name(&entry.worker.name, content_width),
                         secondary,
                     )],
                     RowKind::Pinned => {
                         let mut spans = vec![
                             marker(row),
-                            Span::styled(" ★ ", heading),
+                            Span::styled(if self.row_marked(row) { " + " } else { " ★ " }, heading),
                             Span::styled(padded(row), text),
                         ];
                         let detail = self.session(row).map(|session| {
@@ -970,7 +1220,16 @@ impl Picker {
                         });
                         let mut spans = vec![
                             marker(row),
-                            Span::styled(if pinned { " ★ " } else { "   " }, heading),
+                            Span::styled(
+                                if self.row_marked(row) {
+                                    " + "
+                                } else if pinned {
+                                    " ★ "
+                                } else {
+                                    "   "
+                                },
+                                heading,
+                            ),
                             Span::styled(padded(row), text),
                         ];
                         if let Some(session) = session {
@@ -986,7 +1245,7 @@ impl Picker {
                             .min(content_width.saturating_sub(name_width + 4));
                         vec![
                             marker(row),
-                            Span::raw(" "),
+                            Span::raw(if self.row_marked(row) { "+" } else { " " }),
                             Span::styled(
                                 fit_name(
                                     &session.name,
@@ -1044,8 +1303,18 @@ impl Picker {
                     RowKind::AttentionEmpty
                     | RowKind::ErrorsHeader
                     | RowKind::CoverageHeader
-                    | RowKind::NeedsInputHeader => {
-                        unreachable!("attention headings are rendered before computer lookup")
+                    | RowKind::NeedsInputHeader
+                    | RowKind::GroupsHeader
+                    | RowKind::CreateGroup
+                    | RowKind::CreateSession
+                    | RowKind::GroupHeader(_)
+                    | RowKind::Cached(_, _)
+                    | RowKind::SessionHistory(_)
+                    | RowKind::GroupSession(_)
+                    | RowKind::Reconnect { .. } => {
+                        unreachable!(
+                            "group rows and attention headings are rendered before computer lookup"
+                        )
                     }
                 };
                 ListItem::new(Line::from(spans))
@@ -1055,7 +1324,7 @@ impl Picker {
 }
 
 /// Keep the action or age visible even beside wide Unicode names.
-fn fit_name(value: &str, width: usize) -> String {
+pub(super) fn fit_name(value: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
@@ -1084,7 +1353,12 @@ fn visible_agent(session: &Session, now: i64) -> Option<AgentStatus> {
 }
 
 /// Status column: `?` waiting, `●` working, `✓` done, `✗` error.
-fn agent_marker(session: &Session, now: i64, tint: theme::Tint, inactive: bool) -> Span<'static> {
+pub(super) fn agent_marker(
+    session: &Session,
+    now: i64,
+    tint: theme::Tint,
+    inactive: bool,
+) -> Span<'static> {
     let state = visible_agent(session, now).map(|agent| agent.state);
     let style = match state {
         Some(AgentState::Waiting) => attention_style(),
@@ -1176,7 +1450,7 @@ fn age(now: i64, then: i64) -> String {
 }
 
 /// The shortest relative age, for list rows: "now", "45s", "12m", "3h", "2d".
-fn short_age(now: i64, then: i64) -> String {
+pub(super) fn short_age(now: i64, then: i64) -> String {
     let seconds = now.saturating_sub(then).max(0);
     match seconds {
         0..5 => "now".to_owned(),

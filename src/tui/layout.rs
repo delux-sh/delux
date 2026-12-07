@@ -12,6 +12,15 @@ pub(super) fn chrome(area: Rect, status_lines: usize) -> [Rect; 4] {
     .areas(area)
 }
 
+pub(super) fn expanded_terminal(area: Rect, status_lines: usize) -> [Rect; 3] {
+    Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(status_lines.min(usize::from(area.height.saturating_sub(2))) as u16),
+        Constraint::Length(u16::from(area.height > 1)),
+    ])
+    .areas(area)
+}
+
 pub(super) struct Panes {
     pub(super) list: Rect,
     pub(super) preview: Option<Rect>,
@@ -19,9 +28,9 @@ pub(super) struct Panes {
 
 pub(super) fn panes(body: Rect, rows: usize, active: bool, focused: bool) -> Panes {
     // Keep the sidebar stable through scans, filtering, and selection changes.
-    // At 80 columns it leaves 48 for the preview or terminal.
     let width = 32;
     let beside = body.width.saturating_sub(width) >= 48;
+    // Both layouts leave at least 48 columns for the preview or terminal.
     let (list_area, preview_area) = if focused && (!beside || body.height < 3) && body.height < 24 {
         (Rect::default(), Some(body))
     } else if beside {

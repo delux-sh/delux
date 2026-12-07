@@ -1,5 +1,15 @@
 # Verification record
 
+## Experimental Groups on current main
+
+Groups now starts disabled. F2 Settings stores the opt-in in the existing local group catalog, separate from workspace recording. Disabling hides group controls but keeps names, assignments and collapse state; re-enabling restores them. The integration retains 0.5.1 missing-directory confirmation, direnv command launching, companion shells, reconnect summaries and F6 fullscreen.
+
+- Formatting, Clippy with warnings denied, the debug build and 453 focused Rust tests passed serially. Coverage includes legacy defaults, durable toggles, failed saves, stale writers, hidden disabled surfaces, reconnect summaries, direnv, directory creation and fullscreen companion focus.
+- With private HOME, XDG, daemon and tmux directories, 47 Python workspace tests and 9 Bun recorder tests passed.
+- Real PTY journeys passed with private tmux sessions and loopback SSH: default-off startup, F2 enable/disable/restart, retained assignments and tmux identities, Groups and reconnect flows, F1 help, F4/F6 companion focus, continuity, recovery, history, mouse, and the local release journey.
+
+No installed binary, release, or user session was changed.
+
 ## CLI 0.5.1 missing-directory confirmation
 
 New session offers to create missing directories on the selected computer. Cancel is selected initially. Known directory failures no longer carry the warning that a session might have been created.
@@ -21,6 +31,41 @@ F4 opens a separate same-host shell bound to the exact agent-session lifetime. S
 - The initial validation run timed out during Intel macOS Homebrew dependency compilation: OpenSSL and CMake source builds exhausted the 45-minute job limit. Only the Intel package limit was raised to 90 minutes; Actionlint passed. No dependencies, audits, tests, or runtime checks were skipped.
 
 The new release-candidate UI journeys cover local companion shells, not a separate-computer SSH connection. Remote shell transport options are covered by the focused SSH-configuration tests. Shells are not persistent and are not restored by saved workspace recovery. Publication and the separate tap update remain subject to maintainer approval.
+
+## Session continuity through discovery outages
+
+Known computers and work remain available, but cached-only observations never make a computer eligible for probing or a session live. Computer history is collapsed by default and opens by click or Enter; filtering reveals matching history temporarily. Cached entries offer Details or guarded saved-work actions rather than live-session actions. Details expose identity, origin, observation age and recovery lineage; Resume separates explicit Keep/Complete/Reopen intent from process and agent status.
+
+Final focused verification passed:
+
+- Formatting, Clippy with warnings denied, and the native debug build.
+- Focused Rust picker and session-form tests covering direct creation, optional group assignment, exact cached selection identity, history visibility, cancellation, recovery safeguards, state-specific Resume actions, and mouse selection/activation. Run serially because discovery fixtures change process-wide environment variables.
+- 13 Python recovery regressions covering read-only inspection, disabled and missing stores, exact identity, no shell-command replay, partial/interrupted restart intent, preserved lineage, OMP launch arguments and shell metacharacters.
+- Real isolated local/loopback-SSH picker journeys: outage while an existing terminal stays usable; cached work, names, pins, Groups and intent after relaunch; reconnect without replacing the runtime; Complete/Reopen; scope exclusions without SSH; confirmed local-only forgetting without changing sessions or membership.
+- Real shell stop/recreation with explicit confirmation, stable saved-work identity, previous-runtime lineage, attached-shell input, retained lineage after relaunch and recording remaining disabled.
+- Unified Groups, per-computer creation, pin/restart/unpin, CLI inventory, and terminal input/focus/detach journeys. Every final fixture reported successful cleanup.
+- Ending an owned live session leaves a collapsed history row rather than a stale session in the default list. Click expands and collapses history; search exposes matches temporarily; Enter opens Details. Restart preserves the observation without expanding history. A hidden selection offers navigation rather than open/end actions.
+- Resume uses the selected entry's capabilities for both hints and actions: existing-terminal focus, fresh attachment, explicit recheck, guarded recovery review, or Details. Observation-only and empty lists do not advertise saved-record stop/forget actions. Unavailable work opens Details and returns to Resume with Esc.
+- Actual mouse input selects and then opens ordinary rows, preserves the connected client while selecting another row, and restores Browse focus without immediately reattaching. The compact scrolled view routes same-named sessions to the correct computer. Details and Resume consume clicks instead of passing them to the covered list.
+
+Retention is explicitly bounded to 1024 work records and 256 computer identities within 8 MiB. There is no automatic pruning. Details offers confirmed, per-item Forget to free work-record capacity; that action does not remove retained computer identities.
+
+Reproduce the continuity journeys after building:
+
+```sh
+python3 scripts/smoke-continuity.py "$PWD/target/debug/delux" \
+  --evidence /tmp/delux-continuity-proof --feature continuity
+python3 scripts/smoke-continuity.py "$PWD/target/debug/delux" \
+  --evidence /tmp/delux-recovery-proof --feature recovery
+python3 scripts/smoke-continuity.py "$PWD/target/debug/delux" \
+  --evidence /tmp/delux-history-proof --feature history
+python3 scripts/smoke-continuity.py "$PWD/target/debug/delux" \
+  --evidence /tmp/delux-mouse-proof --feature mouse
+```
+
+Each evidence directory must be new. Fixtures use private HOME/XDG/tmux directories and a loopback SSH listener, never user sessions. The outage stops that listener and rejects new fixture SSH clients while retaining the established client. Tailscale backend states are covered by protocol tests, not by stopping the user's daemon. Physical reboot, separate-machine recovery and a fresh real-OMP conversation recovery were not exercised here.
+
+The older raw-byte pins helper timed out on its label assertion; the captured-screen Groups journey independently passed the complete pin/restart/unpin flow. No installed binary, active configuration, Tailscale service or user session was changed.
 
 ## CLI 0.4.2 release preparation (December 4, 2026)
 
@@ -49,6 +94,31 @@ Final focused verification after code review:
 Live D3vbox verification before PR integration used a temporary real OMP 19.4.2 session: without sending a prompt, Attention and Browse showed **Idle · reporter connected**; exiting only that temporary agent changed its still-existing tmux session to unverified. The temporary session was then removed. The reviewed build was subsequently installed and visually checked in DeluxReviewDemo against the saved D3vbox connection: Coverage showed the two remaining unverified sessions and explicit unsupported-native-API guidance, without claiming all-clear.
 
 This establishes installed-OMP reporting and live coverage, not upstream native reply support. Remote forms and suggested replies still require the separate unreleased OMP APIs described below. The two remaining user agents were not restarted: omarchy-mobile had an active background recovery job and vox-webrtc an unanswered Ask. This review did not send input to either session or upgrade the shared local OMP daemon.
+
+## Cross-computer session groups
+
+Groups organize exact session names across stable computer keys. The separate catalog preserves legacy preferences, pins, and workspace records. Group deletion removes assignments without ending sessions. Unreachable computers retain unavailable assignments; a successful scan hides sessions confirmed missing until they return.
+
+Verification passed:
+
+- `cargo fmt --all -- --check`.
+- `RUSTC_WRAPPER= cargo clippy --all-targets --locked -- -D warnings`.
+- Focused `groups::tests::`, `state::tests::`, `tui::tests::`, and `session_form::tests::` filters, run serially with a private HOME, daemon directory, runtime directory, and tmux directory. The ignored subprocess entry points are exercised by their parent concurrency tests.
+- `RUSTC_WRAPPER= cargo build --locked --bin delux`.
+- The real picker with isolated local and loopback-SSH tmux servers. Needs input, pins, named groups, the Create new group action, and all computers appear in one Browse list. Bulk assignment distinguishes same-named sessions on different computers. Membership and collapse survive restart; search exposes collapsed matches without saving expansion. Collapsing a group leaves its computer rows visible. Rename preserves membership; deletion preserves original tmux identities. Session creation opens the form directly, permits cancellation without creating anything, and assigns the group chosen in the form only after successful creation. The 80-column view retains its preview.
+- Each ready computer exposes a Create session action. Clicking the remote-computer action opens the form without a group or computer chooser, creates on that computer with the default Ungrouped choice, and attaches to the new session.
+- Pin, restart, and unpin through the captured-terminal grouping journey, plus the isolated embedded-terminal journey covering input, focus, and detach.
+
+Reproduce each real Groups journey in its own fixture from the repository root:
+
+```sh
+for mode in experimental groups reconnect; do
+  python3 scripts/smoke-groups.py "$PWD/target/debug/delux" \
+    "--$mode-only" --evidence "/tmp/delux-groups-$mode-proof"
+done
+```
+
+Each evidence directory must be new. The fixture requires Python 3, tmux, and OpenSSH including `/usr/sbin/sshd`. It uses private HOME/XDG/tmux/daemon directories, an ephemeral loopback SSH listener, and generated keys. It records commands, input events, actual terminal captures, the tested binary hash, and cleanup results. It never writes group state directly or uses user tmux sessions.
 
 ## CLI 0.4.1 release preparation (December 3, 2026)
 

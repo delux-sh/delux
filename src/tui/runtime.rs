@@ -28,7 +28,7 @@ use crate::display::display;
 use crate::embedded::EmbeddedTerminal;
 use crate::exit_codes;
 use crate::options::Options;
-use crate::state::{default_state_path, load_state, update_state};
+use crate::state::{default_state_path, load_picker_state, update_state};
 use crate::tmux::{INVENTORY_SCRIPT, attach_script, parse_inventory};
 use crate::tui_backend::TuiBackend;
 use crate::workers::{Config, discover, load_config, save_host_mapping};
@@ -63,10 +63,13 @@ impl Picker {
             return self.update(Message::Attached(result.map(AttachOutcome::Exited)));
         }
         let active = self.active.take()?;
-        if self.terminal_focused {
+        if self.terminal_focused
+            && !matches!(&self.selection, Selection::Reconnect { host, .. } if host.matches(&active.worker))
+        {
             self.selection = Selection::Computer(active.worker.key.clone());
         }
         self.terminal_focused = false;
+        self.terminal_expanded = false;
         self.terminal_visible = false;
         self.terminal_error = None;
         if result == Ok(exit_codes::INTERRUPTED) {
@@ -460,6 +463,7 @@ fn execute_command(
             picker.sync_shell();
             picker.shell_focused = false;
             picker.terminal_focused = false;
+            picker.terminal_expanded = false;
             picker.terminal_visible = false;
             if let Some((_, cancel)) = picker.preview_inflight.take() {
                 cancel.cancel();
@@ -540,7 +544,11 @@ pub fn run_picker(cancel: &Cancel, opts: &Options) -> Result<i32, String> {
     let config_path = opts.config_path.clone();
     let add_config_path = config_path.clone();
     let state_path = default_state_path();
-    let state = state_path.clone().and_then(|path| load_state(&path));
+    let state = state_path.clone().and_then(|path| load_picker_state(&path));
+    let continuity_path = state_path
+        .as_ref()
+        .ok()
+        .map(|path| format!("{path}.continuity.json"));
     let services = Services {
         discover: Arc::new(move |cancel| {
             let config: Config = load_config(&discover_opts.config_path)?;
@@ -566,6 +574,14 @@ pub fn run_picker(cancel: &Cancel, opts: &Options) -> Result<i32, String> {
         now: Box::new(unix_now),
     };
     let mut picker = Picker::new(cancel.clone(), services, state);
+    picker.continuity.options = Some(opts.clone());
+    if let Some(path) = continuity_path {
+        match crate::continuity::load(&path) {
+            Ok(catalog) => picker.continuity.catalog = catalog,
+            Err(error) => picker.continuity.error = error,
+        }
+        picker.continuity.path = Some(path);
+    }
     let guard = TerminalGuard::enter().map_err(|error| error.to_string())?;
     let mut terminal = fresh_terminal().map_err(|error| error.to_string())?;
     let (sender, receiver) = mpsc::channel();
@@ -606,6 +622,9 @@ pub fn run_picker(cancel: &Cancel, opts: &Options) -> Result<i32, String> {
         terminal
             .draw(|frame| picker.render(frame))
             .map_err(|error| error.to_string())?;
+        if picker.help.is_some() {
+            terminal.hide_cursor().map_err(|error| error.to_string())?;
+        }
         let wait = Duration::from_millis(
             if picker.active.is_some() || picker.shell.is_some() || !picker.parked_shells.is_empty()
             {
