@@ -5,6 +5,15 @@ struct NearbyComputer: Identifiable, Equatable {
     let id: String
     let name: String
     let address: SSHAddress
+    /// Informational provenance only; never used to match saved SSH identities.
+    let sourceName: String?
+
+    init(id: String, name: String, address: SSHAddress, sourceName: String? = nil) {
+        self.id = id
+        self.name = name
+        self.address = address
+        self.sourceName = sourceName
+    }
 
     static func unsaved(_ candidates: [NearbyComputer], among saved: [Computer]) -> [NearbyComputer] {
         func endpoint(_ address: SSHAddress) -> SSHAddress {

@@ -1,0 +1,31 @@
+Delux for iPhone — Privacy Notice
+
+Delux connects directly to computers you choose. There is no Delux account service, advertising SDK, tracking service, or developer-operated server receiving your terminal sessions or SSH credentials.
+
+Connections and discovery
+
+When you connect, your SSH username, authentication proof and terminal input go to the selected SSH server over SSH. The server operator controls that computer and may log activity there. Password authentication sends the password inside the encrypted SSH connection; private authentication keys remain on the iPhone.
+
+Local Network permission allows Delux to discover advertised SSH services and connect to computers on your LAN. After a saved, host-key-verified computer connects, Delux may ask its Tailscale installation for online peer names and addresses over SSH. Discovered computers are suggestions, not trusted identities. Delux does not copy another computer's credentials or automatically trust a discovered host.
+
+Attachments
+
+When you choose Attach in a terminal, Delux copies the selected photo, camera capture or file into a private temporary folder on this iPhone, then uploads it over SSH to a private temporary directory on the connected computer and inserts that remote path at the cursor without pressing Return. The local copy is removed after the transfer. Delux does not delete the uploaded file from the computer; it remains subject to that computer's temporary-file cleanup and its operator. Camera access is requested only when you choose Camera; Photos and Files share only the item you pick.
+
+On-device storage
+
+Saved computer names, addresses, SSH usernames and trusted host-key fingerprints are stored in the app's sandbox. Dashboard preferences and identifiers/expiry times for snoozed Attention items are stored in app preferences. iOS may include sandbox files and preferences in device backups.
+
+SSH passwords and generated private keys are stored in this iPhone's device-only Keychain, accessible while the phone is unlocked. They do not sync through iCloud Keychain. Use Edit Computer → Delete Computer to remove a saved connection and its credentials. Uninstalling an iOS app does not necessarily delete its Keychain items, so remove saved computers first if you want to remove their credentials.
+
+Terminal output and Attention previews are processed on the device. They are not sent to a Delux-operated analytics service. Commands, sessions and reporting files created on a remote computer remain there until you or its operator remove them; deleting a saved connection does not delete remote sessions or files.
+
+System services and feedback
+
+iOS diagnostics are governed by Apple's settings and terms. TestFlight automatically collects crash logs and usage information and shares them with the app developer; TestFlight does not offer an opt-out for this collection. Feedback you choose to submit through TestFlight is also shared with the developer and may include your name or email address. We use beta diagnostics and feedback to investigate failures and improve Delux, not for advertising. Apple manages retention within TestFlight. Review screenshots and logs before sharing them; they can contain computer names, terminal content and other private information. Public GitHub issues are visible to others. Do not post SSH passwords, private keys or private terminal output in an issue.
+
+Links and contact
+
+Opening Source Code and Support visits GitHub in the system browser and is subject to GitHub's privacy practices. Project support and privacy questions can be raised at https://github.com/delux-sh/delux/issues. Security concerns can be reported privately at https://github.com/delux-sh/delux/security/advisories/new.
+
+Apple TestFlight privacy information: https://www.apple.com/legal/privacy/data/en/test-flight/

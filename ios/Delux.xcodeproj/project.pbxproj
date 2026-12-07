@@ -7,24 +7,29 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		0BCB1AEE3F9D3A70450571B3 /* THIRD-PARTY-NOTICES.txt in Resources */ = {isa = PBXBuildFile; fileRef = F28F2655F1B87E2A3B510599 /* THIRD-PARTY-NOTICES.txt */; };
+		16D396E95BC40AA372ED74B2 /* LICENSE in Resources */ = {isa = PBXBuildFile; fileRef = DD66277F99DEEF6FAAC2BD72 /* LICENSE */; };
 		1A011CCB4D51B0410C509DF5 /* SSHAuthenticationError.swift in Sources */ = {isa = PBXBuildFile; fileRef = 118A18923B295DBCF30F80A8 /* SSHAuthenticationError.swift */; };
 		1D7ED02773A39542F1299CD8 /* AttachmentPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 16C6B70C6D6CCD407A491287 /* AttachmentPicker.swift */; };
 		1EDDDB1D24C441E25913EBDE /* TerminalSessionController.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC79CDF60125466FBAF67DA7 /* TerminalSessionController.swift */; };
 		247A0FFB596A26A41E17A17D /* AttentionCardsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B080085586F90299847E9F72 /* AttentionCardsView.swift */; };
 		24CCEAEA2015DA9AB5499B69 /* ReportingSetupTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 428AF16F77BBC478A6081C7E /* ReportingSetupTests.swift */; };
 		27D72E2B2CF7645FAAA5069B /* NearbyComputers.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3FCC0C9D5DED74FE13F8C96A /* NearbyComputers.swift */; };
+		286E7C3B0E21BC86769B61D2 /* reporting_setup.py in Resources */ = {isa = PBXBuildFile; fileRef = 3DD01CB00414949ECBAE3EA2 /* reporting_setup.py */; };
 		3048ECF91CAC405A6E9921E1 /* AppModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2D98F75830D7E7529BBB68F /* AppModelTests.swift */; };
 		32C5E406F82BE24A2186ED1E /* ReportingSetupProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 766BAFD10A0BF5E7B95C2748 /* ReportingSetupProtocol.swift */; };
 		34422E23E7BD691762DB02A1 /* AttachmentProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1506A6F1D7658392BD002EF4 /* AttachmentProtocol.swift */; };
-		3B2A89A44FF392A3104379D0 /* delux-agent-status.js in Resources */ = {isa = PBXBuildFile; fileRef = 64EA136E30B834646DD24AD9 /* delux-agent-status.js */; };
 		3BF450884832CB8437EC236D /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3DDE055A8F9685A8BF1FEEEE /* AppModel.swift */; };
+		3EA2ECBD7D2154770731ED23 /* ComputerDiscoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07DCC8C8F6A6D8AB15C5D5A3 /* ComputerDiscoveryTests.swift */; };
 		3EAAC859513A6D37A74EF485 /* TmuxProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = D136AFCF738636A9642D8553 /* TmuxProtocol.swift */; };
 		3EEB36421F8861A4FDC6BA14 /* AttentionProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = C25E17F81477CEE4DA150551 /* AttentionProtocol.swift */; };
+		4124E8BC42824D422E949E40 /* PRIVACY.txt in Resources */ = {isa = PBXBuildFile; fileRef = 1F25B917BB01F0C40C61FAD8 /* PRIVACY.txt */; };
+		43F9FB3710FBFB78F14BC476 /* delux-agent-status.js in Resources */ = {isa = PBXBuildFile; fileRef = C9CE3825BC44D3CEA6F98C61 /* delux-agent-status.js */; };
+		4761BAC48969247019EDA24C /* TrustedComputerDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A7000E959E766850DFCEA55 /* TrustedComputerDiscovery.swift */; };
 		493E9A793F1732EAD25785A9 /* NIOCore in Frameworks */ = {isa = PBXBuildFile; productRef = C85F9130070FE84D7DDAD3D1 /* NIOCore */; };
 		556A6F50D44ECB83190B3803 /* AttentionCardsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF3E22A6B2012A72DD3E6099 /* AttentionCardsTests.swift */; };
 		5946318DDA6EF2EB94A62953 /* AttentionReviewSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AB8A8D46106B87ED050E3CF /* AttentionReviewSheet.swift */; };
 		5EB07227BD0B738B260F04A2 /* SSHRouteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 411BCE5CBD99635AAA67A6A8 /* SSHRouteTests.swift */; };
-		60AAEF12FC8528A48D1A232C /* reporting_setup.py in Resources */ = {isa = PBXBuildFile; fileRef = 8B3B5F87BDDEAAEE747AFA5F /* reporting_setup.py */; };
 		60FFC1C92D4C286912133B48 /* TerminalGestureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF5AA69CDE1E570A1C779992 /* TerminalGestureTests.swift */; };
 		635420C12692FF98EFC2CB14 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 03753001EC8386464D8C4564 /* Theme.swift */; };
 		63958B76C1774333EEB37025 /* CredentialStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A27298C9DDDD405B397E1573 /* CredentialStoreTests.swift */; };
@@ -33,7 +38,6 @@
 		6AD5BD9FB32E6BA129BC957C /* RemoteTerminalScrollView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 399CEF580191FD615CD4A626 /* RemoteTerminalScrollView.swift */; };
 		7302536318B840CFF19999F0 /* SSHAttachmentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C6DA19FF338E07AE1139E71 /* SSHAttachmentTests.swift */; };
 		78F9CCBC3E0CA648D2AEC12B /* TerminalHostView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6E782E45ABBB04A176AB2B4 /* TerminalHostView.swift */; };
-		7AABDC6B3EA7683E7F97AF58 /* attention.py in Resources */ = {isa = PBXBuildFile; fileRef = 52A8C80E702FBA582F325894 /* attention.py */; };
 		8165A83B3028EFE91C7A729A /* Crypto in Frameworks */ = {isa = PBXBuildFile; productRef = 706AB61E6F273C85F0987068 /* Crypto */; };
 		83AE33C5C2C4B50A9A05DF34 /* SSHTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00FF993B93F1FE5A3CEDAC3E /* SSHTransport.swift */; };
 		8647DE083EDE94D1FBC74D8C /* DeluxApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49941859E6BA9D768910109E /* DeluxApp.swift */; };
@@ -54,12 +58,15 @@
 		CAC1A99299397333034F5F94 /* CredentialStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 371A85437D30A1C6B3864205 /* CredentialStore.swift */; };
 		CAE1D158906E95E3AF50C197 /* AttentionFormTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 520F67BBA0D667A15DF8E0E9 /* AttentionFormTests.swift */; };
 		CD76ACD0F64504C2D6C96DA8 /* AttachmentFlowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E42B477898EF1A7D9A406D1 /* AttachmentFlowTests.swift */; };
+		DDD5705A1330C2304F1569C9 /* AboutView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E7D795ECCE3B636F6A05D35 /* AboutView.swift */; };
 		E4B623B4CBF5B60970BE87EF /* DashboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3487EAAEAA73E91E70593CC /* DashboardView.swift */; };
 		E570DA83FC07BA369EA95EFC /* AttachmentSelection.swift in Sources */ = {isa = PBXBuildFile; fileRef = C031BA99495E4837B0689FED /* AttachmentSelection.swift */; };
+		E7A8C6F38E971C53CBB2D3FF /* attention.py in Resources */ = {isa = PBXBuildFile; fileRef = 6FF45324856E6F46782A3E4E /* attention.py */; };
+		E8762E048E1C25FD2BA1833E /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = D62BA115A1D4292C362B4133 /* PrivacyInfo.xcprivacy */; };
 		F32141B5EB937D1DB97FA59D /* AttentionCardsModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83E350BB4E3BDE3488611F45 /* AttentionCardsModel.swift */; };
 		F6CDEF1E351A89C5731B87CD /* NIOSSH in Frameworks */ = {isa = PBXBuildFile; productRef = 1B2BDE7CF64400782E27C6DE /* NIOSSH */; };
 		F73A8A4CD17E0F4FBED3387A /* TerminalScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = E34CB2E75C4867068EC943D9 /* TerminalScreen.swift */; };
-		FCE8DB1E4040D8C309EF44C6 /* delux-agent-status.ts in Resources */ = {isa = PBXBuildFile; fileRef = D47346CABB129899B987F9E4 /* delux-agent-status.ts */; };
+		F77AEE218246AE588C37BF94 /* delux-agent-status.ts in Resources */ = {isa = PBXBuildFile; fileRef = AB8FD7C181F168FA6B0DC797 /* delux-agent-status.ts */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -75,14 +82,17 @@
 /* Begin PBXFileReference section */
 		00FF993B93F1FE5A3CEDAC3E /* SSHTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SSHTransport.swift; sourceTree = "<group>"; };
 		03753001EC8386464D8C4564 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
+		07DCC8C8F6A6D8AB15C5D5A3 /* ComputerDiscoveryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComputerDiscoveryTests.swift; sourceTree = "<group>"; };
 		118A18923B295DBCF30F80A8 /* SSHAuthenticationError.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SSHAuthenticationError.swift; sourceTree = "<group>"; };
 		1506A6F1D7658392BD002EF4 /* AttachmentProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttachmentProtocol.swift; sourceTree = "<group>"; };
 		16C6B70C6D6CCD407A491287 /* AttachmentPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttachmentPicker.swift; sourceTree = "<group>"; };
 		1C6DA19FF338E07AE1139E71 /* SSHAttachmentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SSHAttachmentTests.swift; sourceTree = "<group>"; };
 		1CC67DB1D55A892228358923 /* ConnectionFlowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionFlowTests.swift; sourceTree = "<group>"; };
+		1F25B917BB01F0C40C61FAD8 /* PRIVACY.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = PRIVACY.txt; sourceTree = "<group>"; };
 		2D29427B2D762BBE59AC2A26 /* ComputerFormView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComputerFormView.swift; sourceTree = "<group>"; };
 		371A85437D30A1C6B3864205 /* CredentialStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CredentialStore.swift; sourceTree = "<group>"; };
 		399CEF580191FD615CD4A626 /* RemoteTerminalScrollView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteTerminalScrollView.swift; sourceTree = "<group>"; };
+		3DD01CB00414949ECBAE3EA2 /* reporting_setup.py */ = {isa = PBXFileReference; lastKnownFileType = text.script.python; path = reporting_setup.py; sourceTree = "<group>"; };
 		3DDE055A8F9685A8BF1FEEEE /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
 		3FCC0C9D5DED74FE13F8C96A /* NearbyComputers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NearbyComputers.swift; sourceTree = "<group>"; };
 		411BCE5CBD99635AAA67A6A8 /* SSHRouteTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SSHRouteTests.swift; sourceTree = "<group>"; };
@@ -90,18 +100,19 @@
 		48B7FFD53F5F472420ADFE1F /* SignInView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SignInView.swift; sourceTree = "<group>"; };
 		49941859E6BA9D768910109E /* DeluxApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeluxApp.swift; sourceTree = "<group>"; };
 		4E6FAB8EBFFEE63CAECB1325 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		4E7D795ECCE3B636F6A05D35 /* AboutView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AboutView.swift; sourceTree = "<group>"; };
 		520F67BBA0D667A15DF8E0E9 /* AttentionFormTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttentionFormTests.swift; sourceTree = "<group>"; };
-		52A8C80E702FBA582F325894 /* attention.py */ = {isa = PBXFileReference; lastKnownFileType = text.script.python; path = attention.py; sourceTree = "<group>"; };
-		64EA136E30B834646DD24AD9 /* delux-agent-status.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = "delux-agent-status.js"; sourceTree = "<group>"; };
+		6A7000E959E766850DFCEA55 /* TrustedComputerDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrustedComputerDiscovery.swift; sourceTree = "<group>"; };
+		6FF45324856E6F46782A3E4E /* attention.py */ = {isa = PBXFileReference; lastKnownFileType = text.script.python; path = attention.py; sourceTree = "<group>"; };
 		766BAFD10A0BF5E7B95C2748 /* ReportingSetupProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReportingSetupProtocol.swift; sourceTree = "<group>"; };
 		777D3FCDCC8FBF92FBEE9F00 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		7E42B477898EF1A7D9A406D1 /* AttachmentFlowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttachmentFlowTests.swift; sourceTree = "<group>"; };
 		83E350BB4E3BDE3488611F45 /* AttentionCardsModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttentionCardsModel.swift; sourceTree = "<group>"; };
 		8AB8A8D46106B87ED050E3CF /* AttentionReviewSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttentionReviewSheet.swift; sourceTree = "<group>"; };
-		8B3B5F87BDDEAAEE747AFA5F /* reporting_setup.py */ = {isa = PBXFileReference; lastKnownFileType = text.script.python; path = reporting_setup.py; sourceTree = "<group>"; };
 		8EB3C098240BC0D8D1EA8251 /* DeluxTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = DeluxTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A27298C9DDDD405B397E1573 /* CredentialStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CredentialStoreTests.swift; sourceTree = "<group>"; };
 		A39E86C8985A4F0BA25BC19A /* AttachmentProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttachmentProtocolTests.swift; sourceTree = "<group>"; };
+		AB8FD7C181F168FA6B0DC797 /* delux-agent-status.ts */ = {isa = PBXFileReference; path = "delux-agent-status.ts"; sourceTree = "<group>"; };
 		ABABEEA92E7C11EEA34B3A66 /* NewSessionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewSessionView.swift; sourceTree = "<group>"; };
 		AFC09F0D04392AFBBDB5FE30 /* SSHAuthenticationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SSHAuthenticationTests.swift; sourceTree = "<group>"; };
 		B080085586F90299847E9F72 /* AttentionCardsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttentionCardsView.swift; sourceTree = "<group>"; };
@@ -109,11 +120,13 @@
 		C031BA99495E4837B0689FED /* AttachmentSelection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttachmentSelection.swift; sourceTree = "<group>"; };
 		C25E17F81477CEE4DA150551 /* AttentionProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttentionProtocol.swift; sourceTree = "<group>"; };
 		C27A10D4B5C12CF169E0E3CF /* HostKeyPromptView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostKeyPromptView.swift; sourceTree = "<group>"; };
+		C9CE3825BC44D3CEA6F98C61 /* delux-agent-status.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = "delux-agent-status.js"; sourceTree = "<group>"; };
 		D136AFCF738636A9642D8553 /* TmuxProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TmuxProtocol.swift; sourceTree = "<group>"; };
 		D16CF60A068CCF980F12AFE2 /* ReportingSetupModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReportingSetupModel.swift; sourceTree = "<group>"; };
 		D3487EAAEAA73E91E70593CC /* DashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashboardView.swift; sourceTree = "<group>"; };
-		D47346CABB129899B987F9E4 /* delux-agent-status.ts */ = {isa = PBXFileReference; path = "delux-agent-status.ts"; sourceTree = "<group>"; };
+		D62BA115A1D4292C362B4133 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		DB35C6CC329B1AF32CEA34C7 /* TmuxProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TmuxProtocolTests.swift; sourceTree = "<group>"; };
+		DD66277F99DEEF6FAAC2BD72 /* LICENSE */ = {isa = PBXFileReference; path = LICENSE; sourceTree = "<group>"; };
 		DF5AA69CDE1E570A1C779992 /* TerminalGestureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalGestureTests.swift; sourceTree = "<group>"; };
 		E2D98F75830D7E7529BBB68F /* AppModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModelTests.swift; sourceTree = "<group>"; };
 		E33EDC7A10A772EF65252DAA /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
@@ -121,6 +134,7 @@
 		EB48651D3268EA0767DDBD94 /* Delux.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Delux.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		EC79CDF60125466FBAF67DA7 /* TerminalSessionController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalSessionController.swift; sourceTree = "<group>"; };
 		EF3E22A6B2012A72DD3E6099 /* AttentionCardsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttentionCardsTests.swift; sourceTree = "<group>"; };
+		F28F2655F1B87E2A3B510599 /* THIRD-PARTY-NOTICES.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "THIRD-PARTY-NOTICES.txt"; sourceTree = "<group>"; };
 		F2FB02F98F2AD01E42CE3A2F /* AttentionFormEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttentionFormEditor.swift; sourceTree = "<group>"; };
 		FE39D1512F88521FD174708F /* TerminalLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalLayoutTests.swift; sourceTree = "<group>"; };
 		FE69AD5BFCAB611D158D4BFB /* ReportingSetupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReportingSetupView.swift; sourceTree = "<group>"; };
@@ -142,6 +156,15 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		01F127395CB4F614318F4E24 /* Legal */ = {
+			isa = PBXGroup;
+			children = (
+				1F25B917BB01F0C40C61FAD8 /* PRIVACY.txt */,
+				F28F2655F1B87E2A3B510599 /* THIRD-PARTY-NOTICES.txt */,
+			);
+			path = Legal;
+			sourceTree = "<group>";
+		};
 		263F9C48E5E73CCDF8A65F5F /* Terminal */ = {
 			isa = PBXGroup;
 			children = (
@@ -156,18 +179,21 @@
 			isa = PBXGroup;
 			children = (
 				7157685E5E81DCA9F30B5DFA /* Delux */,
-				5A2A3A37933FA674DA7DDA4B /* delux-ios-connect-attachments */,
+				68C659C887C7E68AECD8DF0E /* delux-ios-integrate */,
 				8F3E16BB7AFFC04C7535ED2E /* DeluxTests */,
 				58BE59C57123353C5865DD2E /* Products */,
 			);
 			sourceTree = "<group>";
 		};
-		4EB60E69296FDA0A14F2F791 /* pi */ = {
+		551AEEF3938D8B62EE83C7E9 /* adapters */ = {
 			isa = PBXGroup;
 			children = (
-				D47346CABB129899B987F9E4 /* delux-agent-status.ts */,
+				6FF45324856E6F46782A3E4E /* attention.py */,
+				3DD01CB00414949ECBAE3EA2 /* reporting_setup.py */,
+				D5ACD057BF42A8742A2D5B21 /* opencode */,
+				813631B1456CDA623ADD4EFE /* pi */,
 			);
-			path = pi;
+			path = adapters;
 			sourceTree = "<group>";
 		};
 		58BE59C57123353C5865DD2E /* Products */ = {
@@ -179,12 +205,13 @@
 			name = Products;
 			sourceTree = "<group>";
 		};
-		5A2A3A37933FA674DA7DDA4B /* delux-ios-connect-attachments */ = {
+		68C659C887C7E68AECD8DF0E /* delux-ios-integrate */ = {
 			isa = PBXGroup;
 			children = (
-				EB58DA0603EF8B265831EAA6 /* adapters */,
+				DD66277F99DEEF6FAAC2BD72 /* LICENSE */,
+				551AEEF3938D8B62EE83C7E9 /* adapters */,
 			);
-			name = "delux-ios-connect-attachments";
+			name = "delux-ios-integrate";
 			path = ..;
 			sourceTree = "<group>";
 		};
@@ -202,16 +229,27 @@
 				777D3FCDCC8FBF92FBEE9F00 /* Info.plist */,
 				E33EDC7A10A772EF65252DAA /* Models.swift */,
 				3FCC0C9D5DED74FE13F8C96A /* NearbyComputers.swift */,
+				D62BA115A1D4292C362B4133 /* PrivacyInfo.xcprivacy */,
 				D16CF60A068CCF980F12AFE2 /* ReportingSetupModel.swift */,
 				766BAFD10A0BF5E7B95C2748 /* ReportingSetupProtocol.swift */,
 				118A18923B295DBCF30F80A8 /* SSHAuthenticationError.swift */,
 				00FF993B93F1FE5A3CEDAC3E /* SSHTransport.swift */,
 				03753001EC8386464D8C4564 /* Theme.swift */,
 				D136AFCF738636A9642D8553 /* TmuxProtocol.swift */,
+				6A7000E959E766850DFCEA55 /* TrustedComputerDiscovery.swift */,
+				01F127395CB4F614318F4E24 /* Legal */,
 				263F9C48E5E73CCDF8A65F5F /* Terminal */,
 				EBA4AE3AFCE7F090A37831D0 /* Views */,
 			);
 			path = Delux;
+			sourceTree = "<group>";
+		};
+		813631B1456CDA623ADD4EFE /* pi */ = {
+			isa = PBXGroup;
+			children = (
+				AB8FD7C181F168FA6B0DC797 /* delux-agent-status.ts */,
+			);
+			path = pi;
 			sourceTree = "<group>";
 		};
 		8F3E16BB7AFFC04C7535ED2E /* DeluxTests */ = {
@@ -222,6 +260,7 @@
 				A39E86C8985A4F0BA25BC19A /* AttachmentProtocolTests.swift */,
 				EF3E22A6B2012A72DD3E6099 /* AttentionCardsTests.swift */,
 				520F67BBA0D667A15DF8E0E9 /* AttentionFormTests.swift */,
+				07DCC8C8F6A6D8AB15C5D5A3 /* ComputerDiscoveryTests.swift */,
 				1CC67DB1D55A892228358923 /* ConnectionFlowTests.swift */,
 				A27298C9DDDD405B397E1573 /* CredentialStoreTests.swift */,
 				428AF16F77BBC478A6081C7E /* ReportingSetupTests.swift */,
@@ -235,20 +274,18 @@
 			path = DeluxTests;
 			sourceTree = "<group>";
 		};
-		EB58DA0603EF8B265831EAA6 /* adapters */ = {
+		D5ACD057BF42A8742A2D5B21 /* opencode */ = {
 			isa = PBXGroup;
 			children = (
-				52A8C80E702FBA582F325894 /* attention.py */,
-				8B3B5F87BDDEAAEE747AFA5F /* reporting_setup.py */,
-				F0A116BE63BEFD019D6CC4CD /* opencode */,
-				4EB60E69296FDA0A14F2F791 /* pi */,
+				C9CE3825BC44D3CEA6F98C61 /* delux-agent-status.js */,
 			);
-			path = adapters;
+			path = opencode;
 			sourceTree = "<group>";
 		};
 		EBA4AE3AFCE7F090A37831D0 /* Views */ = {
 			isa = PBXGroup;
 			children = (
+				4E7D795ECCE3B636F6A05D35 /* AboutView.swift */,
 				16C6B70C6D6CCD407A491287 /* AttachmentPicker.swift */,
 				B080085586F90299847E9F72 /* AttentionCardsView.swift */,
 				F2FB02F98F2AD01E42CE3A2F /* AttentionFormEditor.swift */,
@@ -262,14 +299,6 @@
 				E34CB2E75C4867068EC943D9 /* TerminalScreen.swift */,
 			);
 			path = Views;
-			sourceTree = "<group>";
-		};
-		F0A116BE63BEFD019D6CC4CD /* opencode */ = {
-			isa = PBXGroup;
-			children = (
-				64EA136E30B834646DD24AD9 /* delux-agent-status.js */,
-			);
-			path = opencode;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -366,10 +395,14 @@
 			buildActionMask = 2147483647;
 			files = (
 				9D3B31C92D9B66C7AA08628B /* Assets.xcassets in Resources */,
-				7AABDC6B3EA7683E7F97AF58 /* attention.py in Resources */,
-				3B2A89A44FF392A3104379D0 /* delux-agent-status.js in Resources */,
-				FCE8DB1E4040D8C309EF44C6 /* delux-agent-status.ts in Resources */,
-				60AAEF12FC8528A48D1A232C /* reporting_setup.py in Resources */,
+				16D396E95BC40AA372ED74B2 /* LICENSE in Resources */,
+				4124E8BC42824D422E949E40 /* PRIVACY.txt in Resources */,
+				E8762E048E1C25FD2BA1833E /* PrivacyInfo.xcprivacy in Resources */,
+				0BCB1AEE3F9D3A70450571B3 /* THIRD-PARTY-NOTICES.txt in Resources */,
+				E7A8C6F38E971C53CBB2D3FF /* attention.py in Resources */,
+				43F9FB3710FBFB78F14BC476 /* delux-agent-status.js in Resources */,
+				F77AEE218246AE588C37BF94 /* delux-agent-status.ts in Resources */,
+				286E7C3B0E21BC86769B61D2 /* reporting_setup.py in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -385,6 +418,7 @@
 				C6C3079E66E3E2AEAEFEDC91 /* AttachmentProtocolTests.swift in Sources */,
 				556A6F50D44ECB83190B3803 /* AttentionCardsTests.swift in Sources */,
 				CAE1D158906E95E3AF50C197 /* AttentionFormTests.swift in Sources */,
+				3EA2ECBD7D2154770731ED23 /* ComputerDiscoveryTests.swift in Sources */,
 				C6199022802FDD6070EBBC5E /* ConnectionFlowTests.swift in Sources */,
 				63958B76C1774333EEB37025 /* CredentialStoreTests.swift in Sources */,
 				24CCEAEA2015DA9AB5499B69 /* ReportingSetupTests.swift in Sources */,
@@ -401,6 +435,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				DDD5705A1330C2304F1569C9 /* AboutView.swift in Sources */,
 				3BF450884832CB8437EC236D /* AppModel.swift in Sources */,
 				1D7ED02773A39542F1299CD8 /* AttachmentPicker.swift in Sources */,
 				34422E23E7BD691762DB02A1 /* AttachmentProtocol.swift in Sources */,
@@ -430,6 +465,7 @@
 				1EDDDB1D24C441E25913EBDE /* TerminalSessionController.swift in Sources */,
 				635420C12692FF98EFC2CB14 /* Theme.swift in Sources */,
 				3EAAC859513A6D37A74EF485 /* TmuxProtocol.swift in Sources */,
+				4761BAC48969247019EDA24C /* TrustedComputerDiscovery.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -470,6 +506,8 @@
 				PRODUCT_BUNDLE_IDENTIFIER = sh.delux.ios;
 				PRODUCT_NAME = Delux;
 				SDKROOT = iphoneos;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -626,6 +664,8 @@
 				PRODUCT_BUNDLE_IDENTIFIER = sh.delux.ios;
 				PRODUCT_NAME = Delux;
 				SDKROOT = iphoneos;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};

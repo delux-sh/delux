@@ -295,7 +295,7 @@ In a connected terminal, choose **Attach**, then **Photos**, **Camera**, or **Fi
 
 New connections use password authentication. **Advanced Settings** also offers a generated per-computer Ed25519 key. Copy its public key into that server account's `authorized_keys`. Existing key connections keep their keys and authentication method. After installing a missing public key, choose **Retry Saved Key**. Missing or rejected passwords offer **Sign In**; network failures do not request credentials. Credentials stay in the device-only Keychain. Verify the server fingerprint through another trusted channel before connecting. Forgetting a trusted fingerprint is an explicit action in Edit Computer.
 
-**Nearby computers** in Browse lists LAN SSH advertisements. Tap one to sign in, or use **Enter an Address Manually**. Add/Edit Computer also lets you pair an advertised LAN address with a saved computer without duplicating its credentials. Allow Local Network access when iOS asks. Discovery never grants host trust or sends credentials.
+**Nearby computers** in Browse lists LAN SSH advertisements. After a saved computer whose host key you verified connects, Delux can also run its `tailscale status --json` over SSH and list that tailnet's online Linux and macOS computers owned by the same user. Enable Tailscale on this iPhone to reach those addresses; a peer being visible from another computer does not guarantee this phone can reach it. Tap one to sign in, or use **Enter an Address Manually**; pull to refresh checks again. Add/Edit Computer also lets you pair an advertised LAN address with a saved computer without duplicating its credentials. Allow Local Network access when iOS asks. Discovery never transfers credentials, grants host trust, or trusts another computer's host key.
 
 First-time host-key verification uses the primary address. After a fingerprint is pinned, LAN gets a 750 ms head start; the primary connection starts immediately if LAN fails, or after that delay if LAN stalls. The first fully authenticated connection wins, and both routes must match the same pin before credentials are loaded. The dashboard and terminal show **LAN** when that route wins. Active terminals do not migrate mid-session, and commands are not retried across routes.
 
@@ -309,7 +309,48 @@ open Delux.xcodeproj
 
 Choose the **Delux** scheme and an iPhone simulator; **Product → Test** runs its tests. Xcode 26.4.1 is the locally tested toolchain. For a physical iPhone, select your signing team in Xcode and enable Developer Mode on the phone. SwiftTerm's pinned build-information plugin needs Xcode approval; command-line builds use `-skipPackagePluginValidation`. Simulator builds still need ad-hoc signing (`CODE_SIGN_IDENTITY=-`), not `CODE_SIGNING_ALLOWED=NO`, because Keychain requires application entitlements. `project.yml` is the project source; regenerate the project after changing it. Package versions are locked in the shared `Package.resolved`.
 
-LAN connections do not require Tailscale. Connect through the separate Tailscale iOS app when the primary address needs it. Desktop SSH aliases, ProxyJump, imported private keys, keyboard-interactive/MFA and automatic tailnet discovery are not supported. The app closes SSH connections in the background and reconnects to the saved session lifetime when reopened; remote tmux sessions keep running. There are no background notifications or universal agent-approval buttons: unsupported requests must be answered inside the actual terminal. No App Store or TestFlight release is published.
+LAN connections do not require Tailscale. Connect through the separate Tailscale iOS app when the primary address needs it. Desktop SSH aliases, ProxyJump, imported private keys and keyboard-interactive/MFA are not supported. The app closes SSH connections in the background and reconnects to the saved session lifetime when reopened; remote tmux sessions keep running. There are no background notifications or universal agent-approval buttons: unsupported requests must be answered inside the actual terminal. No App Store or TestFlight release is published. **About Delux** (the info button in Browse) shows the privacy notice, GPL license, and third-party notices.
+
+### TestFlight preparation
+
+The local packaging helper never uploads, changes your Apple account, or requests provisioning updates. It requires Python 3, Xcode, and XcodeGen. Start from reviewed source; a dirty working tree produces a preparation artifact, not a distribution-ready release.
+
+```bash
+python3 scripts/ios-testflight.py validate-source
+python3 -m unittest discover -s scripts -p 'test_ios_*.py'
+release_dir=$(mktemp -d /tmp/delux-ios-release-XXXXXX)
+python3 scripts/ios-testflight.py archive --unsigned --build-number 2 --output "$release_dir/preparation"
+```
+
+This creates a generic-iPhone **Release** archive, matching dSYM, and a source-revision/dirty-state receipt. Unsigned archives cannot be installed or exported for TestFlight. Local checks validate packaging, not Apple's acceptance or the legal accuracy of privacy/export declarations. Output directories must be new; nothing is overwritten. Every uploaded build needs an explicit, unused build number for its app version.
+
+After enrollment, configure the enrolled team and signing assets in Xcode, register `sh.delux.ios` if available, and create the App Store Connect app record. Set `DELUX_DEVELOPMENT_TEAM` in your shell to that team's ten-character ID; do not use the Personal Team ID. Then create a **new signed archive**:
+
+```bash
+python3 scripts/ios-testflight.py archive --build-number 3 --output "$release_dir/signed"
+python3 scripts/ios-testflight.py export --archive "$release_dir/signed/Delux.xcarchive" --output "$release_dir/export"
+```
+
+Export remains local. The checked-in options select **internal-only TestFlight** and preserve the supplied build number. An internal-only build cannot later be promoted to external TestFlight or the App Store; external testing needs a separately reviewed distribution configuration and a new build. After the gates below are resolved, open the signed archive in Xcode Organizer, validate it with Apple, and explicitly choose **TestFlight Internal Only** when uploading. Wait for processing and encryption-compliance clearance before assigning it to an internal tester group. Internal testers must be eligible App Store Connect users; do not grant account access merely to avoid external beta review.
+
+[TestFlight metadata](ios/TestFlight.json) contains the app-record values, beta description, testing instructions, and review notes. Supply your own monitored feedback email and review contact information; external review also needs an isolated, reachable demo SSH computer, its fingerprint, and temporary credentials submitted privately. No credentials belong in the repository.
+
+**Distribution gates, including after enrollment:**
+
+- **SDK privacy:** pinned SwiftTerm 1.20.0 compiles Kitty local-file/shared-memory transports using `stat`/`fstat` without an SDK privacy manifest. SwiftTerm 1.21.0 disables those transports by default but still compiles the APIs without a manifest; upgrading alone is not an established fix. Resolve this in the SDK before distribution. Do not invent an app-level reason or unrelated resource bundle to hide it. The app's manifest declares only its own APIs: UserDefaults (`CA92.1`) and `fstat` on staged attachments inside the app container (`C617.1`). NIOPosix and Crypto carry their own SDK manifests.
+- **License:** Delux is GPL-3.0-or-later. Review compatibility with Apple's distribution terms and corresponding-source obligations before conveying a build. Bundling licenses does not supply an exception or permission to relicense contributors' work.
+- **Encryption:** complete Apple's export-compliance determination. The pinned Swift Crypto `Crypto` product uses Apple's CryptoKit on iOS; its BoringSSL implementation is not selected for that product. Confirm the final archive and intended distribution territories rather than assuming that merely using SSH either requires documentation or qualifies for an exemption. `ITSAppUsesNonExemptEncryption` is deliberately unset until that determination.
+- **Privacy and provenance:** review the exact release source and dependencies, publish and verify a public URL for the [privacy notice](ios/Delux/Legal/PRIVACY.txt), and preserve the corresponding source for the shipped build. TestFlight automatically shares crash/usage data with Apple and the developer; the notice distinguishes that from Delux's own direct SSH connections and attachment uploads.
+
+The dashboard's **About Delux** screen exposes the privacy notice, GPL license, and complete third-party notices. To check notices against the exact resolved packages after an archive:
+
+```bash
+python3 scripts/ios-notices.py --checkouts "$release_dir/preparation/DerivedData/SourcePackages/checkouts" --check
+```
+
+Dependency updates require a new license audit and updated audited pins before regeneration; the generator rejects stale pins, modified checkouts, and missing licenses. It runs offline. SDK privacy manifests must also be inspected in the final archive; the source checker cannot establish SDK compliance.
+
+Apple references: [TestFlight overview](https://developer.apple.com/help/app-store-connect/test-a-beta-version/testflight-overview), [SDK privacy packaging](https://developer.apple.com/documentation/bundleresources/adding-a-privacy-manifest-to-your-app-or-third-party-sdk), [export compliance](https://developer.apple.com/help/app-store-connect/manage-app-information/overview-of-export-compliance), and [beta review information](https://developer.apple.com/help/app-store-connect/test-a-beta-version/provide-test-information).
 
 ## Contributing
 

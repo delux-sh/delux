@@ -17,6 +17,7 @@ private enum DashboardSheet: Identifiable {
     case review(DashboardAttentionReview)
     case hostKey(HostKeyPrompt)
     case signIn(SignInPrompt)
+    case about
 
     var id: String {
         switch self {
@@ -26,6 +27,7 @@ private enum DashboardSheet: Identifiable {
         case .review(let review): return "review.\(review.id)"
         case .hostKey(let prompt): return "hostKey.\(prompt.id)"
         case .signIn(let prompt): return "signIn.\(prompt.id)"
+        case .about: return "about"
         }
     }
 }
@@ -46,6 +48,14 @@ struct DashboardView: View {
                 .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            sheet = .about
+                        } label: {
+                            Label("About Delux", systemImage: "info.circle")
+                        }
+                        .accessibilityIdentifier("dashboard.about")
+                    }
                     ToolbarItem(placement: .primaryAction) {
                         Button {
                             sheet = .form(.new)
@@ -87,6 +97,8 @@ struct DashboardView: View {
                     sheet = .form(prompt.configurationRevision == nil ? .discovered(computer) : .edit(prompt.computer))
                     model.cancelSignIn(prompt)
                 }
+            case .about:
+                AboutView()
             }
         }
         .onChange(of: model.hostKeyPrompt?.id) { _, _ in
@@ -242,6 +254,14 @@ struct DashboardView: View {
                 Text("No new computers found nearby yet.")
                     .foregroundStyle(.secondary)
             }
+            if model.trustedDiscovery.isSearching {
+                Label("Checking Tailscale computers…", systemImage: "network")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let error = model.trustedDiscovery.error {
+                Text(error).font(.caption).foregroundStyle(.secondary)
+            }
             ForEach(model.nearbyCandidates) { candidate in
                 Button {
                     model.requestSignIn(for: candidate)
@@ -253,6 +273,11 @@ struct DashboardView: View {
                             Text("\(candidate.address.hostname):\(String(candidate.address.port))")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                            if let source = candidate.sourceName {
+                                Text("Tailscale via \(source)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         Spacer()
                         Text("Connect").font(.subheadline)
@@ -266,9 +291,9 @@ struct DashboardView: View {
             Text("Nearby computers")
         } footer: {
             if model.nearbyCandidates.isEmpty {
-                Text("On a Mac, turn on Remote Login in System Settings → General → Sharing. Use the same Wi-Fi and allow Delux's Local Network access in iPhone Settings. For VPNs or other networks, enter the address manually.")
+                Text("On a Mac, turn on Remote Login in System Settings → General → Sharing. Use the same Wi-Fi and allow Delux's Local Network access in iPhone Settings. After a saved computer running Tailscale connects, its online peers appear here too. For other networks, enter the address manually.")
             } else {
-                Text("Choose a computer to sign in. You will verify its host key fingerprint before Delux sends credentials.")
+                Text("Choose a computer to sign in. You will verify its host key fingerprint before Delux sends credentials. Tailscale addresses require Tailscale on this iPhone.")
             }
         }
     }
@@ -432,6 +457,7 @@ struct DashboardView: View {
                 group.addTask { await model.refreshAndWait(computer.id) }
             }
         }
+        model.refreshDiscovery(force: true)
         await model.attentionCards.refreshAll()
     }
 

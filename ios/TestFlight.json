@@ -1,0 +1,24 @@
+{
+  "appRecord": {
+    "name": "Delux",
+    "bundleId": "sh.delux.ios",
+    "sku": "sh.delux.ios",
+    "primaryLocale": "en-US"
+  },
+  "betaAppDescription": "Delux brings your computers' tmux sessions to your iPhone over SSH. Discover nearby SSH computers, sign in, browse sessions, and open a terminal. A connected, trusted computer running Tailscale can also supply online tailnet peers. Attention highlights reported waiting work and errors. No Delux account, subscription, or server daemon is required. You need an SSH-accessible computer with tmux 3.2 or newer; VPN-only addresses require the appropriate VPN on your iPhone. SSH passwords and generated per-computer keys are kept in the device-only Keychain, and each new server requires explicit host-key verification.",
+  "whatToTest": "Use a disposable tmux session, not production work.\n\n1. Allow Local Network access and select a discovered SSH computer, or enter its address manually. Compare the displayed host-key fingerprint with the server's fingerprint through a trusted channel before accepting it.\n2. Test password sign-in, an intentionally incorrect password, and correction through Sign In. Existing key-based connections should keep working. Keyboard-interactive and MFA are not supported.\n3. Browse sessions and open the disposable session. Try typing, terminal accessory keys, swiping through tmux history, and reconnecting after backgrounding the app. Delux must not replay unconfirmed input or create duplicate sessions automatically.\n4. In a terminal, choose Attach and send a photo, a camera capture, and a file. Confirm the quoted remote path is inserted without pressing Return, and try canceling a large upload.\n5. If a trusted computer runs Tailscale, confirm that online peers appear in Browse. A discovered peer still needs its own sign-in and host verification.\n6. If you use a supported status reporter, check Attention and Coverage. Native question/reply cards require compatible harness APIs; installing a reporter alone does not enable them.\n7. Open About Delux and check the privacy notice and licenses.\n\nInclude the app version/build, iPhone/iOS version, connection type, and reproduction steps in feedback. Remove passwords, keys, private hostnames and terminal content from screenshots or logs before sharing.",
+  "reviewNotes": "Delux is an SSH/tmux client, not a hosted account service. There is no Delux login, purchase, subscription or registration. The SSH credentials belong to a computer chosen by the tester. The computer must run SSH and tmux 3.2 or newer. The app asks for explicit server fingerprint verification before sending credentials. Use only isolated demo sessions for review; do not end or modify unrelated sessions. Leaving a terminal or backgrounding the app detaches the client without terminating the remote tmux session. External beta review needs a reachable isolated demo computer, its verification fingerprint, temporary SSH credentials, and contact details supplied privately through App Store Connect before submission.",
+  "supportURL": "https://github.com/delux-sh/delux/issues",
+  "privacyNoticeRepositoryPath": "ios/Delux/Legal/PRIVACY.txt",
+  "distribution": "Internal TestFlight first; the export options prohibit external TestFlight and App Store distribution.",
+  "accountHolderActions": [
+    "Complete Apple Developer Program enrollment and accept the current agreements.",
+    "Resolve GPL-3.0-or-later compatibility with Apple's distribution terms; bundled notices are not permission to add incompatible restrictions.",
+    "Resolve SwiftTerm's SDK privacy-manifest/file-metadata API issue before distribution; the pinned dependency is unchanged during archive preparation.",
+    "Complete the encryption export-compliance determination for the SSH client. The pinned Swift Crypto product uses Apple's CryptoKit on iOS, not its bundled BoringSSL implementation; confirm the final archive and answer Apple's questionnaire before claiming an exemption.",
+    "Confirm the bundle ID and app name are available in the enrolled team, then create the app record.",
+    "Publish and verify the privacy-notice URL from the reviewed release source before entering it in App Store Connect.",
+    "Provide a monitored feedback email and review contact details before inviting external testers.",
+    "Authorize upload of the exact reviewed signed archive; creating or exporting an archive does not publish it."
+  ]
+}

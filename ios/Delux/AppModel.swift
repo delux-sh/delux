@@ -177,6 +177,7 @@ final class AppModel {
     private(set) var signInPrompt: SignInPrompt?
     private(set) var browseRequest = UUID()
     let nearby = NearbyComputers()
+    let trustedDiscovery = TrustedComputerDiscovery()
     var endSessionPrompt: EndSessionPrompt?
     var endSessionError: String?
     private(set) var endingSession: EndSessionPrompt?
@@ -227,8 +228,21 @@ final class AppModel {
 
     var waitingCount: Int { attention.waiting.count }
 
+    /// LAN advertisements first, then tailnet peers reported by trusted saved computers.
     var nearbyCandidates: [NearbyComputer] {
-        NearbyComputer.unsaved(nearby.computers, among: computers)
+        var endpoints = Set<SSHAddress>()
+        let candidates = (nearby.computers + trustedDiscovery.computers).filter {
+            endpoints.insert(SSHAddress(hostname: $0.address.hostname.lowercased(), port: $0.address.port)).inserted
+        }
+        return NearbyComputer.unsaved(candidates, among: computers)
+    }
+
+    /// Tailnet peers come only from saved computers whose pinned host key was just verified.
+    func refreshDiscovery(force: Bool = false) {
+        guard isForeground, isOnline else { return }
+        trustedDiscovery.refresh(computers.filter {
+            $0.hostKeyFingerprint != nil && state($0.id).phase == .loaded
+        }, force: force)
     }
 
     private func updateAttention() {
@@ -296,6 +310,7 @@ final class AppModel {
         if signInPrompt?.computer.id == id { signInPrompt = nil }
         invalidate(id)
         states[id] = nil
+        refreshDiscovery()
         do {
             try CredentialStore.delete(for: id)
         } catch {
@@ -465,6 +480,7 @@ final class AppModel {
         }
         if !keepTransport { dropTransport(id) }
         states[id] = result
+        refreshDiscovery()
         if promptForHostKey, hostKeyPrompt == nil, computer.hostKeyFingerprint == nil,
            case .hostKeyUnknown(let fingerprint) = result.phase {
             hostKeyPrompt = HostKeyPrompt(computer: computer, fingerprint: fingerprint)
@@ -619,6 +635,7 @@ final class AppModel {
         case .background:
             isForeground = false
             nearby.stop()
+            trustedDiscovery.stop()
             attentionCards.setActive(false)
             reportingSetup.stop(reason: "The app went into the background.")
             interruptEndingSession(reason: "The app went into the background before confirmation arrived.")
@@ -642,6 +659,7 @@ final class AppModel {
             reportingSetup.stop(reason: "The network disconnected.")
             interruptEndingSession(reason: "The network disconnected before confirmation arrived.")
             cancelRefreshes()
+            trustedDiscovery.stop()
         }
     }
 

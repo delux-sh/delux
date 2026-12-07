@@ -2,10 +2,10 @@ name: iOS
 
 on:
   pull_request:
-    paths: ['ios/**', 'adapters/attention.py', 'adapters/reporting_setup.py', 'adapters/pi/delux-agent-status.ts', '.github/workflows/ios.yml']
+    paths: ['ios/**', 'adapters/attention.py', 'adapters/reporting_setup.py', 'adapters/pi/delux-agent-status.ts', 'adapters/opencode/delux-agent-status.js', 'LICENSE', 'scripts/ios-testflight.py', 'scripts/test_ios_testflight.py', 'scripts/ios-notices.py', 'scripts/test_ios_notices.py', '.github/workflows/ios.yml']
   push:
     branches: [main]
-    paths: ['ios/**', 'adapters/attention.py', 'adapters/reporting_setup.py', 'adapters/pi/delux-agent-status.ts', '.github/workflows/ios.yml']
+    paths: ['ios/**', 'adapters/attention.py', 'adapters/reporting_setup.py', 'adapters/pi/delux-agent-status.ts', 'adapters/opencode/delux-agent-status.js', 'LICENSE', 'scripts/ios-testflight.py', 'scripts/test_ios_testflight.py', 'scripts/ios-notices.py', 'scripts/test_ios_notices.py', '.github/workflows/ios.yml']
 
 permissions:
   contents: read
@@ -19,6 +19,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check iOS source packaging
+        run: |
+          python3 scripts/ios-testflight.py validate-source
+          python3 -m unittest discover -s scripts -p test_ios_testflight.py
+          python3 -m unittest discover -s scripts -p test_ios_notices.py
       - name: Generate Xcode project
         run: |
           brew install xcodegen
@@ -38,5 +43,8 @@ jobs:
         run: |
           xcodebuild test -project ios/Delux.xcodeproj -scheme Delux \
             -destination "platform=iOS Simulator,id=$IOS_DEVICE" \
-            -disableAutomaticPackageResolution -skipPackagePluginValidation \
+            -derivedDataPath "$RUNNER_TEMP/DeluxDerivedData" \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile -skipPackagePluginValidation \
             CODE_SIGN_IDENTITY=-
+      - name: Check bundled dependency notices
+        run: python3 scripts/ios-notices.py --checkouts "$RUNNER_TEMP/DeluxDerivedData/SourcePackages/checkouts" --check

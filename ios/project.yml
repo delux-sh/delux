@@ -35,6 +35,8 @@ targets:
     platform: iOS
     sources:
       - path: Delux
+      - path: ../LICENSE
+        buildPhase: resources
       - path: ../adapters/reporting_setup.py
         buildPhase: resources
       - path: ../adapters/attention.py
@@ -58,6 +60,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: sh.delux.ios
         PRODUCT_NAME: Delux
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
         GENERATE_INFOPLIST_FILE: YES
