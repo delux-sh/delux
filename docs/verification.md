@@ -1,5 +1,17 @@
 # Verification record
 
+## CLI 0.6.1 release
+
+Shift-R renames the exact listed tmux session and moves its pin and group membership. Selection is a full-width bar without a caret gutter, giving side-by-side sidebar names two more columns.
+
+- Rename passed independent real-terminal [verification of PR #47](https://github.com/delux-sh/delux/pull/47#issuecomment-7485608379): hostile names stayed literal, refusals left tmux unchanged, session and pane identities survived, and pins and groups saved by another picker moved. The rebased head was [confirmed identical](https://github.com/delux-sh/delux/pull/47#issuecomment-7490396123).
+- The caret removal passed [independent verification of PR #48](https://github.com/delux-sh/delux/pull/48#issuecomment-7492267115) in three tints at 120x40 and 80x24, including inactive selection, marker colours and mouse selection. Shared PTY smokes now detect selection from styling and wait for Escape to take effect; recovery passed 6 of 6 under CPU load.
+- The [notes review](https://github.com/delux-sh/delux/pull/49#issuecomment-7492701198) passed at `48f2316e0b98403e07520df9d32c2f4f8eeb534b`, including a v0.6.0 binary reading state written after a pinned, grouped rename.
+- Nonpublishing [Release run 47894538605](https://github.com/delux-sh/delux/actions/runs/47894538605), at `48f2316e0b98403e07520df9d32c2f4f8eeb534b`, passed macOS/Linux CI, the minimum Rust check, archive generation, and all four native package gates. Publication was skipped. A macOS job that GitHub never assigned a runner was rerun.
+- All four downloaded archives passed SHA-256 verification and included the binary, README, and project, dependency, Rust, and musl license notices. The packaged Apple Silicon binary reported `delux 0.6.1 (48f2316e0)` and passed the release smoke and the local and loopback-SSH rename journey. Later commits change only release-note wording and this record.
+
+No installed binary or user session was changed during 0.6.1 verification.
+
 ## CLI 0.6.0 release
 
 Groups ships as a default-off experiment alongside remembered work, F1 help, F6 fullscreen, direnv command launching and the discovery changes listed in the release notes. No iOS binary is published.
