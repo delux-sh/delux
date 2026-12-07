@@ -2,7 +2,7 @@
 """Exercise session groups through a real picker and two isolated tmux servers.
 
 One computer is local and one uses a private loopback OpenSSH server. Application
-state is only read by this driver; all grouping changes use actual picker keys.
+state is only read by this driver; all grouping and renaming use actual picker keys.
 """
 
 import argparse
@@ -922,6 +922,113 @@ class Journey:
         self.record("reconnect-journey-passed", group=group, identities=before_work)
         self.quit()
 
+    def lifetimes(self):
+        """Every session and pane by tmux identity, without names."""
+        return [sorted(self.control(server, "list-panes", "-a", "-F",
+                                    "#{session_id}:#{session_created}:#{pane_id}:#{pane_pid}:"
+                                    "#{pane_dead}").stdout.splitlines())
+                for server in self.sockets]
+
+    def session_names(self, index):
+        # -u: the fixture's C locale would otherwise replace non-ASCII names.
+        return dict(line.split(" ", 1) for line in self.run(
+            self.tmux, "-u", "-N", "-S", self.sockets[index], "list-sessions", "-F",
+            "#{session_id} #{session_name}").stdout.splitlines())
+
+    def rename_selected(self, old, new):
+        self.keys("R")
+        self.wait(f"rename field for {old}", lambda:
+                  f"Rename {old} on" in self.screen() and "enter rename" in self.screen())
+        self.keys("C-u")
+        self.text(new)
+        self.keys("Enter")
+
+    def selected_row(self, name):
+        return any("❯" in row and name in row for _, row in self.sidebar_rows())
+
+    def exercise_rename(self):
+        self.set_groups_enabled(True)
+        group_name = "Rename lab"
+        self.select_remote_session("gamma")
+        self.keys("f", "Space")
+        self.select_session("beta")
+        self.keys("f", "Space", "m")
+        self.wait("both renamed targets selected for grouping", lambda:
+                  "Groups · 2 selected" in self.screen())
+        self.keys("n")
+        self.wait("rename group name input", lambda: "Create group" in self.screen())
+        self.text(group_name)
+        self.keys("Enter")
+        targets = (("local", "beta"), ("group-fixture", "gamma"))
+        self.wait("pins and group saved through the picker", lambda:
+                  any(group["name"] == group_name for group in self.catalog().get("groups", []))
+                  and all({"computer": computer, "session": name} in self.saved_pins()
+                          and self.assigned(computer, name) == self.group_id(group_name)
+                          for computer, name in targets))
+        group = self.group_id(group_name)
+        lifetimes = self.lifetimes()
+        names = [self.session_names(0), self.session_names(1)]
+        self.snapshot("rename-before")
+
+        # Local, Groups enabled, with tmux format, quote, separator and Unicode text.
+        local = "beta #{pid}; it's \"ok\" 雪"
+        self.select_session("beta")
+        self.rename_selected("beta", local)
+        self.wait("local session renamed in place", lambda:
+                  self.session_names(0) == {**names[0], next(
+                      key for key, value in names[0].items() if value == "beta"): local})
+        self.wait("local pin and group follow the new name and the selection", lambda:
+                  {"computer": "local", "session": local} in self.saved_pins()
+                  and {"computer": "local", "session": "beta"} not in self.saved_pins()
+                  and self.assigned("local", local) == group
+                  and self.assigned("local", "beta") is None
+                  and "Renamed beta to" in self.screen() and self.selected_row("beta #{"))
+        require(self.lifetimes() == lifetimes, "local rename changed a tmux identity")
+        self.snapshot("rename-local")
+
+        # A duplicate is refused in the field and changes nothing.
+        self.select_remote_session("alpha")
+        self.rename_selected("alpha", "gamma")
+        self.wait("duplicate refused inline", lambda: "already exists" in self.screen())
+        require(self.session_names(1) == names[1], "duplicate rename changed remote names")
+        self.snapshot("rename-duplicate")
+        self.keys("Escape")
+        self.wait("rename field cancelled", lambda: "Rename alpha on" not in self.screen())
+
+        # Remote over loopback SSH, Groups disabled: the sidecar still follows.
+        self.set_groups_enabled(False)
+        remote = "gamma renamed"
+        self.select_remote_session("gamma")
+        self.rename_selected("gamma", remote)
+        self.wait("remote session renamed in place", lambda:
+                  sorted(self.session_names(1).values()) == ["alpha", remote])
+        self.wait("remote pin and disabled group membership follow", lambda:
+                  {"computer": "group-fixture", "session": remote} in self.saved_pins()
+                  and {"computer": "group-fixture", "session": "gamma"} not in self.saved_pins()
+                  and self.assigned("group-fixture", remote) == group
+                  and self.assigned("group-fixture", "gamma") is None
+                  and self.catalog().get("enabled") is False
+                  and self.selected_row(remote))
+        require(self.lifetimes() == lifetimes, "remote rename changed a tmux identity")
+        self.wait("continuity keeps the runtime and observes the new name", lambda:
+                  sorted(work["name"] for work in self.remote_work()) == ["alpha", remote])
+        self.snapshot("rename-remote")
+        self.original = self.identities()
+        self.quit()
+        self.launch()
+        self.wait("renamed pins restored after restart without stale history", lambda:
+                  "Pinned sessions" in self.sidebar()
+                  and sum("★" in row for row in self.sidebar()) == 4
+                  and any(remote in row for row in self.sidebar())
+                  and any("beta #{pid}; it's" in row for row in self.sidebar())
+                  and not any("Session history" in row for row in self.sidebar()))
+        require(self.lifetimes() == lifetimes, "restart changed a tmux identity")
+        shutil.copyfile(self.state_path, self.evidence / "rename-pins.json")
+        shutil.copyfile(self.group_path, self.evidence / "rename-groups.json")
+        self.snapshot("rename-restart")
+        self.record("rename-journey-passed", group=group, lifetimes=lifetimes)
+        self.quit()
+
     def quit(self):
         self.keys("q")
         self.wait("clean picker exit", lambda: self.control(
@@ -961,6 +1068,8 @@ def main():
                       help="run the original group creation, editing, and embedded-session journey")
     mode.add_argument("--experimental-only", action="store_true",
                       help="verify default-off, F2 opt-in, disable, restart, and restoration")
+    mode.add_argument("--rename-only", action="store_true",
+                      help="rename local and loopback SSH sessions with Shift-R; pins and groups follow")
     args = parser.parse_args()
     binary = args.binary.resolve()
     evidence = args.evidence.resolve()
@@ -982,6 +1091,8 @@ def main():
             journey.exercise_experimental()
         elif args.groups_only:
             journey.exercise_groups()
+        elif args.rename_only:
+            journey.exercise_rename()
         else:
             journey.exercise_reconnect()
         summary["passed"] = True

@@ -235,6 +235,7 @@ fn help_opens_above_dialogs_without_accepting_or_cancelling_them() {
         ),
         (&[KeyCode::Char('d')], "Diagnostics"),
         (&[KeyCode::Char('x')], "End session confirmation"),
+        (&[KeyCode::Char('R')], "Rename session"),
         (&[KeyCode::Char('m')], "Groups"),
         (&[KeyCode::Char('m'), KeyCode::Char('n')], "Group name"),
         (&[KeyCode::F(2)], "Settings"),

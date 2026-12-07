@@ -9,7 +9,7 @@ use ratatui::crossterm::event::{KeyEvent, MouseEvent};
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 
-use crate::app::{AttachOutcome, Choice, CreateError, Inventory, Status};
+use crate::app::{AttachOutcome, Choice, CreateError, Inventory, RenameError, Status};
 use crate::cancel::Cancel;
 use crate::display::display;
 use crate::embedded::EmbeddedTerminal;
@@ -29,6 +29,7 @@ mod groups;
 mod help;
 mod input;
 mod layout;
+mod rename;
 mod reporting_setup;
 mod runtime;
 mod shell;
@@ -372,6 +373,11 @@ enum Message {
         session: Session,
         result: Result<(), (Status, String)>,
     },
+    Renamed {
+        worker: Worker,
+        session: Session,
+        result: Result<(Session, Vec<Session>), RenameError>,
+    },
     Attached(Result<AttachOutcome, String>),
     Checked(Inventory),
     Spinner,
@@ -443,6 +449,12 @@ enum Command {
         session: Session,
         cancel: Cancel,
     },
+    Rename {
+        worker: Worker,
+        session: Session,
+        name: String,
+        cancel: Cancel,
+    },
     Launch(Choice),
 }
 
@@ -492,6 +504,8 @@ struct Picker {
     launcher_lookup_pending: Option<Cancel>,
     ending: Option<EndConfirmation>,
     ending_pending: Option<Cancel>,
+    renaming: Option<rename::RenameDialog>,
+    renaming_pending: Option<Cancel>,
     add_input: Option<String>,
     select_added: Option<String>,
     rows: Vec<Row>,
@@ -589,6 +603,8 @@ impl Picker {
             launcher_lookup_pending: None,
             ending: None,
             ending_pending: None,
+            renaming: None,
+            renaming_pending: None,
             add_input: None,
             select_added: None,
             rows: Vec::new(),
@@ -1246,6 +1262,11 @@ impl Picker {
                 // Its results must not put the ended session back in the list.
                 return Some(self.rescan(false));
             }
+            Message::Renamed {
+                worker,
+                session,
+                result,
+            } => return self.renamed(worker, session, result),
             Message::Attached(result) => {
                 self.active = None;
                 self.sync_shell();
