@@ -16,10 +16,25 @@ use crate::workers::{validate_destination, with_user};
 
 impl Picker {
     pub(super) fn key(&mut self, key: KeyEvent) -> Option<Command> {
+        if let Some(help) = &mut self.help {
+            if help.key(key) {
+                self.help = None;
+            }
+            return None;
+        }
+        if key.code == KeyCode::F(1) && key.modifiers.is_empty() {
+            if key.kind == KeyEventKind::Press {
+                self.help = Some(super::help::Help::new(self));
+            }
+            return None;
+        }
         if key.kind == KeyEventKind::Release {
             return None;
         }
         self.show_scroll_hint = false;
+        if self.continuity.panel.is_some() {
+            return self.continuity_key(key);
+        }
         if self.workspace_ui.panel.is_some() {
             return self.workspace_key(key);
         }
@@ -32,13 +47,40 @@ impl Picker {
         if self.creation.is_some() {
             return self.creation_key(key);
         }
-        if key.code == KeyCode::F(4)
+        if self.group_dialog.is_some() {
+            return self.group_key(key);
+        }
+        if matches!(key.code, KeyCode::F(4) | KeyCode::F(6))
             && key.modifiers.is_empty()
             && self.input.is_none()
             && self.add_input.is_none()
             && !self.filtering
         {
-            self.open_shell();
+            if key.kind == KeyEventKind::Repeat {
+                return None;
+            }
+            if key.code == KeyCode::F(4) {
+                self.open_shell();
+            } else if self.terminal_expanded {
+                self.terminal_expanded = false;
+                self.terminal_focused = self.expanded_focus.0;
+                self.shell_focused = if self.terminal_focused {
+                    self.shell_focused
+                } else {
+                    self.expanded_focus.1
+                } && self.has_session_shell();
+            } else if self.shows_terminal()
+                && self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.session.is_some())
+            {
+                self.expanded_focus = (self.terminal_focused, self.shell_focused);
+                self.terminal_expanded = true;
+                self.terminal_focused = true;
+            } else {
+                self.notice = "Focus a connected terminal before using F6.".into();
+            }
             return None;
         }
         if key.code == KeyCode::BackTab
@@ -49,6 +91,7 @@ impl Picker {
                 self.notice.clear();
             }
             self.terminal_focused = false;
+            self.terminal_expanded = false;
             return None;
         }
         if self.terminal_focused {
@@ -146,8 +189,13 @@ impl Picker {
             return None;
         }
         match key.code {
+            KeyCode::Char('?') if key.kind == KeyEventKind::Press => {
+                self.help = Some(super::help::Help::new(self));
+            }
             KeyCode::F(2) => self.open_workspace_settings(),
-            KeyCode::Char('w') if self.state.remember_workspaces => self.open_workspaces(),
+            KeyCode::Char('w') => self.open_resume(),
+            KeyCode::Char('i') => self.open_details(),
+            KeyCode::Char('d') => self.open_diagnostics(),
             KeyCode::Char(ch @ '1'..='9') if key.modifiers.is_empty() => {
                 if let Some(index) = self
                     .rows
@@ -163,13 +211,19 @@ impl Picker {
             KeyCode::Down | KeyCode::Char('j') => self.move_cursor(1),
             KeyCode::PageUp => self.move_cursor(-self.page()),
             KeyCode::PageDown => self.move_cursor(self.page()),
-            KeyCode::Home | KeyCode::Char('g') => self.move_cursor(-(self.rows.len() as isize)),
-            KeyCode::End | KeyCode::Char('G') => self.move_cursor(self.rows.len() as isize),
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.cursor = self.rows.iter().copied().position(Self::selectable);
+                self.remember();
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                self.cursor = self.rows.iter().copied().rposition(Self::selectable);
+                self.remember();
+            }
             KeyCode::Tab => {
-                if self
-                    .current_row()
-                    .is_some_and(|row| self.session(row).is_some())
-                {
+                if self.current_row().is_some_and(|row| {
+                    self.session(row).is_some()
+                        || matches!(row.kind, RowKind::CreateSession | RowKind::Reconnect { .. })
+                }) {
                     return self.activate();
                 } else if self.active.is_some() {
                     self.shell_focused = false;
@@ -177,6 +231,8 @@ impl Picker {
                 }
             }
             KeyCode::Char('v') => self.switch_view(),
+            KeyCode::Char(' ') => self.toggle_mark(),
+            KeyCode::Char('m') => self.open_group_management(),
             KeyCode::Char('s') if self.view == View::Attention => {
                 return Some(self.start_reporting_setup());
             }
@@ -193,6 +249,9 @@ impl Picker {
                 if !self.filter.is_empty() {
                     self.filter.clear();
                     self.rebuild();
+                } else if !self.marked.is_empty() {
+                    self.marked.clear();
+                    self.notice = "Selection cleared.".into();
                 }
             }
             KeyCode::Char('f') => self.toggle_pin(),
@@ -247,7 +306,37 @@ impl Picker {
             self.notice = "Select a computer before creating a session.".into();
             return None;
         };
-        let entry = &self.entries[row.entry];
+        if let RowKind::GroupHeader(group) = row.kind {
+            self.group_dialog = Some(super::groups::Dialog::Computer {
+                worker: self.entries.first().map(|entry| entry.worker.key.clone()),
+                group: Some(group),
+                directory: String::new(),
+            });
+            self.notice.clear();
+            return None;
+        }
+        let directory = self
+            .session(row)
+            .map_or("", |session| session.path.as_str())
+            .to_owned();
+        let entry = self.row_entry(row)?;
+        let worker = entry.worker.clone();
+        self.creation_group = None;
+        self.create_on(worker, directory, None)
+    }
+
+    pub(super) fn create_on(
+        &mut self,
+        worker: crate::workers::Worker,
+        directory: String,
+        group: Option<super::GroupId>,
+    ) -> Option<Command> {
+        let Some(entry) = self.entries.iter().find(|entry| {
+            entry.worker.key == worker.key && entry.worker.destination == worker.destination
+        }) else {
+            self.notice = "Computer changed. Select it again before creating a session.".into();
+            return None;
+        };
         if entry.status() != Status::Ready {
             self.notice = if entry.worker.destination.is_some() {
                 "Connect to this computer with Enter before creating a session.".into()
@@ -256,18 +345,18 @@ impl Picker {
             };
             return None;
         }
-        let directory = self
-            .session(row)
-            .map_or("", |session| session.path.as_str());
-        let directory = directory.to_owned();
         let worker = entry.worker.clone();
         self.stop_directory_completion();
         self.stop_launcher_lookup();
-        self.creation = Some(SessionForm::new(
+        let mut form = SessionForm::new(
             worker,
             directory,
             self.state.launcher.clone().unwrap_or_default(),
-        ));
+        );
+        if self.state.groups.enabled {
+            form = form.with_groups(self.state.groups.groups.clone(), group);
+        }
+        self.creation = Some(form);
         self.terminal_focused = false;
         self.notice.clear();
         self.launcher_lookup_tick()
@@ -283,6 +372,7 @@ impl Picker {
                 self.stop_directory_completion();
                 self.stop_launcher_lookup();
                 self.creation = None;
+                self.creation_group = None;
                 if let Some(cancel) = &self.creation_pending {
                     cancel.cancel();
                     self.notice =
@@ -310,6 +400,8 @@ impl Picker {
                     return None;
                 }
                 let worker = form.worker.clone();
+                self.creation_group = self.state.groups.enabled.then(|| form.selected_group());
+                self.continuity.submitted = Some(form.submitted_origin((self.services.now)()));
                 self.stop_launcher_lookup();
                 let cancel = self.cancel.child();
                 self.creation_pending = Some(cancel.clone());
@@ -457,7 +549,14 @@ impl Picker {
     }
 
     pub(super) fn mouse(&mut self, event: MouseEvent) -> Option<Command> {
+        if let Some(help) = &mut self.help {
+            help.mouse(event.kind);
+            return None;
+        }
         self.show_scroll_hint = false;
+        if self.group_dialog.is_some() || self.continuity.panel.is_some() {
+            return None;
+        }
         if self.workspace_ui.panel.is_some() {
             self.workspace_mouse(event);
             return None;
@@ -535,7 +634,28 @@ impl Picker {
                 return self.activate();
             }
             if self.list_area.contains(position) {
+                let browse_focused = !self.terminal_focused;
                 self.terminal_focused = false;
+                let index = self.list_state.offset() + usize::from(event.row - self.list_area.y);
+                if let Some(row) = self
+                    .rows
+                    .get(index)
+                    .copied()
+                    .filter(|row| Self::selectable(*row))
+                {
+                    let activate = matches!(
+                        row.kind,
+                        RowKind::CreateGroup
+                            | RowKind::CreateSession
+                            | RowKind::SessionHistory(_)
+                            | RowKind::GroupHeader(_)
+                    ) || (browse_focused && self.cursor == Some(index));
+                    self.cursor = Some(index);
+                    self.remember();
+                    if activate {
+                        return self.activate();
+                    }
+                }
             }
         }
         if let Some(event) = self.terminal_mouse_event(event) {
@@ -590,6 +710,7 @@ impl Picker {
             || self.ending.is_some()
             || self.add_input.is_some()
             || self.filtering
+            || self.group_dialog.is_some()
         {
             return None;
         }
@@ -612,6 +733,13 @@ impl Picker {
     }
 
     pub(super) fn paste(&mut self, text: &str) -> Option<Command> {
+        if self.help.is_some() {
+            return None;
+        }
+        if self.group_dialog.is_some() {
+            self.group_paste(text);
+            return None;
+        }
         if self.workspace_ui.panel.is_some() {
             self.workspace_paste(text);
             return None;
@@ -709,6 +837,21 @@ impl Picker {
     }
 
     fn input_key(&mut self, key: KeyEvent) -> Option<Command> {
+        if key.code == KeyCode::Enter
+            && let Some(input) = self.input.as_ref().filter(|input| input.connect)
+        {
+            let Some(entry) = self.entries.iter().find(|entry| {
+                entry.worker.key == input.key
+                    && entry.worker.destination.as_deref() == Some(input.destination.as_str())
+            }) else {
+                self.notice = "Computer configuration changed; cancel and try again.".into();
+                return None;
+            };
+            if let Err(error) = self.validate_current_scope(&entry.worker) {
+                self.notice = error;
+                return None;
+            }
+        }
         let input = self.input.as_mut()?;
         match key.code {
             KeyCode::Esc => {
@@ -769,12 +912,19 @@ impl Picker {
                 let input = self.input.take()?;
                 if let Some(index) = entry_index {
                     let entry = &mut self.entries[index];
+                    let accepted = self
+                        .continuity
+                        .probe_targets
+                        .iter_mut()
+                        .find(|host| host.matches(&entry.worker))
+                        .expect("validated sign-in target");
                     entry.worker.destination = Some(destination);
                     if let Some(inventory) = &mut entry.inventory {
                         inventory.worker = entry.worker.clone();
                         inventory.sessions.clear();
                     }
                     let worker = entry.worker.clone();
+                    *accepted = crate::state::WorkspaceHost::from_worker(&worker);
                     self.previews.retain(|(key, _), _| *key != worker.key);
                     self.notice = format!(
                         "Signing in as {}. Verify any host fingerprint through a trusted channel.",
@@ -810,7 +960,12 @@ impl Picker {
         let row = self.current_row()?;
         if !matches!(
             row.kind,
-            RowKind::Computer | RowKind::Session | RowKind::Pinned | RowKind::AttentionSession
+            RowKind::Computer
+                | RowKind::Reconnect { .. }
+                | RowKind::Session
+                | RowKind::GroupSession(_)
+                | RowKind::Pinned
+                | RowKind::AttentionSession
         ) {
             return None;
         }

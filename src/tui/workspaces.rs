@@ -6,7 +6,7 @@ use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Paragraph, Wrap};
 
 use super::{Command, Picker};
 use crate::app::{Inventory, Status};
@@ -57,11 +57,37 @@ pub(super) struct WorkspaceUi {
     pending: Option<Cancel>,
     attempts: HashMap<HostKey, Instant>,
     observations: HashMap<HostKey, Observation>,
-    list: ListState,
     selected: Option<(HostKey, String)>,
-    area: Rect,
-    message: String,
+    pub(super) message: String,
     opening: bool,
+    scroll: u16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Decision {
+    Running,
+    Review,
+    Blocked(&'static str),
+}
+
+impl WorkspaceUi {
+    pub(super) fn progress(&self) -> Option<&'static str> {
+        if self.opening {
+            Some("Workspace request in progress. Checking the exact session before attaching.")
+        } else if self.pending.is_some() {
+            Some("Workspace request in progress. Press Enter again after completion.")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn select_saved(&mut self, saved: &SavedWorkspace) {
+        self.selected = Some((
+            (saved.host.key.clone(), saved.host.destination.clone()),
+            saved.record.id.clone(),
+        ));
+        self.scroll = 0;
+    }
 }
 
 impl Drop for WorkspaceUi {
@@ -88,7 +114,7 @@ impl Picker {
     pub(super) fn open_workspace_settings(&mut self) {
         let computer = self
             .current_row()
-            .and_then(|row| self.entries.get(row.entry))
+            .and_then(|row| self.row_entry(row))
             .or_else(|| self.entries.first())
             .map(|entry| key(&entry.worker));
         self.workspace_ui.panel = Some(Panel::Settings {
@@ -106,12 +132,13 @@ impl Picker {
     }
 
     pub(super) fn open_workspaces(&mut self) {
-        if !self.state.remember_workspaces {
-            return;
-        }
-        self.workspace_ui.panel = Some(Panel::Workspaces);
-        self.terminal_focused = false;
-        self.select_workspace(0);
+        self.open_resume();
+    }
+
+    pub(super) fn refresh_workspace_observations(&mut self) {
+        self.workspace_ui.attempts.clear();
+        self.workspace_ui.observations.clear();
+        self.workspace_ui.message.clear();
     }
 
     /// Recovery settings must really be durable before enabling remote recording.
@@ -124,7 +151,8 @@ impl Picker {
         match (self.services.update_state)(change) {
             Ok(state) => {
                 self.state = state;
-                self.state_error.clear();
+                self.state_error = self.state.storage_errors.join("\n");
+                self.rebuild();
                 true
             }
             Err(error) => {
@@ -139,13 +167,33 @@ impl Picker {
     }
 
     fn workspace_command(&mut self, worker: Worker, action: Action) -> Option<Command> {
-        if self.workspace_ui.pending.is_some() || self.workspace_ui.opening {
-            self.workspace_ui.message =
-                "Waiting for the previous workspace request; no second request sent.".into();
+        if self.workspace_ui.progress().is_some() {
             return None;
         }
-        if !matches!(action, Action::Disable) && !self.state.remember_workspaces {
+        if let Err(error) = self.validate_current_scope(&worker) {
+            self.workspace_ui.message = error;
             return None;
+        }
+        if matches!(action, Action::Scan | Action::InstallOmp { .. })
+            && !self.state.remember_workspaces
+        {
+            return None;
+        }
+        if let Action::Restart(record) | Action::Stop(record) = &action {
+            let saved = self
+                .state
+                .workspaces
+                .iter()
+                .find(|saved| saved.host.matches(&worker) && saved.record == *record);
+            let required = if matches!(action, Action::Restart(_)) {
+                Decision::Review
+            } else {
+                Decision::Running
+            };
+            if saved.is_none_or(|saved| self.workspace_decision(saved) != required) {
+                self.workspace_ui.message = "Recovery evidence changed or expired. Reconnect and refresh; no operation sent.".into();
+                return None;
+            }
         }
         if matches!(action, Action::Scan | Action::InstallOmp { .. }) {
             let host = WorkspaceHost::from_worker(&worker);
@@ -193,31 +241,40 @@ impl Picker {
                 .get(&key(worker))
                 .is_none_or(|at| now.saturating_duration_since(*at) >= REFRESH)
         };
-        let worker = if self.state.remember_workspaces {
-            self.entries
-                .iter()
-                .filter(|entry| entry.status() == Status::Ready)
-                .map(|entry| &entry.worker)
-                .find(|worker| due(worker))
-                .cloned()
-        } else {
-            // Persisted queue survives quitting while a remote computer is offline.
-            self.state
-                .workspace_recorders
-                .iter()
-                .map(WorkspaceHost::worker)
-                .filter(|worker| {
-                    self.entries.iter().any(|entry| {
-                        entry.worker.key == worker.key
-                            && entry.worker.destination == worker.destination
-                    })
+        let ready = |worker: &Worker| {
+            self.host_in_scope(worker)
+                && self.entries.iter().any(|entry| {
+                    entry.worker.key == worker.key
+                        && entry.worker.destination == worker.destination
+                        && entry.status() == Status::Ready
                 })
-                .find(due)
-        }?;
-        let action = if self.state.remember_workspaces {
-            Action::Scan
+        };
+        let (worker, action) = if self.state.remember_workspaces {
+            (
+                self.entries
+                    .iter()
+                    .map(|entry| &entry.worker)
+                    .find(|worker| ready(worker) && due(worker))
+                    .cloned()?,
+                Action::Scan,
+            )
+        } else if let Some(worker) = self
+            .state
+            .workspace_recorders
+            .iter()
+            .map(WorkspaceHost::worker)
+            .find(|worker| ready(worker) && due(worker))
+        {
+            (worker, Action::Disable)
         } else {
-            Action::Disable
+            (
+                self.state
+                    .workspaces
+                    .iter()
+                    .map(|saved| saved.host.worker())
+                    .find(|worker| ready(worker) && due(worker))?,
+                Action::Inspect,
+            )
         };
         self.workspace_command(worker, action)
     }
@@ -251,14 +308,14 @@ impl Picker {
                 );
             }
             Ok(reply) => {
-                if !matches!(action, Action::Scan) {
+                if !matches!(action, Action::Scan | Action::Inspect) {
                     self.workspace_ui.message.clear();
                 }
                 let mut saved = true;
                 if matches!(action, Action::Disable) {
                     saved =
                         self.save_workspace_state(StateChange::WorkspaceRecorderDisabled(&host));
-                } else if self.state.remember_workspaces {
+                } else {
                     if let Action::Forget(id) = &action {
                         saved = self
                             .save_workspace_state(StateChange::ForgetWorkspace { host: &host, id });
@@ -268,7 +325,17 @@ impl Picker {
                         records: &reply.snapshot.records,
                     }) && saved;
                 }
-                if saved && !reply.detail.is_empty() {
+                self.seed_continuity();
+                if saved && matches!(action, Action::Scan | Action::Inspect) {
+                    self.workspace_ui.message =
+                        format!("Check complete for {}.", display(&worker.name, 80));
+                    if !reply.detail.is_empty() {
+                        self.workspace_ui.message.push('\n');
+                        self.workspace_ui
+                            .message
+                            .push_str(&display(&reply.detail, 1000));
+                    }
+                } else if saved && !reply.detail.is_empty() {
                     self.workspace_ui.message = display(&reply.detail, 1000);
                 }
                 self.workspace_ui.observations.insert(
@@ -278,7 +345,6 @@ impl Picker {
                         snapshot: Ok(reply.snapshot),
                     },
                 );
-                self.select_workspace(0);
                 if let Action::Stop(record) = &action {
                     if self.active.as_ref().is_some_and(|active| {
                         active.worker.key == worker.key
@@ -294,8 +360,7 @@ impl Picker {
                     }
                     return Some(self.rescan(false));
                 }
-                if self.state.remember_workspaces
-                    && matches!(action, Action::Restart(_))
+                if matches!(action, Action::Restart(_))
                     && matches!(self.workspace_ui.panel, Some(Panel::Workspaces))
                     && let Some(identity) = reply.restored
                 {
@@ -318,8 +383,8 @@ impl Picker {
         inventory: Inventory,
     ) -> Option<Command> {
         self.workspace_ui.opening = false;
-        if !self.state.remember_workspaces
-            || !matches!(self.workspace_ui.panel, Some(Panel::Workspaces))
+        if !matches!(self.workspace_ui.panel, Some(Panel::Workspaces))
+            || self.validate_current_scope(&worker).is_err()
         {
             return None;
         }
@@ -339,7 +404,12 @@ impl Picker {
             .cloned();
         let ready = inventory.status == Status::Ready;
         entry.update_inventory(inventory, false);
+        if ready {
+            let sessions = entry.sessions().to_vec();
+            self.observe_work(&worker, &sessions);
+        }
         if ready && let Some(session) = session {
+            self.continuity.panel = None;
             self.workspace_ui.panel = None;
             self.show_session(&worker.key, &session.id);
             return self.activate();
@@ -356,41 +426,25 @@ impl Picker {
         })
     }
 
-    fn select_workspace(&mut self, step: isize) {
-        if self.state.workspaces.is_empty() {
-            self.workspace_ui.selected = None;
-            self.workspace_ui.list.select(None);
-            return;
+    pub(super) fn workspace_decision(&self, saved: &SavedWorkspace) -> Decision {
+        if !self.continuity.scope_valid || !self.host_in_scope(&saved.host.worker()) {
+            return Decision::Blocked("Out of scope");
         }
-        let index = self
-            .selected_workspace_index()
-            .unwrap_or(0)
-            .saturating_add_signed(step)
-            .min(self.state.workspaces.len() - 1);
-        let saved = &self.state.workspaces[index];
-        self.workspace_ui.selected = Some((
-            (saved.host.key.clone(), saved.host.destination.clone()),
-            saved.record.id.clone(),
-        ));
-        self.workspace_ui.list.select(Some(index));
-    }
-
-    fn workspace_status(&self, saved: &SavedWorkspace) -> &'static str {
         let Some(entry) = self
             .entries
             .iter()
             .find(|entry| saved.host.matches(&entry.worker))
         else {
-            return "Unavailable";
+            return Decision::Blocked("Unavailable");
         };
         if self.scanning || entry.status() == Status::Scanning {
-            return "Checking";
+            return Decision::Blocked("Checking");
         }
         if entry.status() != Status::Ready {
-            return "Unavailable";
+            return Decision::Blocked("Unavailable");
         }
         let Some(observation) = self.workspace_ui.observations.get(&key(&entry.worker)) else {
-            return "Unknown";
+            return Decision::Blocked("Unknown");
         };
         if self
             .clock
@@ -398,15 +452,29 @@ impl Picker {
             .saturating_duration_since(observation.at)
             > FRESH
         {
-            return "Unknown";
+            return Decision::Blocked("Unknown");
         }
         let Ok(snapshot) = &observation.snapshot else {
-            return "Unknown";
+            return Decision::Blocked("Unknown");
         };
+        if snapshot.pending_restarts.contains(&saved.record.id) {
+            return Decision::Blocked("Uncertain restart; inspect computer");
+        }
+        if !snapshot.records.contains(&saved.record) {
+            return Decision::Blocked("Saved record changed; refresh");
+        }
         if snapshot.live.contains(&saved.record.session) {
-            "Running"
+            Decision::Running
         } else {
-            "Missing"
+            Decision::Review
+        }
+    }
+
+    pub(super) fn workspace_status(&self, saved: &SavedWorkspace) -> &'static str {
+        match self.workspace_decision(saved) {
+            Decision::Running => "Running",
+            Decision::Review => "Missing",
+            Decision::Blocked(reason) => reason,
         }
     }
 
@@ -429,6 +497,9 @@ impl Picker {
                 Panel::Confirm { .. } | Panel::ForgetLocal { .. } => Some(Panel::Workspaces),
                 _ => None,
             };
+            if matches!(self.workspace_ui.panel, Some(Panel::Workspaces)) {
+                self.open_resume();
+            }
             return None;
         }
         if event
@@ -445,7 +516,7 @@ impl Picker {
                 let selected = self.workspace_settings_computer(&computer);
                 match event.code {
                     KeyCode::Up => cursor = cursor.saturating_sub(1),
-                    KeyCode::Down | KeyCode::Tab => cursor = (cursor + 1) % 4,
+                    KeyCode::Down | KeyCode::Tab => cursor = (cursor + 1) % 5,
                     KeyCode::Left if cursor == 2 => {
                         computer = self
                             .entries
@@ -479,7 +550,7 @@ impl Picker {
                                 }
                             }
                         }
-                        1 if self.state.remember_workspaces => {
+                        1 => {
                             self.open_workspaces();
                             return None;
                         }
@@ -497,6 +568,20 @@ impl Picker {
                                 });
                                 return None;
                             }
+                        }
+                        4 => {
+                            let enabled = !self.state.groups.enabled;
+                            self.workspace_ui.message = if self
+                                .persist_group(super::GroupChange::SetEnabled(enabled))
+                            {
+                                if enabled {
+                                    "Groups enabled. Saved groups are available; workspace recording is unchanged."
+                                } else {
+                                    "Groups disabled. Names, memberships and collapsed groups are retained; sessions and workspace recording are unchanged."
+                                }.into()
+                            } else {
+                                self.state_error.clone()
+                            };
                         }
                         _ => {}
                     },
@@ -537,6 +622,13 @@ impl Picker {
                 self.workspace_ui.panel = Some(Panel::Profile { worker, text });
             }
             Panel::Confirm { worker, action, .. } => {
+                self.workspace_ui.scroll = match event.code {
+                    KeyCode::Up => self.workspace_ui.scroll.saturating_sub(1),
+                    KeyCode::Down => self.workspace_ui.scroll.saturating_add(1),
+                    KeyCode::PageUp => self.workspace_ui.scroll.saturating_sub(10),
+                    KeyCode::PageDown => self.workspace_ui.scroll.saturating_add(10),
+                    _ => self.workspace_ui.scroll,
+                };
                 // Enter never approves a destructive/remote action accidentally.
                 if event.code == KeyCode::Char('y') && self.workspace_ui.pending.is_none() {
                     let computer =
@@ -552,6 +644,9 @@ impl Picker {
                             } else {
                                 Panel::Workspaces
                             });
+                        if matches!(self.workspace_ui.panel, Some(Panel::Workspaces)) {
+                            self.continuity.panel = Some(super::continuity::Panel::Resume);
+                        }
                     }
                     return command;
                 }
@@ -564,28 +659,15 @@ impl Picker {
                         id: &id,
                     })
                 {
-                    self.workspace_ui.panel = Some(Panel::Workspaces);
+                    self.open_resume();
                     self.workspace_ui.message = "Local copy removed. The remote record may return when this computer reconnects.".into();
-                    self.select_workspace(0);
+                    self.notice.clear();
                 }
             }
             Panel::Workspaces => {
                 match event.code {
-                    KeyCode::Up | KeyCode::Char('k') => self.select_workspace(-1),
-                    KeyCode::Down | KeyCode::Char('j') => self.select_workspace(1),
-                    KeyCode::PageUp => self.select_workspace(-5),
-                    KeyCode::PageDown => self.select_workspace(5),
-                    KeyCode::F(2) => self.open_workspace_settings(),
-                    KeyCode::Char('r') => {
-                        self.workspace_ui.attempts.clear();
-                        self.workspace_ui.observations.clear();
-                        self.workspace_ui.message.clear();
-                        return Some(self.rescan(false));
-                    }
                     KeyCode::Enter | KeyCode::Tab | KeyCode::Char('f') | KeyCode::Char('x') => {
-                        if self.workspace_ui.pending.is_some() || self.workspace_ui.opening {
-                            self.workspace_ui.message =
-                                "Waiting for workspace request to finish.".into();
+                        if self.workspace_ui.progress().is_some() {
                             return None;
                         }
                         let saved = self
@@ -643,7 +725,17 @@ impl Picker {
                                 let panes = saved.record.windows.iter().flat_map(|w| &w.panes);
                                 let total = panes.clone().count();
                                 let omp = panes.filter(|p| p.omp.is_some()).count();
-                                let description = format!("Restart {} on {}?\nRecreate {} windows and {total} panes; resume {omp} recorded OMP conversations. Other panes open shells in their saved directories; arbitrary commands and unsaved process memory are NOT restored. Existing name/conversation conflicts or missing history will stop recovery. No automatic retry.", display(&saved.record.name, 100), display(&worker.name, 100), saved.record.windows.len());
+                                let mut description = format!("Restart {} on {}?\nRecreate {} windows and {total} panes; resume {omp} recorded OMP conversations. Other panes open shells in their saved directories; arbitrary commands and unsaved process memory are NOT restored. Existing name/conversation conflicts or missing history will stop recovery. No automatic retry.", display(&saved.record.name, 100), display(&worker.name, 100), saved.record.windows.len());
+                                if omp == 0 {
+                                    description.push_str("\nLayout only: shells only. No agent conversations will resume.");
+                                }
+                                for pane in saved.record.windows.iter().flat_map(|window| &window.panes) {
+                                    if let Some(omp) = &pane.omp {
+                                        description.push_str(&format!("\nPane {}: conversation {}\nFile: {}\nProfile: {}\nCwd: {}",
+                                            pane.id, omp.session_id, omp.session_file, if omp.profile.is_empty() { "default" } else { &omp.profile }, omp.cwd));
+                                    }
+                                }
+                                self.workspace_ui.scroll = 0;
                                 self.workspace_ui.panel = Some(Panel::Confirm { worker, action: Action::Restart(saved.record), description });
                             }
                             _ => self.workspace_ui.message = "Cannot prove this session stopped. Reconnect the computer and press r; no restart was sent.".into(),
@@ -668,26 +760,24 @@ impl Picker {
     }
 
     pub(super) fn workspace_mouse(&mut self, event: MouseEvent) {
-        if matches!(self.workspace_ui.panel, Some(Panel::Workspaces))
-            && self
-                .workspace_ui
-                .area
-                .contains((event.column, event.row).into())
-        {
-            match event.kind {
-                MouseEventKind::ScrollUp => self.select_workspace(-1),
-                MouseEventKind::ScrollDown => self.select_workspace(1),
-                _ => {}
-            }
-        }
+        self.workspace_ui.scroll = match event.kind {
+            MouseEventKind::ScrollUp => self.workspace_ui.scroll.saturating_sub(3),
+            MouseEventKind::ScrollDown => self.workspace_ui.scroll.saturating_add(3),
+            _ => self.workspace_ui.scroll,
+        };
     }
 
     pub(super) fn render_workspaces(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        if matches!(self.workspace_ui.panel, Some(Panel::Workspaces)) {
+            self.continuity.panel = Some(super::continuity::Panel::Resume);
+            self.render_continuity(frame, area);
+            return;
+        }
         let panel = self.workspace_ui.panel.as_ref().expect("workspace panel");
         let title = if matches!(panel, Panel::Settings { .. }) {
             " Settings · Experimental "
         } else {
-            " Workspaces · Experimental "
+            " Resume work "
         };
         let block = Block::bordered()
             .title(title)
@@ -696,15 +786,16 @@ impl Picker {
         frame.render_widget(block, area);
         let [content, message, footer] = Layout::vertical([
             Constraint::Min(0),
-            Constraint::Length(if self.workspace_ui.message.is_empty() {
-                0
-            } else {
-                3
-            }),
+            Constraint::Length(
+                if self.workspace_ui.message.is_empty() && self.workspace_ui.progress().is_none() {
+                    0
+                } else {
+                    3
+                },
+            ),
             Constraint::Length(2),
         ])
         .areas(inner);
-        self.workspace_ui.area = content;
         let footer_text = match panel {
             Panel::Settings { cursor, computer } => {
                 let computer = self
@@ -725,6 +816,10 @@ impl Picker {
                     format!("Saved workspaces ({})", self.state.workspaces.len()),
                     format!("Computer: {computer}  [Left/Right]"),
                     "Set up exact OMP recovery on this computer…".into(),
+                    format!(
+                        "[{}] Groups (experimental)",
+                        if self.state.groups.enabled { "x" } else { " " }
+                    ),
                 ];
                 let mut lines: Vec<Line<'static>> = labels
                     .into_iter()
@@ -744,8 +839,10 @@ impl Picker {
                     Line::raw(""),
                     Line::raw("Default off. Remembers discovered tmux sessions and directories on each computer (Python 3 required)."),
                     Line::raw("No automatic restart or command replay. OMP recovery requires explicit extension installation per profile."),
+                    Line::raw("Reinstall existing OMP recorders explicitly to preserve restored lineage with older installations."),
                     Line::raw("Records stay on disk after disabling. Remote recording stops when that computer can be reached."),
                     Line::raw(format!("Pending recorder shutdowns: {}", if self.state.remember_workspaces { 0 } else { self.state.workspace_recorders.len() })),
+                    Line::raw("Groups are local organization only, default off. Disabling keeps group metadata and running sessions."),
                 ]);
                 frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), content);
                 "↑↓ select · Enter/Space change · Esc back"
@@ -755,62 +852,25 @@ impl Picker {
                 "Type profile · Enter review · Esc cancel"
             }
             Panel::Confirm { description, .. } | Panel::ForgetLocal { description, .. } => {
-                frame.render_widget(
-                    Paragraph::new(description.as_str()).wrap(Wrap { trim: false }),
-                    content,
-                );
-                "Cancel is default · y confirm · Esc cancel"
+                let paragraph =
+                    Paragraph::new(display(description, 65536)).wrap(Wrap { trim: false });
+                let max = paragraph
+                    .line_count(content.width)
+                    .saturating_sub(content.height as usize)
+                    .min(u16::MAX as usize) as u16;
+                self.workspace_ui.scroll = self.workspace_ui.scroll.min(max);
+                frame.render_widget(paragraph.scroll((self.workspace_ui.scroll, 0)), content);
+                "Cancel is default · y confirm · ↑↓/PgUp/PgDn scroll · Esc cancel"
             }
-            Panel::Workspaces => {
-                if self.state.workspaces.is_empty() {
-                    frame.render_widget(Paragraph::new("No remembered workspaces yet. Reachable computers are checked in the background. Start or browse a tmux session; optional OMP setup remembers exact conversations even while Delux is closed.").wrap(Wrap { trim: false }), content);
-                } else {
-                    let items: Vec<_> = self
-                        .state
-                        .workspaces
-                        .iter()
-                        .map(|saved| {
-                            let omp = saved
-                                .record
-                                .windows
-                                .iter()
-                                .flat_map(|w| &w.panes)
-                                .filter(|p| p.omp.is_some())
-                                .count();
-                            let recovery = if omp == 0 {
-                                "terminal structure only".into()
-                            } else {
-                                format!("{omp} exact OMP conversation(s)")
-                            };
-                            ListItem::new(vec![
-                                Line::raw(format!(
-                                    "{} · {} · {}",
-                                    display(&saved.record.name, 80),
-                                    display(&saved.host.name, 60),
-                                    self.workspace_status(saved)
-                                )),
-                                Line::styled(format!("  {recovery}"), theme::muted()),
-                            ])
-                        })
-                        .collect();
-                    frame.render_stateful_widget(
-                        List::new(items)
-                            .highlight_symbol("> ")
-                            .highlight_style(self.tint.accent()),
-                        content,
-                        &mut self.workspace_ui.list,
-                    );
-                }
-                "↑↓ select · Enter open/restart · x stop · f forget · r refresh · F2 settings · Esc back"
-            }
+            Panel::Workspaces => unreachable!("Resume renders the continuity catalog"),
         };
-        let status = if self.workspace_ui.pending.is_some() || self.workspace_ui.opening {
-            "Working… "
+        let status = if let Some(progress) = self.workspace_ui.progress() {
+            format!("{progress}\n{}", self.workspace_ui.message)
         } else {
-            ""
+            self.workspace_ui.message.clone()
         };
         frame.render_widget(
-            Paragraph::new(format!("{status}{}", self.workspace_ui.message))
+            Paragraph::new(status)
                 .style(theme::warning())
                 .wrap(Wrap { trim: false }),
             message,

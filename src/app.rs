@@ -778,8 +778,31 @@ impl serde_json::ser::Formatter for InventoryJsonFormatter {
     }
 }
 
+fn write_list_json(
+    out: &mut dyn Write,
+    warning: &str,
+    diagnostics: &[crate::workers::DiscoveryDiagnostic],
+    inventories: &[Inventory],
+) -> Result<(), String> {
+    #[derive(serde::Serialize)]
+    struct ListOutput<'a> {
+        discovery_warning: Option<&'a str>,
+        discovery_diagnostics: &'a [crate::workers::DiscoveryDiagnostic],
+        computers: &'a [Inventory],
+    }
+    let output = ListOutput {
+        discovery_warning: (!warning.is_empty()).then_some(warning),
+        discovery_diagnostics: diagnostics,
+        computers: inventories,
+    };
+    let mut serializer = serde_json::Serializer::with_formatter(&mut *out, InventoryJsonFormatter);
+    serde::Serialize::serialize(&output, &mut serializer).map_err(|err| err.to_string())?;
+    writeln!(out).map_err(|err| err.to_string())
+}
+
 fn run_list(cancel: &Cancel, opts: &Options, config: &Config) -> Result<i32, String> {
-    let (workers, warning) = discover(cancel, config, opts)?;
+    let report = discover(cancel, config, opts)?;
+    let warning = report.warning();
     let mut code = 0;
     if !warning.is_empty() {
         code = 1;
@@ -788,7 +811,7 @@ fn run_list(cancel: &Cancel, opts: &Options, config: &Config) -> Result<i32, Str
         }
     }
     let mut inventories = Vec::new();
-    for (index, inventory) in scan(cancel, workers).into_iter().enumerate() {
+    for (index, inventory) in scan(cancel, report.workers).into_iter().enumerate() {
         if inventory.status != Status::Ready {
             code = 1;
         }
@@ -802,24 +825,12 @@ fn run_list(cancel: &Cancel, opts: &Options, config: &Config) -> Result<i32, Str
         return Ok(INTERRUPTED);
     }
     if opts.json {
-        #[derive(serde::Serialize)]
-        struct ListOutput<'a> {
-            discovery_warning: Option<&'a str>,
-            computers: &'a [Inventory],
-        }
-        let output = ListOutput {
-            discovery_warning: if warning.is_empty() {
-                None
-            } else {
-                Some(&warning)
-            },
-            computers: &inventories,
-        };
-        let mut out = io::stdout().lock();
-        let mut serializer =
-            serde_json::Serializer::with_formatter(&mut out, InventoryJsonFormatter);
-        serde::Serialize::serialize(&output, &mut serializer).map_err(|err| err.to_string())?;
-        writeln!(out).map_err(|err| err.to_string())?;
+        write_list_json(
+            &mut io::stdout().lock(),
+            &warning,
+            &report.diagnostics,
+            &inventories,
+        )?;
     }
     Ok(code)
 }
@@ -1205,6 +1216,54 @@ Host *
         assert!(value.get("computer").is_some());
         assert!(value.get("worker").is_none());
         assert_eq!(value["status"], "missing-tmux");
+    }
+
+    #[test]
+    fn list_json_adds_diagnostics_without_replacing_live_inventory() {
+        use crate::workers::{DiscoveryCode, DiscoveryDiagnostic, DiscoveryReport};
+        let report = DiscoveryReport {
+            diagnostics: vec![DiscoveryDiagnostic {
+                code: DiscoveryCode::TailscaleStopped,
+                detail: "Tailscale is stopped".into(),
+                action: "Connect Tailscale, then refresh.".into(),
+            }],
+            ..DiscoveryReport::default()
+        };
+        let inventories = [Inventory {
+            worker: local_worker(),
+            sessions: vec![session()],
+            status: Status::Ready,
+            detail: String::new(),
+        }];
+        let mut output = Vec::new();
+        write_list_json(
+            &mut output,
+            &report.warning(),
+            &report.diagnostics,
+            &inventories,
+        )
+        .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(
+            json["discovery_diagnostics"][0]["code"],
+            "tailscale-stopped"
+        );
+        assert_eq!(
+            json["discovery_diagnostics"][0]["action"],
+            "Connect Tailscale, then refresh."
+        );
+        assert_eq!(
+            json["discovery_warning"],
+            "Tailscale is stopped Connect Tailscale, then refresh."
+        );
+        assert_eq!(json["computers"][0]["status"], "ready");
+        assert_eq!(json["computers"][0]["sessions"][0]["name"], "work");
+        output.clear();
+        write_list_json(&mut output, "", &[], &[]).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert!(json["discovery_warning"].is_null());
+        assert_eq!(json["discovery_diagnostics"], serde_json::json!([]));
+        assert_eq!(json["computers"], serde_json::json!([]));
     }
 
     #[test]

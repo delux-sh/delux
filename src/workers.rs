@@ -1,7 +1,7 @@
 use crate::cancel::Cancel;
 use crate::files::{read_utf8, xdg_path};
 use crate::options::Options;
-use crate::process::run_command_with_env;
+use crate::process::{CommandError, CommandResult, run_command_with_env};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
@@ -10,9 +10,10 @@ const DISCOVERY_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 const INVALID_CONFIG_SHAPE: &str = "Use a hosts object of key: SSH-destination pairs, a names object of nonempty key: display-name pairs, and an ignore array of names";
 const INVALID_INVENTORY: &str = "Tailscale returned a malformed peer inventory";
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Config {
     pub hosts: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub names: BTreeMap<String, String>,
     pub ignore: Vec<String>,
     pub lan: BTreeMap<String, crate::lan::Address>,
@@ -24,6 +25,158 @@ pub struct Worker {
     pub name: String,
     pub destination: Option<String>,
     pub online: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiscoveryCode {
+    TailscaleCliMissing,
+    TailscaleUnavailable,
+    TailscaleStopped,
+    TailscaleNeedsLogin,
+    TailscaleMalformed,
+    TailscaleTimeout,
+    TailscaleFailed,
+    LanFailed,
+    ConfigNameMigrationFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiscoveryDiagnostic {
+    pub code: DiscoveryCode,
+    pub detail: String,
+    pub action: String,
+}
+
+impl DiscoveryDiagnostic {
+    fn new(code: DiscoveryCode, detail: &str) -> Self {
+        let action = match code {
+            DiscoveryCode::TailscaleCliMissing => {
+                "Install the Tailscale CLI or add it to PATH, then refresh. Local, LAN and configured SSH computers remain available."
+            }
+            DiscoveryCode::TailscaleUnavailable => {
+                "Open the Tailscale app or ask your administrator to start the Tailscale service, then refresh."
+            }
+            DiscoveryCode::TailscaleStopped => {
+                "Connect Tailscale in its app or run tailscale up yourself, then refresh."
+            }
+            DiscoveryCode::TailscaleNeedsLogin => {
+                "Sign in through the Tailscale app or run tailscale login yourself, then refresh."
+            }
+            DiscoveryCode::TailscaleMalformed => {
+                "Check tailscale status --json and update or repair the Tailscale installation, then refresh."
+            }
+            DiscoveryCode::TailscaleTimeout => {
+                "Check whether the Tailscale app or service is responding, then refresh."
+            }
+            DiscoveryCode::TailscaleFailed => {
+                "Check tailscale status --json for the local failure, then refresh."
+            }
+            DiscoveryCode::LanFailed => {
+                "Check local network and multicast access, then refresh. Configured SSH computers remain available."
+            }
+            DiscoveryCode::ConfigNameMigrationFailed => {
+                "Check the CLI configuration and its file permissions, then refresh to save the discovered computer name."
+            }
+        };
+        Self {
+            code,
+            detail: crate::display::display(detail.trim(), 400),
+            action: action.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiscoveryScope {
+    pub names: BTreeMap<String, String>,
+    local_only: bool,
+    no_local: bool,
+    selected: Option<Vec<Worker>>,
+    hosts: BTreeMap<String, String>,
+    ignore: Vec<String>,
+    aliases: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    node_ids: HashSet<String>,
+}
+
+impl DiscoveryScope {
+    pub(crate) fn new(config: &Config, opts: &Options) -> Result<Self, String> {
+        let selected = if !opts.local_only && !opts.hosts.is_empty() {
+            Some(
+                opts.hosts
+                    .iter()
+                    .map(|name| explicit_worker(name, config))
+                    .collect::<Result<_, _>>()?,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            names: config.names.clone(),
+            local_only: opts.local_only,
+            no_local: opts.no_local,
+            selected,
+            hosts: config.hosts.clone(),
+            ignore: config.ignore.clone(),
+            aliases: BTreeMap::new(),
+            node_ids: HashSet::new(),
+        })
+    }
+
+    pub fn aliases_for(&self, worker: &Worker) -> &[String] {
+        worker
+            .destination
+            .as_ref()
+            .and_then(|destination| self.aliases.get(&worker.key)?.get(destination))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn allows(&self, worker: &Worker) -> bool {
+        self.allows_with_aliases(worker, self.aliases_for(worker))
+    }
+
+    pub fn allows_with_aliases(&self, worker: &Worker, aliases: &[String]) -> bool {
+        if self.ignore.iter().any(|ignored| {
+            ignored == &worker.key
+                || worker.destination.as_ref() == Some(ignored)
+                || aliases.contains(ignored)
+        }) {
+            return false;
+        }
+        if worker.destination.is_none() {
+            return !self.no_local;
+        }
+        if self.local_only {
+            return false;
+        }
+        if let Some(selected) = &self.selected {
+            return selected.iter().any(|selected| {
+                selected.key == worker.key && selected.destination == worker.destination
+            });
+        }
+        let configured = self
+            .hosts
+            .get(&worker.key)
+            .or_else(|| aliases.iter().find_map(|alias| self.hosts.get(alias)));
+        configured.is_none_or(|destination| worker.destination.as_ref() == Some(destination))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiscoveryReport {
+    pub workers: Vec<Worker>,
+    pub diagnostics: Vec<DiscoveryDiagnostic>,
+    pub scope: DiscoveryScope,
+}
+
+impl DiscoveryReport {
+    pub fn warning(&self) -> String {
+        self.diagnostics
+            .iter()
+            .map(|diagnostic| format!("{} {}", diagnostic.detail, diagnostic.action))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
 }
 
 pub fn validate_destination(value: &str) -> Result<(), String> {
@@ -294,9 +447,23 @@ pub fn configured_workers(config: &Config, matched: &HashSet<String>) -> Vec<Wor
         .collect()
 }
 
-pub fn peer_workers(raw: &str, config: &Config) -> Result<Vec<Worker>, String> {
-    let status: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_str(raw).map_err(|_| INVALID_INVENTORY.to_string())?;
+#[cfg(test)]
+pub(crate) fn peer_workers(raw: &str, config: &Config) -> Result<Vec<Worker>, String> {
+    let status = serde_json::from_str(raw).map_err(|_| INVALID_INVENTORY.to_string())?;
+    parse_peers(&status, config).map(|inventory| inventory.workers)
+}
+
+struct PeerInventory {
+    workers: Vec<Worker>,
+    aliases: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    names: BTreeMap<String, String>,
+    node_ids: HashSet<String>,
+}
+
+fn parse_peers(
+    status: &serde_json::Map<String, serde_json::Value>,
+    config: &Config,
+) -> Result<PeerInventory, String> {
     let (own_user, own_tagged) = match status.get("Self") {
         Some(value) => {
             let own = value.as_object().ok_or(INVALID_INVENTORY)?;
@@ -308,13 +475,17 @@ pub fn peer_workers(raw: &str, config: &Config) -> Result<Vec<Worker>, String> {
         .get("Peer")
         .map(|value| value.as_object().ok_or(INVALID_INVENTORY))
         .transpose()?;
-    if field::<&str>(&status, "BackendState")? != Some("Running") {
+    if field::<&str>(status, "BackendState")? != Some("Running") {
         return Err(
             "Tailscale is not running and connected; use --host for explicit SSH computers".into(),
         );
     }
-    let mut workers =
-        Vec::with_capacity(peers.map_or(0, serde_json::Map::len) + config.hosts.len());
+    let mut inventory = PeerInventory {
+        workers: Vec::with_capacity(peers.map_or(0, serde_json::Map::len) + config.hosts.len()),
+        aliases: BTreeMap::new(),
+        names: BTreeMap::new(),
+        node_ids: HashSet::new(),
+    };
     let mut matched = HashSet::new();
     for peer in peers.into_iter().flat_map(serde_json::Map::values) {
         let peer = peer.as_object().ok_or(INVALID_INVENTORY)?;
@@ -400,23 +571,172 @@ pub fn peer_workers(raw: &str, config: &Config) -> Result<Vec<Worker>, String> {
         } else {
             target
         };
-        workers.push(Worker {
+        inventory
+            .aliases
+            .entry(identity.into())
+            .or_default()
+            .insert(
+                target.into(),
+                aliases
+                    .iter()
+                    .filter(|alias| !alias.is_empty())
+                    .map(|alias| (*alias).into())
+                    .collect(),
+            );
+        if !id.is_empty() {
+            inventory.node_ids.insert(id.into());
+        }
+        if config.names.contains_key(identity) || mapping_name.is_some() {
+            inventory.names.insert(identity.into(), name.into());
+        }
+        inventory.workers.push(Worker {
             key: identity.into(),
             name: name.into(),
             destination: Some(target.into()),
             online,
         });
     }
-    workers.extend(configured_workers(config, &matched));
-    Ok(workers)
+    inventory
+        .workers
+        .extend(configured_workers(config, &matched));
+    Ok(inventory)
 }
 
 pub fn discover(
     cancel: &Cancel,
     config: &Config,
     opts: &Options,
-) -> Result<(Vec<Worker>, String), String> {
+) -> Result<DiscoveryReport, String> {
     discover_with(cancel, config, opts, crate::lan::browse)
+}
+
+fn tailscale_result(
+    result: Result<CommandResult, CommandError>,
+    config: &Config,
+    scope: &mut DiscoveryScope,
+) -> Result<Vec<Worker>, DiscoveryDiagnostic> {
+    use DiscoveryCode::*;
+    let result = result.map_err(|error| {
+        let code = match error {
+            CommandError::Timeout(_) => TailscaleTimeout,
+            CommandError::InvalidUtf8 | CommandError::OutputLimit(_) => TailscaleMalformed,
+            _ => TailscaleFailed,
+        };
+        DiscoveryDiagnostic::new(code, &error.to_string())
+    })?;
+    let status =
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&result.stdout).ok();
+    let state = status
+        .as_ref()
+        .and_then(|status| status.get("BackendState"))
+        .and_then(serde_json::Value::as_str);
+    match state {
+        Some("Stopped") => {
+            return Err(DiscoveryDiagnostic::new(
+                TailscaleStopped,
+                "Tailscale is stopped",
+            ));
+        }
+        Some("NeedsLogin") => {
+            return Err(DiscoveryDiagnostic::new(
+                TailscaleNeedsLogin,
+                "Tailscale needs sign-in",
+            ));
+        }
+        Some("NoState" | "Starting") => {
+            return Err(DiscoveryDiagnostic::new(
+                TailscaleUnavailable,
+                "Tailscale service is not ready",
+            ));
+        }
+        Some("Running") | None => {}
+        Some(_) => {
+            return Err(DiscoveryDiagnostic::new(
+                TailscaleFailed,
+                "Tailscale is not connected",
+            ));
+        }
+    }
+    if result.code != 0 {
+        let detail = if result.stderr.trim().is_empty() {
+            format!("Tailscale discovery failed (exit status {})", result.code)
+        } else {
+            result.stderr
+        };
+        let lower = detail.to_ascii_lowercase();
+        let unavailable = [
+            "failed to connect to local tailscaled",
+            "failed to connect to tailscaled",
+            "cannot connect to tailscaled",
+            "could not connect to tailscaled",
+            "tailscale is not running",
+            "tailscaled is not running",
+            "connection refused",
+            "socket: no such file",
+        ]
+        .iter()
+        .any(|message| lower.contains(message));
+        return Err(DiscoveryDiagnostic::new(
+            if unavailable {
+                TailscaleUnavailable
+            } else {
+                TailscaleFailed
+            },
+            &detail,
+        ));
+    }
+    if state != Some("Running") {
+        return Err(DiscoveryDiagnostic::new(
+            TailscaleMalformed,
+            INVALID_INVENTORY,
+        ));
+    }
+    let inventory = parse_peers(
+        status.as_ref().expect("Running state requires an object"),
+        config,
+    )
+    .map_err(|error| DiscoveryDiagnostic::new(TailscaleMalformed, &error))?;
+    scope.aliases = inventory.aliases;
+    scope.node_ids = inventory.node_ids;
+    scope.names.extend(inventory.names);
+    Ok(inventory.workers)
+}
+
+fn migrate_peer_names(
+    path: &str,
+    config: &Config,
+    workers: &[Worker],
+    scope: &DiscoveryScope,
+) -> Result<(), String> {
+    let candidates: Vec<_> = workers
+        .iter()
+        .filter(|worker| {
+            !config.names.contains_key(&worker.key)
+                && worker.name != worker.key
+                && worker.destination.as_ref() != Some(&worker.name)
+                && config.hosts.get(&worker.key) == worker.destination.as_ref()
+                && scope.node_ids.contains(&worker.key)
+        })
+        .collect();
+    if candidates.is_empty() || path.is_empty() {
+        return Ok(());
+    }
+    crate::state::locked_update(path, |target| {
+        let mut current = load_config(target)?;
+        for worker in candidates {
+            if current.hosts.get(&worker.key) == worker.destination.as_ref()
+                && !current.names.contains_key(&worker.key)
+            {
+                current
+                    .names
+                    .insert(worker.key.clone(), worker.name.clone());
+            }
+        }
+        let mut raw = serde_json::to_vec_pretty(&current)
+            .map_err(|error| format!("Serialize CLI configuration: {error}"))?;
+        raw.push(b'\n');
+        Ok(((), raw))
+    })
 }
 
 fn discover_with(
@@ -424,70 +744,101 @@ fn discover_with(
     config: &Config,
     opts: &Options,
     browse: impl FnOnce(&Cancel) -> Result<Vec<crate::lan::Service>, String>,
-) -> Result<(Vec<Worker>, String), String> {
-    let mut workers = Vec::with_capacity(1 + opts.hosts.len() + config.hosts.len());
-    if !opts.no_local {
-        workers.push(local_worker());
-    }
-    if opts.local_only {
-        return Ok((workers, String::new()));
-    }
-    let mut warning = String::new();
-    if !opts.hosts.is_empty() {
-        for name in &opts.hosts {
-            workers.push(explicit_worker(name, config)?);
-        }
-        crate::lan::merge(&mut workers, config, Vec::new());
-    } else {
-        let found = match tailscale_command() {
-            None => Err(
-                "Tailscale CLI not found; using LAN/local/configured computers. Use --host to add one"
-                    .into(),
-            ),
-            Some(command) => {
-                match run_command_with_env(
-                    cancel,
-                    &[command, "status".into(), "--json".into()],
-                    Duration::from_secs(5),
-                    false,
-                    &[("TAILSCALE_BE_CLI", "1")],
-                    DISCOVERY_OUTPUT_LIMIT,
-                ) {
-                    Err(error) => Err(error.to_string()),
-                    Ok(result) if result.code != 0 => {
-                        let detail = result.stderr.trim();
-                        Err(if detail.is_empty() {
-                            format!("Tailscale discovery failed (exit status {})", result.code)
-                        } else {
-                            detail.into()
-                        })
-                    }
-                    Ok(result) => peer_workers(&result.stdout, config),
-                }
-            }
+) -> Result<DiscoveryReport, String> {
+    discover_sources(cancel, config, opts, browse, |scope| {
+        let Some(command) = tailscale_command() else {
+            return Err(DiscoveryDiagnostic::new(
+                DiscoveryCode::TailscaleCliMissing,
+                "Tailscale CLI not found",
+            ));
         };
-        match found {
-            Ok(found) => workers.extend(found),
-            Err(error) => {
-                warning = error;
-                workers.extend(configured_workers(config, &HashSet::new()));
-            }
-        }
-        match browse(cancel) {
-            Ok(services) => crate::lan::merge(&mut workers, config, services),
-            Err(error) => {
-                if !warning.is_empty() {
-                    warning.push_str("; ");
+        tailscale_result(
+            run_command_with_env(
+                cancel,
+                &[command, "status".into(), "--json".into()],
+                Duration::from_secs(5),
+                false,
+                &[("TAILSCALE_BE_CLI", "1")],
+                DISCOVERY_OUTPUT_LIMIT,
+            ),
+            config,
+            scope,
+        )
+    })
+}
+
+fn discover_sources(
+    cancel: &Cancel,
+    config: &Config,
+    opts: &Options,
+    browse: impl FnOnce(&Cancel) -> Result<Vec<crate::lan::Service>, String>,
+    tailscale: impl FnOnce(&mut DiscoveryScope) -> Result<Vec<Worker>, DiscoveryDiagnostic>,
+) -> Result<DiscoveryReport, String> {
+    let mut report = DiscoveryReport {
+        scope: DiscoveryScope::new(config, opts)?,
+        ..DiscoveryReport::default()
+    };
+    if !opts.no_local {
+        report.workers.push(local_worker());
+    }
+    if !opts.local_only {
+        if let Some(selected) = &report.scope.selected {
+            report.workers.extend(selected.iter().cloned());
+            report.workers.retain(|worker| report.scope.allows(worker));
+            crate::lan::merge(&mut report.workers, config, Vec::new());
+        } else {
+            match tailscale(&mut report.scope) {
+                Ok(found) => {
+                    if let Err(error) =
+                        migrate_peer_names(&opts.config_path, config, &found, &report.scope)
+                    {
+                        report.diagnostics.push(DiscoveryDiagnostic::new(
+                            DiscoveryCode::ConfigNameMigrationFailed,
+                            &error,
+                        ));
+                    }
+                    report.workers.extend(found);
                 }
-                warning.push_str(&error);
-                crate::lan::merge(&mut workers, config, Vec::new());
+                Err(error) => {
+                    report.diagnostics.push(error);
+                    report
+                        .workers
+                        .extend(configured_workers(config, &HashSet::new()));
+                }
+            }
+            report.workers.retain(|worker| report.scope.allows(worker));
+            match browse(cancel) {
+                Ok(services) => {
+                    let start = report.workers.len();
+                    crate::lan::merge(&mut report.workers, config, services);
+                    for worker in &report.workers[start..] {
+                        if let Some(destination) = &worker.destination {
+                            report
+                                .scope
+                                .aliases
+                                .entry(worker.key.clone())
+                                .or_default()
+                                .insert(
+                                    destination.clone(),
+                                    vec![worker.key.clone(), worker.name.clone()],
+                                );
+                        }
+                    }
+                }
+                Err(error) => {
+                    report
+                        .diagnostics
+                        .push(DiscoveryDiagnostic::new(DiscoveryCode::LanFailed, &error));
+                    crate::lan::merge(&mut report.workers, config, Vec::new());
+                }
             }
         }
     }
+    report.workers.retain(|worker| report.scope.allows(worker));
     // Preserve discovery order while retaining the latest metadata per destination.
-    let mut positions = HashMap::with_capacity(workers.len());
-    let mut unique = Vec::with_capacity(workers.len());
-    for worker in workers {
+    let mut positions = HashMap::with_capacity(report.workers.len());
+    let mut unique = Vec::with_capacity(report.workers.len());
+    for worker in report.workers {
         let target = worker.destination.as_deref().unwrap_or("");
         if let Some(&index) = positions.get(target) {
             unique[index] = worker;
@@ -496,13 +847,349 @@ fn discover_with(
             unique.push(worker);
         }
     }
-    Ok((unique, warning))
+    report.workers = unique;
+    Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::{EnvVar, TempDir, env_write};
+
+    #[test]
+    fn structured_failures_classify_backend_before_exit_status_and_preserve_fallbacks() {
+        use DiscoveryCode::*;
+        let configured = config(&[("dev", "alice@dev"), ("hidden", "hidden")], &["hidden"]);
+        let cases = [
+            (
+                Ok(CommandResult {
+                    code: 1,
+                    stdout: r#"{"BackendState":"Stopped"}"#.into(),
+                    stderr: "generic process failure".into(),
+                }),
+                TailscaleStopped,
+            ),
+            (
+                Ok(CommandResult {
+                    code: 1,
+                    stdout: r#"{"BackendState":"NeedsLogin"}"#.into(),
+                    stderr: "generic process failure".into(),
+                }),
+                TailscaleNeedsLogin,
+            ),
+            (
+                Ok(CommandResult {
+                    code: 1,
+                    stderr:
+                        "failed to connect to local tailscaled; it doesn't appear to be running"
+                            .into(),
+                    ..CommandResult::default()
+                }),
+                TailscaleUnavailable,
+            ),
+            (
+                Ok(CommandResult {
+                    stdout: r#"{"BackendState":"Starting"}"#.into(),
+                    ..CommandResult::default()
+                }),
+                TailscaleUnavailable,
+            ),
+            (
+                Ok(CommandResult {
+                    stdout: "{broken".into(),
+                    ..CommandResult::default()
+                }),
+                TailscaleMalformed,
+            ),
+            (
+                Ok(CommandResult {
+                    stdout: r#"{"BackendState":"Running","Peer":[]}"#.into(),
+                    ..CommandResult::default()
+                }),
+                TailscaleMalformed,
+            ),
+            (
+                Err(CommandError::Timeout(Duration::from_secs(5))),
+                TailscaleTimeout,
+            ),
+            (Err(CommandError::InvalidUtf8), TailscaleMalformed),
+            (
+                Ok(CommandResult {
+                    code: 2,
+                    stderr: "permission denied".into(),
+                    ..CommandResult::default()
+                }),
+                TailscaleFailed,
+            ),
+        ];
+        for (result, expected) in cases {
+            let report = discover_sources(
+                &Cancel::new(),
+                &configured,
+                &Options::default(),
+                |_| Err("mDNS socket unavailable".into()),
+                |scope| tailscale_result(result, &configured, scope),
+            )
+            .unwrap();
+            assert_eq!(
+                report.workers,
+                [local_worker(), explicit_worker("dev", &configured).unwrap()]
+            );
+            assert_eq!(
+                report
+                    .diagnostics
+                    .iter()
+                    .map(|diagnostic| diagnostic.code)
+                    .collect::<Vec<_>>(),
+                [expected, LanFailed]
+            );
+            assert!(report.diagnostics[0].action.contains("refresh"));
+            assert!(report.warning().contains("mDNS socket unavailable"));
+        }
+        let report = discover_sources(
+            &Cancel::new(),
+            &configured,
+            &Options::default(),
+            |_| Ok(Vec::new()),
+            |_| {
+                Err(DiscoveryDiagnostic::new(
+                    TailscaleCliMissing,
+                    "Tailscale CLI not found",
+                ))
+            },
+        )
+        .unwrap();
+        assert_eq!(report.diagnostics[0].code, TailscaleCliMissing);
+        assert_eq!(
+            report.workers,
+            [local_worker(), explicit_worker("dev", &configured).unwrap()]
+        );
+    }
+
+    #[test]
+    fn diagnostic_details_are_bounded_sanitized_and_serializable() {
+        let result = Ok(CommandResult {
+            code: 1,
+            stderr: format!("\x1b[2J\u{202e}{}", "x".repeat(5000)),
+            ..CommandResult::default()
+        });
+        let diagnostic =
+            tailscale_result(result, &Config::default(), &mut DiscoveryScope::default())
+                .unwrap_err();
+        assert!(!diagnostic.detail.contains('\x1b'));
+        assert!(!diagnostic.detail.contains('\u{202e}'));
+        assert!(diagnostic.detail.len() < 500);
+        let json = serde_json::to_value(&diagnostic).unwrap();
+        assert_eq!(json["code"], "tailscale-failed");
+        assert_eq!(json["action"], diagnostic.action);
+    }
+
+    #[test]
+    fn cached_scope_requires_exact_selected_identity_and_current_route() {
+        let mut configured = config(&[("node", "new@dev"), ("alias", "same@dev")], &["hidden"]);
+        configured
+            .names
+            .insert("node".into(), "Explicit label".into());
+        let current = explicit_worker("node", &configured).unwrap();
+        let old = Worker {
+            destination: Some("old@dev".into()),
+            ..current.clone()
+        };
+        let hidden = explicit_worker("hidden", &configured).unwrap();
+        let unrelated = Worker {
+            key: "other".into(),
+            ..current.clone()
+        };
+        let scope = DiscoveryScope::new(&configured, &Options::default()).unwrap();
+        assert!(scope.allows(&current));
+        assert!(!scope.allows(&old));
+        assert!(!scope.allows(&hidden));
+        assert_eq!(scope.names["node"], "Explicit label");
+        let scoped = DiscoveryScope::new(
+            &configured,
+            &Options {
+                hosts: vec!["node".into()],
+                no_local: true,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        assert!(scoped.allows(&current));
+        assert!(!scoped.allows(&old));
+        assert!(!scoped.allows(&unrelated));
+        assert!(!scoped.allows(&local_worker()));
+        let local = DiscoveryScope::new(
+            &configured,
+            &Options {
+                local_only: true,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        assert!(local.allows(&local_worker()));
+        assert!(!local.allows(&current));
+        let aliases = vec!["alias".into()];
+        let aliased = Worker {
+            key: "stable-id".into(),
+            destination: Some("same@dev".into()),
+            ..current
+        };
+        assert!(scope.allows_with_aliases(&aliased, &aliases));
+        configured
+            .hosts
+            .insert("alias".into(), "changed@dev".into());
+        let changed = DiscoveryScope::new(&configured, &Options::default()).unwrap();
+        assert!(!changed.allows_with_aliases(&aliased, &aliases));
+        configured.ignore.push("alias".into());
+        let ignored = DiscoveryScope::new(&configured, &Options::default()).unwrap();
+        assert!(!ignored.allows_with_aliases(&aliased, &aliases));
+    }
+
+    #[test]
+    fn accepted_alias_scope_preserves_restricted_peer_ignore_rules() {
+        for restricted in [false, true] {
+            let configured = config(&[("node", "alice@dev")], &["dev", "hostname"]);
+            let raw = format!(
+                r#"{{"BackendState":"Running","Self":{{"UserID":1}},
+                "Peer":{{"p":{{"ID":"node","DNSName":"dev.tail.test.","HostName":"hostname",
+                "OS":"linux","UserID":1,"ShareeNode":{restricted}}}}}}}"#
+            );
+            let report = discover_sources(
+                &Cancel::new(),
+                &configured,
+                &Options {
+                    no_local: true,
+                    ..Options::default()
+                },
+                |_| Ok(Vec::new()),
+                |scope| {
+                    tailscale_result(
+                        Ok(CommandResult {
+                            stdout: raw,
+                            ..CommandResult::default()
+                        }),
+                        &configured,
+                        scope,
+                    )
+                },
+            )
+            .unwrap();
+            if restricted {
+                let worker = &report.workers[0];
+                assert_eq!(worker.name, "dev");
+                assert_eq!(report.scope.aliases_for(worker), ["node", "dev.tail.test"]);
+                assert!(report.scope.allows(worker));
+                let outage_scope = DiscoveryScope::new(&configured, &Options::default()).unwrap();
+                assert!(outage_scope.allows_with_aliases(worker, report.scope.aliases_for(worker)));
+                let changed_route = Worker {
+                    destination: Some("elsewhere".into()),
+                    ..worker.clone()
+                };
+                assert!(report.scope.aliases_for(&changed_route).is_empty());
+            } else {
+                assert!(report.workers.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_exact_node_names_migrate_without_rewriting_routes_or_explicit_names() {
+        let dir = TempDir::new();
+        let path = dir.path().join("cli.json");
+        let path = path.to_str().unwrap();
+        let raw = r#"{"BackendState":"Running","Self":{"UserID":1},"Peer":{
+            "a":{"ID":"node","DNSName":"friendly.tail.test.","OS":"linux","UserID":1},
+            "b":{"DNSName":"dns.tail.test.","OS":"linux","UserID":1},
+            "c":{"ID":"unknown","OS":"linux","UserID":1,"TailscaleIPs":["100.64.0.8"]},
+            "d":{"ID":"foreign","DNSName":"trusted.foreign.","HostName":"trusted",
+                "OS":"linux","UserID":1,"ShareeNode":true}}}"#;
+        std::fs::write(path, r#"{"hosts":{"node":"alice@dev","dns.tail.test":"bob@dns","unknown":"carol@unknown","trusted":"safe@trusted"}}"#).unwrap();
+        let configured = load_config(path).unwrap();
+        let report = discover_sources(
+            &Cancel::new(),
+            &configured,
+            &Options {
+                config_path: path.into(),
+                ..Options::default()
+            },
+            |_| Ok(Vec::new()),
+            |scope| {
+                tailscale_result(
+                    Ok(CommandResult {
+                        stdout: raw.into(),
+                        ..CommandResult::default()
+                    }),
+                    &configured,
+                    scope,
+                )
+            },
+        )
+        .unwrap();
+        assert!(report.diagnostics.is_empty());
+        let saved = load_config(path).unwrap();
+        assert_eq!(saved.hosts, configured.hosts);
+        assert_eq!(
+            saved.names,
+            BTreeMap::from([("node".into(), "friendly".into())])
+        );
+        std::fs::write(
+            path,
+            r#"{"hosts":{"node":"changed@dev","other":"other"},"names":{"node":"User label"}}"#,
+        )
+        .unwrap();
+        migrate_peer_names(path, &configured, &report.workers, &report.scope).unwrap();
+        let saved = load_config(path).unwrap();
+        assert_eq!(saved.hosts["node"], "changed@dev");
+        assert_eq!(saved.hosts["other"], "other");
+        assert_eq!(saved.names["node"], "User label");
+        std::fs::write(path, r#"{"hosts":{"node":"changed@dev"}}"#).unwrap();
+        migrate_peer_names(path, &configured, &report.workers, &report.scope).unwrap();
+        let saved = load_config(path).unwrap();
+        assert!(saved.names.is_empty());
+        assert_eq!(saved.hosts["node"], "changed@dev");
+    }
+
+    #[test]
+    fn name_migration_merges_concurrent_explicit_name_under_configuration_lock() {
+        use std::os::fd::AsRawFd;
+        let dir = TempDir::new();
+        let path = dir.path().join("cli.json");
+        std::fs::write(&path, r#"{"hosts":{"node":"alice@dev"}}"#).unwrap();
+        let configured = load_config(path.to_str().unwrap()).unwrap();
+        let mut scope = DiscoveryScope::new(&configured, &Options::default()).unwrap();
+        let workers = tailscale_result(
+            Ok(CommandResult {
+                stdout: r#"{"BackendState":"Running","Self":{"UserID":1},"Peer":{
+                "a":{"ID":"node","DNSName":"friendly.tail.test.","OS":"linux","UserID":1}}}"#
+                    .into(),
+                ..CommandResult::default()
+            }),
+            &configured,
+            &mut scope,
+        )
+        .unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.path().join("cli.json.lock"))
+            .unwrap();
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let target = path.clone();
+        let saver = std::thread::spawn(move || {
+            migrate_peer_names(target.to_str().unwrap(), &configured, &workers, &scope)
+        });
+        std::fs::write(
+            &path,
+            r#"{"hosts":{"node":"alice@dev"},"names":{"node":"Chosen by user"}}"#,
+        )
+        .unwrap();
+        drop(lock);
+        saver.join().unwrap().unwrap();
+        let saved = load_config(path.to_str().unwrap()).unwrap();
+        assert_eq!(saved.hosts["node"], "alice@dev");
+        assert_eq!(saved.names["node"], "Chosen by user");
+    }
 
     #[test]
     fn scoped_requests_never_browse_and_explicit_lan_config_survives_saves() {
@@ -532,7 +1219,7 @@ mod tests {
                 panic!("scoped request started LAN discovery")
             })
             .unwrap();
-            assert_eq!(result.0.len(), 1);
+            assert_eq!(result.workers.len(), 1);
         }
         for value in [
             r#"{"lan":[]}"#,
@@ -552,7 +1239,7 @@ mod tests {
         cancel: &Cancel,
         config: &Config,
         opts: &Options,
-    ) -> Result<(Vec<Worker>, String), String> {
+    ) -> Result<DiscoveryReport, String> {
         super::discover_with(cancel, config, opts, |_| Ok(Vec::new()))
     }
 
@@ -1033,7 +1720,11 @@ mod tests {
         );
 
         let hosts = vec!["shared.tail.test".into(), "other.tail.test".into()];
-        let (workers, warning) = discover(
+        let DiscoveryReport {
+            workers,
+            diagnostics,
+            ..
+        } = discover(
             &Cancel::new(),
             &Config::default(),
             &Options {
@@ -1043,7 +1734,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(warning.is_empty());
+        assert!(diagnostics.is_empty());
         assert_eq!(
             workers.iter().map(|worker| &worker.key).collect::<Vec<_>>(),
             hosts.iter().collect::<Vec<_>>()
@@ -1156,13 +1847,17 @@ mod tests {
     }
 
     #[test]
-    fn explicit_hosts_bypass_discovery_and_deduplicate_destinations() {
+    fn explicit_hosts_bypass_discovery_but_respect_ignore() {
         let config = config(
             &[("alias", "user@host"), ("unused", "unused-host")],
             &["alias", "user@host"],
         );
         let cancel = Cancel::new();
-        let (workers, warning) = discover(
+        let DiscoveryReport {
+            workers,
+            diagnostics,
+            ..
+        } = discover(
             &cancel,
             &config,
             &Options {
@@ -1171,11 +1866,9 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(warning.is_empty());
-        assert_eq!(workers.len(), 2);
-        assert_eq!(workers[0], local_worker());
-        assert_eq!(workers[1].key, "user@host");
-        let (workers, _) = discover(
+        assert!(diagnostics.is_empty());
+        assert_eq!(workers, [local_worker()]);
+        let DiscoveryReport { workers, .. } = discover(
             &cancel,
             &config,
             &Options {
@@ -1185,9 +1878,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(workers.len(), 1);
-        assert_eq!(workers[0].key, "alias");
-        let (workers, _) = discover(
+        assert!(workers.is_empty());
+        let DiscoveryReport { workers, .. } = discover(
             &cancel,
             &config,
             &Options {
@@ -1198,7 +1890,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(workers, [local_worker()]);
-        let (workers, _) = discover(
+        let DiscoveryReport { workers, .. } = discover(
             &cancel,
             &config,
             &Options {
@@ -1241,8 +1933,12 @@ mod tests {
             ],
             &["ignore"],
         );
-        let (workers, warning) = discover(&Cancel::new(), &config, &Options::default()).unwrap();
-        assert!(!warning.is_empty());
+        let DiscoveryReport {
+            workers,
+            diagnostics,
+            ..
+        } = discover(&Cancel::new(), &config, &Options::default()).unwrap();
+        assert_eq!(diagnostics[0].code, DiscoveryCode::TailscaleCliMissing);
         assert_eq!(workers.len(), 2);
         assert_eq!(workers[0].key, "local");
         assert_eq!(workers[1].key, "z");
@@ -1264,16 +1960,19 @@ mod tests {
         let mut output = raw.to_owned();
         output.extend(std::iter::repeat_n(' ', DISCOVERY_OUTPUT_LIMIT - raw.len()));
         std::fs::write(&inventory, &output).unwrap();
-        let (workers, warning) =
-            discover(&Cancel::new(), &Config::default(), &Options::default()).unwrap();
-        assert!(warning.is_empty(), "{warning}");
+        let DiscoveryReport {
+            workers,
+            diagnostics,
+            ..
+        } = discover(&Cancel::new(), &Config::default(), &Options::default()).unwrap();
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
         assert_eq!(workers, [local_worker()]);
 
         output.push(' ');
         std::fs::write(&inventory, &output).unwrap();
-        let (_, warning) =
+        let DiscoveryReport { diagnostics, .. } =
             discover(&Cancel::new(), &Config::default(), &Options::default()).unwrap();
-        assert!(!warning.is_empty());
+        assert_eq!(diagnostics[0].code, DiscoveryCode::TailscaleMalformed);
     }
 
     #[test]
@@ -1306,9 +2005,12 @@ mod tests {
                 }}}}"#
             );
             std::fs::write(&inventory, raw).unwrap();
-            let (workers, warning) =
-                discover(&Cancel::new(), &Config::default(), &Options::default()).unwrap();
-            assert!(warning.is_empty(), "{warning}");
+            let DiscoveryReport {
+                workers,
+                diagnostics,
+                ..
+            } = discover(&Cancel::new(), &Config::default(), &Options::default()).unwrap();
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
             assert_eq!(workers.len(), 1 + usize::from(eligible), "{own}");
             assert_eq!(workers[0], local_worker());
             if eligible {
@@ -1327,9 +2029,12 @@ mod tests {
                 ],
                 &["ignored.tail.test"],
             );
-            let (workers, warning) =
-                discover(&Cancel::new(), &configured, &Options::default()).unwrap();
-            assert!(warning.is_empty(), "{warning}");
+            let DiscoveryReport {
+                workers,
+                diagnostics,
+                ..
+            } = discover(&Cancel::new(), &configured, &Options::default()).unwrap();
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
             let mut expected = vec![local_worker()];
             if eligible {
                 expected.push(Worker {

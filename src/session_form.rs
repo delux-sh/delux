@@ -13,6 +13,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     directory_completion::DirectoryCompletion,
     display::display,
+    groups::{Group, GroupId},
     launcher::{InstalledLaunchers, LaunchMode, Launcher},
     theme::{self, Tint},
     tmux::NewSession,
@@ -75,6 +76,7 @@ enum Availability {
 enum Field {
     Name,
     Directory,
+    Group,
     Start,
     Profile,
     Command,
@@ -87,6 +89,7 @@ impl Field {
         match self {
             Self::Name => "Name",
             Self::Directory => "Directory",
+            Self::Group => "Group (optional)",
             Self::Start => "Start",
             Self::Profile => "OMP profile (optional)",
             Self::Command => "Custom command",
@@ -102,29 +105,19 @@ impl Field {
 
     fn hint(self) -> &'static str {
         match self {
-            Self::Name => "Name: the tmux session name; Enter moves to Directory.",
-            Self::Directory => {
-                "Directory: ~, ~/path, or an absolute path on that computer; Tab completes."
-            }
-            Self::Start => "Start: ↑/↓ moves; Space selects; Enter selects and advances.",
-            Self::Profile => {
-                "Profile: a named OMP profile; blank uses OMP's default profile or environment."
-            }
-            Self::Command => {
-                "Command: runs exactly as typed in the shell there; when it ends, the session may end."
-            }
-            Self::SaveDefault => {
-                "Space toggles. Saved once this session is created; later new sessions start this way."
-            }
-            Self::Create => {
-                "Enter or Space creates and attaches. ↑ returns to settings; Esc cancels."
-            }
+            Self::Name => "Name: tmux session name · Enter: Directory",
+            Self::Directory => "Directory: ~ or absolute path · Tab completes",
+            Self::Group => "Group: ↑↓ highlight · Space/Enter select",
+            Self::Start => "Start: ↑↓ highlight · Space/Enter select",
+            Self::Profile => "Profile: blank uses OMP's default.",
+            Self::Command => "Command: runs in the shell on this computer.",
+            Self::SaveDefault => "Space: toggle · Saved after creation.",
+            Self::Create => "Enter/Space: create and attach · Esc: cancel",
         }
     }
 }
 
-const NAVIGATION_HINT: &str =
-    "↑/↓ move between fields · Enter advances / activates · Create session when ready.";
+const NAVIGATION_HINT: &str = "↑↓ fields · Tab next · Esc cancel";
 
 /// The lifecycle of one Tab completion. Any edit of the Directory input
 /// discards it, so a reply only ever applies to the exact text it was asked for.
@@ -148,6 +141,11 @@ pub struct SessionForm {
     pub error: String,
     name: String,
     directory: String,
+    groups: Vec<Group>,
+    groups_enabled: bool,
+    /// Zero is Ungrouped; other indices address the catalog captured at opening.
+    group_selected: usize,
+    group_choice: usize,
     /// Profile and command drafts survive changing Start. Submission uses only
     /// fields for the selected mode; saving discards the rest.
     launcher: Launcher,
@@ -164,6 +162,19 @@ pub struct SessionForm {
 }
 
 impl SessionForm {
+    pub(crate) fn submitted_origin(&self, submitted: i64) -> crate::continuity::Origin {
+        crate::continuity::Origin {
+            mode: mode_label(self.launcher.mode).into(),
+            profile: if matches!(self.launcher.mode, LaunchMode::Omp | LaunchMode::ResumeOmp) {
+                self.launcher.profile.clone()
+            } else {
+                String::new()
+            },
+            directory: self.directory.clone(),
+            submitted,
+        }
+    }
+
     /// `launcher` seeds the Start choice (the saved default, or Shell); the
     /// Use-as-default checkbox always starts unchecked.
     pub fn new(worker: Worker, directory: String, launcher: Launcher) -> Self {
@@ -177,6 +188,10 @@ impl SessionForm {
             } else {
                 directory
             },
+            groups: Vec::new(),
+            groups_enabled: false,
+            group_selected: 0,
+            group_choice: 0,
             start_choice: launcher.mode,
             launcher,
             save_default: false,
@@ -188,13 +203,75 @@ impl SessionForm {
         }
     }
 
+    pub(crate) fn with_groups(mut self, groups: Vec<Group>, selected: Option<GroupId>) -> Self {
+        self.groups_enabled = true;
+        self.group_selected = selected
+            .and_then(|id| groups.iter().position(|group| group.id == id))
+            .map_or(0, |index| index + 1);
+        self.group_choice = self.group_selected;
+        self.groups = groups;
+        self
+    }
+
+    pub(crate) fn disable_groups(&mut self) {
+        self.groups_enabled = false;
+        self.groups.clear();
+        self.group_selected = 0;
+        self.group_choice = 0;
+        if self.field == Field::Group {
+            self.field = Field::Start;
+        }
+    }
+
+    pub(crate) fn selected_group(&self) -> Option<GroupId> {
+        self.group_selected
+            .checked_sub(1)
+            .map(|index| self.groups[index].id)
+    }
+
+    fn group_name(&self, choice: usize) -> &str {
+        if choice == 0 {
+            "Ungrouped"
+        } else {
+            &self.groups[choice - 1].name
+        }
+    }
+
     /// The controls in traversal order for the current Start choice. Start can
     /// only change while it is focused, so the focused field is always listed.
     fn fields(&self) -> &'static [Field] {
+        if !self.groups_enabled {
+            return match self.launcher.mode {
+                LaunchMode::Shell | LaunchMode::Claude | LaunchMode::Codex => &[
+                    Field::Name,
+                    Field::Directory,
+                    Field::Start,
+                    Field::SaveDefault,
+                    Field::Create,
+                ],
+                LaunchMode::Omp | LaunchMode::ResumeOmp => &[
+                    Field::Name,
+                    Field::Directory,
+                    Field::Start,
+                    Field::Profile,
+                    Field::SaveDefault,
+                    Field::Create,
+                ],
+                LaunchMode::Custom => &[
+                    Field::Name,
+                    Field::Directory,
+                    Field::Start,
+                    Field::Command,
+                    Field::SaveDefault,
+                    Field::Create,
+                ],
+            };
+        }
         match self.launcher.mode {
             LaunchMode::Shell | LaunchMode::Claude | LaunchMode::Codex => &[
                 Field::Name,
                 Field::Directory,
+                Field::Group,
                 Field::Start,
                 Field::SaveDefault,
                 Field::Create,
@@ -202,6 +279,7 @@ impl SessionForm {
             LaunchMode::Omp | LaunchMode::ResumeOmp => &[
                 Field::Name,
                 Field::Directory,
+                Field::Group,
                 Field::Start,
                 Field::Profile,
                 Field::SaveDefault,
@@ -210,6 +288,7 @@ impl SessionForm {
             LaunchMode::Custom => &[
                 Field::Name,
                 Field::Directory,
+                Field::Group,
                 Field::Start,
                 Field::Command,
                 Field::SaveDefault,
@@ -251,6 +330,12 @@ impl SessionForm {
             return None;
         }
         match key.code {
+            KeyCode::Enter | KeyCode::Char(' ') if self.field == Field::Group => {
+                self.group_selected = self.group_choice;
+                if key.code == KeyCode::Enter {
+                    self.step(true);
+                }
+            }
             KeyCode::Enter | KeyCode::Char(' ') if self.field == Field::Start => {
                 if self.note_for(self.start_choice).is_none() {
                     self.launcher.mode = self.start_choice;
@@ -292,6 +377,8 @@ impl SessionForm {
             }
             KeyCode::Down if self.field == Field::Start => self.move_choice(true),
             KeyCode::Up if self.field == Field::Start => self.move_choice(false),
+            KeyCode::Down if self.field == Field::Group => self.move_group_choice(true),
+            KeyCode::Up if self.field == Field::Group => self.move_group_choice(false),
             KeyCode::Enter | KeyCode::Tab | KeyCode::Down => self.step(true),
             KeyCode::Up => self.step(false),
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
@@ -393,6 +480,9 @@ impl SessionForm {
         if self.field == Field::Start {
             self.start_choice = self.launcher.mode;
         }
+        if self.field == Field::Group {
+            self.group_choice = self.group_selected;
+        }
     }
 
     fn move_choice(&mut self, forward: bool) {
@@ -416,8 +506,17 @@ impl SessionForm {
         }
     }
 
-    /// Text typed or pasted goes into the focused input; the Start choice and
-    /// the checkbox never react to it.
+    fn move_group_choice(&mut self, forward: bool) {
+        if forward && self.group_choice < self.groups.len() {
+            self.group_choice += 1;
+        } else if !forward && self.group_choice > 0 {
+            self.group_choice -= 1;
+        } else {
+            self.step(forward);
+        }
+    }
+
+    /// Text typed or pasted goes only into the focused text input.
     pub fn paste(&mut self, text: &str) {
         if self.busy || self.confirming_directory() {
             return;
@@ -437,7 +536,7 @@ impl SessionForm {
             Field::Directory => (&mut self.directory, 4096),
             Field::Profile => (&mut self.launcher.profile, 64),
             Field::Command => (&mut self.launcher.command, 4096),
-            Field::Start | Field::SaveDefault | Field::Create => return None,
+            Field::Group | Field::Start | Field::SaveDefault | Field::Create => return None,
         })
     }
 
@@ -447,7 +546,7 @@ impl SessionForm {
             Field::Directory => &self.directory,
             Field::Profile => &self.launcher.profile,
             Field::Command => &self.launcher.command,
-            Field::Start | Field::SaveDefault | Field::Create => "",
+            Field::Group | Field::Start | Field::SaveDefault | Field::Create => "",
         }
     }
 
@@ -747,10 +846,82 @@ impl SessionForm {
         }
     }
 
+    fn render_groups(&self, frame: &mut Frame, area: Rect, tint: Tint) {
+        let focused = self.field == Field::Group;
+        let highlighted = if focused {
+            self.group_choice
+        } else {
+            self.group_selected
+        };
+        let mut y = area.y;
+        let mut rows = area.height;
+        if rows > 1 {
+            let label: Cow<'_, str> = if focused {
+                format!(
+                    "Group (optional) · selected: {}",
+                    display(
+                        self.group_name(self.group_selected),
+                        usize::from(area.width)
+                    )
+                )
+                .into()
+            } else if self.groups.is_empty() {
+                "Group (optional) · no groups yet".into()
+            } else {
+                format!("Group (optional) · {} available", self.groups.len()).into()
+            };
+            frame.render_widget(
+                Paragraph::new(label).style(if focused {
+                    tint.heading()
+                } else {
+                    tint.secondary()
+                }),
+                Rect::new(area.x, y, area.width, 1),
+            );
+            y += 1;
+            rows -= 1;
+        }
+        let first = highlighted.saturating_sub(usize::from(rows).saturating_sub(1));
+        for (row, choice) in (first..=self.groups.len())
+            .take(usize::from(rows))
+            .enumerate()
+        {
+            let pointer = if focused && choice == highlighted {
+                "›"
+            } else {
+                " "
+            };
+            let mark = if choice == self.group_selected {
+                "•"
+            } else {
+                " "
+            };
+            let text = format!(
+                "{pointer} ({mark}) {}",
+                display(
+                    self.group_name(choice),
+                    usize::from(area.width.saturating_sub(6))
+                )
+            );
+            frame.render_widget(
+                Paragraph::new(text).style(if focused && choice == highlighted {
+                    tint.selected()
+                } else {
+                    tint.text()
+                }),
+                Rect::new(area.x, y + row as u16, area.width, 1),
+            );
+        }
+    }
+
     /// One control: its label when `area` has two rows, then its row.
     fn render_field(&self, frame: &mut Frame, field: Field, area: Rect, tint: Tint) {
         if field == Field::Start {
             self.render_choices(frame, area, tint);
+            return;
+        }
+        if field == Field::Group {
+            self.render_groups(frame, area, tint);
             return;
         }
         let focused = field == self.field;
@@ -773,7 +944,7 @@ impl SessionForm {
             tint.text()
         };
         match field {
-            Field::Start => unreachable!("Start renders its inline choices above"),
+            Field::Group | Field::Start => unreachable!("choices render above"),
             Field::SaveDefault => frame.render_widget(
                 Paragraph::new(if self.save_default {
                     "[x] Use as default for new sessions"
@@ -945,6 +1116,8 @@ impl SessionForm {
         let control_height = |field: Field| {
             if field == Field::Start {
                 start_rows.min(available)
+            } else if field == Field::Group && self.field == Field::Group {
+                (self.groups.len() + 2).min(4).min(usize::from(available)) as u16
             } else if compact {
                 1
             } else {
@@ -1135,7 +1308,7 @@ mod tests {
 
     /// Move focus down until `field` is focused, failing if it is not listed.
     fn focus(form: &mut SessionForm, field: Field) {
-        for _ in 0..MODES.len() + 6 {
+        for _ in 0..MODES.len() + form.groups.len() + 7 {
             if form.field == field {
                 return;
             }
@@ -1226,6 +1399,124 @@ mod tests {
         assert_eq!(session.command, "");
         assert!(!session.create_directory);
         assert_eq!(form.launcher_to_save(), None);
+    }
+
+    fn groups() -> Vec<Group> {
+        vec![
+            Group {
+                id: GroupId(7),
+                name: "Work".into(),
+            },
+            Group {
+                id: GroupId(42),
+                name: "Study".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn group_is_optional_with_an_empty_catalog_or_no_initial_selection() {
+        for groups in [Vec::new(), groups()] {
+            let mut form = form().with_groups(groups, None);
+            form.paste("work");
+            assert_eq!(form.selected_group(), None);
+            let (text, _) = rendered(&form, 80, 24);
+            let directory = text.find("Directory").unwrap();
+            let group = text.find("Group (optional)").unwrap();
+            let start = text.find("Start").unwrap();
+            assert!(directory < group && group < start, "{text}");
+            assert!(text.contains("(•) Ungrouped"), "{text}");
+            focus(&mut form, Field::Group);
+            form.key(key(KeyCode::Enter));
+            assert_eq!(form.selected_group(), None);
+            assert_eq!(submit(&mut form).unwrap().name, "work");
+            assert_eq!(form.selected_group(), None);
+            assert_eq!(form.launcher_to_save(), None);
+        }
+    }
+
+    #[test]
+    fn group_choices_commit_only_with_space_or_enter_and_can_return_to_ungrouped() {
+        let mut form = form().with_groups(groups(), None);
+        form.paste("work");
+        focus(&mut form, Field::Group);
+        form.key(key(KeyCode::Down));
+        form.paste("ignored");
+        assert_eq!(form.selected_group(), None);
+        form.key(key(KeyCode::Tab));
+        assert_eq!(form.field, Field::Start);
+        assert_eq!(form.selected_group(), None);
+        form.key(key(KeyCode::Up));
+        form.key(key(KeyCode::Down));
+        form.key(key(KeyCode::Char(' ')));
+        assert_eq!(form.field, Field::Group);
+        assert_eq!(form.selected_group(), Some(GroupId(7)));
+        form.key(key(KeyCode::Down));
+        let (text, _) = rendered(&form, 80, 24);
+        assert!(text.contains("selected: Work"), "{text}");
+        assert!(text.contains("› ( ) Study"), "{text}");
+        form.key(key(KeyCode::Enter));
+        assert_eq!(form.field, Field::Start);
+        assert_eq!(form.selected_group(), Some(GroupId(42)));
+        form.key(key(KeyCode::Up));
+        form.key(key(KeyCode::Up));
+        form.key(key(KeyCode::Up));
+        form.key(key(KeyCode::Enter));
+        assert_eq!(form.selected_group(), None);
+        assert_eq!(submit(&mut form).unwrap().name, "work");
+        assert_eq!(form.launcher_to_save(), None);
+    }
+
+    #[test]
+    fn contextual_group_uses_its_id_and_cancel_does_not_commit_highlight() {
+        let mut catalog = groups();
+        catalog[0].name = "Same name".into();
+        catalog[1].name = "Same name".into();
+        let mut form = form().with_groups(catalog, Some(GroupId(42)));
+        assert_eq!(form.selected_group(), Some(GroupId(42)));
+        focus(&mut form, Field::Group);
+        form.key(key(KeyCode::Up));
+        for cancel in [
+            key(KeyCode::Esc),
+            key(KeyCode::BackTab),
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            assert!(matches!(form.key(cancel), Some(FormAction::Cancel)));
+            assert_eq!(form.selected_group(), Some(GroupId(42)));
+        }
+        form.key(key(KeyCode::Enter));
+        assert_eq!(form.selected_group(), Some(GroupId(7)));
+    }
+
+    #[test]
+    fn group_focus_scrolls_large_catalogs_and_selected_name_stays_visible() {
+        let groups = (0..20)
+            .map(|index| Group {
+                id: GroupId(index + 100),
+                name: format!("Project {index}"),
+            })
+            .collect();
+        let mut form = form_with(installed(true, true, true), Launcher::default())
+            .with_groups(groups, Some(GroupId(118)));
+        focus(&mut form, Field::Group);
+        form.key(key(KeyCode::Down));
+        for (width, height) in [(24, 3), (40, 6), (80, 24)] {
+            let (text, _) = rendered(&form, width, height);
+            assert!(text.contains("› ( ) Project 19"), "{text}");
+        }
+        form.key(key(KeyCode::Char(' ')));
+        let (text, _) = rendered(&form, 24, 3);
+        assert!(text.contains("› (•) Project 19"), "{text}");
+        form.key(key(KeyCode::Enter));
+        for field in [Field::Start, Field::Create] {
+            focus(&mut form, field);
+            let (text, _) = rendered(&form, 80, 24);
+            assert!(text.contains("Group (optional)"), "{text}");
+            assert!(text.contains("(•) Project 19"), "{text}");
+            assert!(text.contains("Create session"), "{text}");
+        }
+        assert_eq!(form.selected_group(), Some(GroupId(119)));
     }
 
     #[test]
@@ -1456,7 +1747,7 @@ mod tests {
 
     #[test]
     fn submitted_form_refuses_repeats_and_edits_but_allows_cancel() {
-        let mut form = form();
+        let mut form = form().with_groups(groups(), Some(GroupId(42)));
         form.paste("work");
         focus(&mut form, Field::SaveDefault);
         form.key(key(KeyCode::Char(' ')));
@@ -1484,6 +1775,7 @@ mod tests {
         assert_eq!(form.name, "work");
         assert_eq!(form.launcher, Launcher::default());
         assert!(form.launcher_to_save().is_some());
+        assert_eq!(form.selected_group(), Some(GroupId(42)));
         for cancel in [
             key(KeyCode::Esc),
             key(KeyCode::BackTab),
@@ -1491,11 +1783,13 @@ mod tests {
             KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
         ] {
             assert!(matches!(form.key(cancel), Some(FormAction::Cancel)));
+            assert_eq!(form.selected_group(), Some(GroupId(42)));
         }
         // A failed attempt hands the form back with nothing lost.
         form.busy = false;
         form.error = "Computer is no longer ready.".into();
         assert!(form.save_default);
+        assert_eq!(form.selected_group(), Some(GroupId(42)));
         focus(&mut form, Field::SaveDefault);
         form.key(key(KeyCode::Char(' ')));
         assert!(!form.save_default);
