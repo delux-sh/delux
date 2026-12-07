@@ -58,7 +58,7 @@ delux attach dev-box project   # full-terminal attachment, without the picker
 
 LAN discovery works without Tailscale. Use `--local` to skip network discovery, or `--host` to use an explicit SSH destination instead of discovery. You can repeat `--host` and add `--no-local` to show only remote computers. See `delux --help` for all options.
 
-Explicit `--host` destinations still respect configured `ignore` rules; remove the matching exclusion to include one. A picker discovery or configuration error leaves the picker open with a warning and unverified computers rather than exiting. Repair the configuration or connection and press `r` to check again.
+Explicit `--host` destinations respect configured `ignore` rules; remove the matching exclusion to include one. After the picker opens, a discovery error or a configuration error found during a rescan leaves it open with a warning and unverified computers. A configuration file that is invalid at launch still stops Delux with an error. Repair the configuration or connection and press `r` to check again.
 
 Automatic Tailscale discovery includes only untagged, unshared computers whose known owner matches this computer's known owner. Add other computers explicitly with configured `hosts` or `--host`.
 
