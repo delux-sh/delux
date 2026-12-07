@@ -34,6 +34,10 @@ final class SSHTransport {
         try TmuxProtocol.parseInventory(await execute(TmuxProtocol.shell(TmuxProtocol.inventory)))
     }
 
+    func tailscaleStatus() async throws -> Data {
+        try await execute(TailnetDiscovery.command)
+    }
+
     func sessionPreview(_ session: RemoteSession, paneID: String? = nil) async throws -> String {
         let data = try await execute(TmuxProtocol.preview(session, paneID: paneID))
         guard data != Data("DELUX_STALE\n".utf8) else {
