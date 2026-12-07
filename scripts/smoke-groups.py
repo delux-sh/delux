@@ -258,6 +258,9 @@ class Journey:
         self.record("keys", keys=keys)
         for key in keys:
             self.control(self.viewer, "send-keys", "-t", "picker:0.0", key)
+            if key == "Escape":
+                # ESC and a key read together parse as Alt+key; deliver them separately.
+                time.sleep(0.1)
 
     def text(self, text):
         self.record("text-input", text=text)
