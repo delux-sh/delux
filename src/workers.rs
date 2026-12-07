@@ -345,13 +345,63 @@ fn write_host_mapping(
     })
 }
 
+#[cfg(target_os = "macos")]
+fn local_network_name() -> Option<String> {
+    use std::ffi::{CStr, c_char, c_void};
+
+    #[link(name = "SystemConfiguration", kind = "framework")]
+    unsafe extern "C" {
+        fn SCDynamicStoreCopyLocalHostName(store: *const c_void) -> *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringGetCString(
+            string: *const c_void,
+            buffer: *mut c_char,
+            size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(value: *const c_void);
+    }
+
+    // SAFETY: a null store requests the system's current local network name.
+    let name = unsafe { SCDynamicStoreCopyLocalHostName(std::ptr::null()) };
+    if name.is_null() {
+        return None;
+    }
+    let mut buffer = [0 as c_char; 256];
+    // SAFETY: name is an owned CFString; the writable buffer has the given size.
+    let converted = unsafe {
+        let converted = CFStringGetCString(
+            name,
+            buffer.as_mut_ptr(),
+            buffer.len() as isize,
+            0x0800_0100, // kCFStringEncodingUTF8
+        );
+        CFRelease(name);
+        converted != 0
+    };
+    if !converted {
+        return None;
+    }
+    // SAFETY: successful CFStringGetCString conversion NUL-terminates the buffer.
+    let name = unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_str().ok()?;
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 pub fn local_worker() -> Worker {
-    let system = rustix::system::uname();
-    let hostname = system.nodename().to_bytes();
-    let name = hostname.strip_suffix(b".local").unwrap_or(hostname);
+    #[cfg(target_os = "macos")]
+    let preferred_name = local_network_name();
+    #[cfg(not(target_os = "macos"))]
+    let preferred_name: Option<String> = None;
+    let name = preferred_name.unwrap_or_else(|| {
+        let system = rustix::system::uname();
+        let hostname = system.nodename().to_bytes();
+        String::from_utf8_lossy(hostname.strip_suffix(b".local").unwrap_or(hostname)).into_owned()
+    });
     Worker {
         key: "local".into(),
-        name: String::from_utf8_lossy(name).into_owned(),
+        name,
         destination: None,
         online: Some(true),
     }
