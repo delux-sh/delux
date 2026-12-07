@@ -389,19 +389,20 @@ fn local_network_name() -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
-pub fn local_worker() -> Worker {
+fn local_name() -> String {
     #[cfg(target_os = "macos")]
-    let preferred_name = local_network_name();
-    #[cfg(not(target_os = "macos"))]
-    let preferred_name: Option<String> = None;
-    let name = preferred_name.unwrap_or_else(|| {
-        let system = rustix::system::uname();
-        let hostname = system.nodename().to_bytes();
-        String::from_utf8_lossy(hostname.strip_suffix(b".local").unwrap_or(hostname)).into_owned()
-    });
+    if let Some(name) = local_network_name() {
+        return name;
+    }
+    let system = rustix::system::uname();
+    let hostname = system.nodename().to_bytes();
+    String::from_utf8_lossy(hostname.strip_suffix(b".local").unwrap_or(hostname)).into_owned()
+}
+
+pub fn local_worker() -> Worker {
     Worker {
         key: "local".into(),
-        name,
+        name: local_name(),
         destination: None,
         online: Some(true),
     }
