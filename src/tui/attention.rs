@@ -190,6 +190,7 @@ impl Picker {
                 && (query.is_empty()
                     || matches(&session.name)
                     || matches(&entry.worker.name)
+                    || self.matches_group(&entry.worker.key, &session.name, query)
                     || entry.worker.destination.as_deref().is_some_and(matches))
             {
                 let mut row = Row::new(RowKind::AttentionSession, i, j);
@@ -269,7 +270,15 @@ impl Picker {
                     self.entries.iter().any(|entry| entry.worker.key == *key)
                 }
                 Selection::None => true,
-                Selection::Session { .. } => false,
+                Selection::Session { .. }
+                | Selection::Group(_)
+                | Selection::Grouped { .. }
+                | Selection::Pinned(_)
+                | Selection::Cached(_, _, _)
+                | Selection::Reconnect { .. }
+                | Selection::SessionHistory(_)
+                | Selection::CreateSession(_)
+                | Selection::CreateGroup => false,
             };
             if retained {
                 self.cursor = self.rows.iter().copied().position(Self::selectable);

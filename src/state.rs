@@ -1,4 +1,5 @@
 use crate::files::{FILE_LIMIT, read_utf8, read_utf8_with_limit, xdg_path};
+use crate::groups::{Catalog, Change as GroupChange};
 use crate::launcher::Launcher;
 use serde::{Deserialize, Serialize};
 use std::fs::{DirBuilder, OpenOptions};
@@ -26,6 +27,10 @@ pub struct State {
     /// Hosts where recording may still be enabled; retained until Disable succeeds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_recorders: Vec<WorkspaceHost>,
+    #[serde(skip)]
+    pub groups: Catalog,
+    #[serde(skip)]
+    pub storage_errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +89,7 @@ pub struct SavedWorkspace {
 
 #[derive(Clone, Copy)]
 pub(crate) enum StateChange<'a> {
+    Groups(GroupChange<'a>),
     TogglePin {
         worker: &'a str,
         session: &'a str,
@@ -114,19 +120,69 @@ pub fn load_state(path: &str) -> Result<State, String> {
     })
 }
 
+pub(crate) fn load_picker_state(path: &str) -> Result<State, String> {
+    if let Ok(state) = load_state(path) {
+        return Ok(state);
+    }
+    let target = write_target(Path::new(path))?;
+    let path = target.to_str().ok_or("State path is not valid UTF-8")?;
+    let mut state = match read_preferences(path) {
+        Ok(state) => state,
+        Err(error) => State {
+            storage_errors: vec![format!("{path}: {error}")],
+            ..State::default()
+        },
+    };
+    if let Err(error) = read_recovery(path, &mut state) {
+        state.workspaces.clear();
+        state.storage_errors.push(error);
+    }
+    match read_groups(&format!("{path}.groups.json")) {
+        Ok(groups) => state.groups = groups,
+        Err(error) => state.storage_errors.push(error),
+    }
+    Ok(state)
+}
+
 fn read_state(path: &str) -> Result<State, String> {
     let target = write_target(Path::new(path))?;
     let path = target
         .to_str()
         .ok_or_else(|| "State path is not valid UTF-8".to_owned())?;
+    let mut state = read_legacy_state(path)?;
+    state.groups = read_groups(&format!("{path}.groups.json"))?;
+    Ok(state)
+}
+
+fn read_groups(path: &str) -> Result<Catalog, String> {
+    let target = write_target(Path::new(path))?;
+    let target = target
+        .to_str()
+        .ok_or_else(|| "Group catalog path is not valid UTF-8".to_owned())?;
+    let Some(raw) = read_utf8(target, "Group catalog")? else {
+        return Ok(Catalog::default());
+    };
+    let catalog: Catalog = serde_json::from_str(&raw)
+        .map_err(|error| format!("{target}: invalid group catalog: {error}"))?;
+    catalog
+        .validate()
+        .map_err(|error| format!("{target}: invalid group catalog: {error}"))?;
+    Ok(catalog)
+}
+
+fn read_legacy_state(path: &str) -> Result<State, String> {
     let mut state = read_preferences(path)?;
+    read_recovery(path, &mut state)?;
+    Ok(state)
+}
+
+fn read_recovery(path: &str, state: &mut State) -> Result<(), String> {
     let catalog = format!("{path}.workspaces.json");
     if let Some(raw) = read_utf8_with_limit(&catalog, &catalog, WORKSPACE_LIMIT)? {
         state.workspaces = serde_json::from_str(&raw)
             .map_err(|error| format!("{catalog}: invalid workspace catalog: {error}"))?;
     }
-    validate_workspaces(&state)?;
-    Ok(state)
+    validate_workspaces(state)
 }
 
 fn read_preferences(path: &str) -> Result<State, String> {
@@ -184,12 +240,72 @@ fn validate_workspaces(state: &State) -> Result<(), String> {
 
 /// Applies one operation to fresh state under a stable, cross-process lock.
 pub(crate) fn update_state(path: &str, change: StateChange<'_>) -> Result<State, String> {
+    if matches!(
+        change,
+        StateChange::MergeWorkspaces { .. } | StateChange::ForgetWorkspace { .. }
+    ) {
+        let target = write_target(Path::new(path))?;
+        let target = target.to_str().ok_or("State path is not valid UTF-8")?;
+        return locked_update_with_limit(
+            &format!("{target}.workspaces.json"),
+            WORKSPACE_LIMIT,
+            |catalog_target| {
+                let mut state = load_picker_state(target)?;
+                if let Some(raw) =
+                    read_utf8_with_limit(catalog_target, catalog_target, WORKSPACE_LIMIT)?
+                {
+                    state.workspaces = serde_json::from_str(&raw).map_err(|error| {
+                        format!("{catalog_target}: invalid workspace catalog: {error}")
+                    })?;
+                }
+                validate_workspaces(&state)?;
+                state.apply(change)?;
+                validate_workspaces(&state)?;
+                let raw =
+                    serde_json::to_vec(&state.workspaces).map_err(|error| error.to_string())?;
+                Ok((state, raw))
+            },
+        );
+    }
+    if let StateChange::Groups(change) = change {
+        let target = write_target(Path::new(path))?;
+        let target = target
+            .to_str()
+            .ok_or_else(|| "State path is not valid UTF-8".to_owned())?;
+        return locked_update(&format!("{target}.groups.json"), |catalog_target| {
+            let mut state = load_picker_state(target)?;
+            state.groups = read_groups(catalog_target)?;
+            state.apply(StateChange::Groups(change))?;
+            let mut raw = serde_json::to_vec_pretty(&state.groups)
+                .map_err(|error| format!("Serialize group catalog: {error}"))?;
+            raw.push(b'\n');
+            Ok((state, raw))
+        });
+    }
     locked_update(path, |target| {
-        let mut state = load_state(target)?;
+        let mut state = read_preferences(target)?;
+        let has_legacy_records = !state.workspaces.is_empty();
+        let recovery_change = matches!(
+            change,
+            StateChange::RememberWorkspaceHost(_)
+                | StateChange::WorkspaceRecorderDisabled(_)
+                | StateChange::SetWorkspacesEnabled(_)
+        );
+        if let Err(error) = read_recovery(target, &mut state) {
+            if recovery_change || has_legacy_records {
+                return Err(error);
+            }
+            state.workspaces.clear();
+            state.storage_errors.push(error);
+        }
+        match read_groups(&format!("{target}.groups.json")) {
+            Ok(groups) => state.groups = groups,
+            Err(error) => state.storage_errors.push(error),
+        }
         if let StateChange::SetLauncher(launcher) = change {
             launcher.validate()?;
         }
-        state.apply(change);
+        state.apply(change)?;
         validate_workspaces(&state)?;
         let mut raw = serde_json::to_vec_pretty(&state)
             .map_err(|error| format!("Serialize picker state: {error}"))?;
@@ -198,17 +314,27 @@ pub(crate) fn update_state(path: &str, change: StateChange<'_>) -> Result<State,
             return Err("Picker preferences exceed 64 KiB; nothing was written".into());
         }
         let catalog = format!("{target}.workspaces.json");
-        if matches!(
-            change,
-            StateChange::MergeWorkspaces { .. } | StateChange::ForgetWorkspace { .. }
-        ) || (!state.workspaces.is_empty() && !Path::new(&catalog).exists())
-        {
-            let records = serde_json::to_vec(&state.workspaces)
-                .map_err(|error| format!("Serialize workspace catalog: {error}"))?;
-            let catalog = write_target(Path::new(&catalog))?;
-            // Commit the catalog first: an interrupted legacy migration can then
-            // safely reload it even if preferences still contain the old records.
-            atomic_write_target(&catalog, &records, WORKSPACE_LIMIT)?;
+        if !state.workspaces.is_empty() && !Path::new(&catalog).exists() {
+            state.workspaces =
+                locked_update_with_limit(&catalog, WORKSPACE_LIMIT, |catalog_target| {
+                    let records = if let Some(raw) =
+                        read_utf8_with_limit(catalog_target, catalog_target, WORKSPACE_LIMIT)?
+                    {
+                        serde_json::from_str::<Vec<SavedWorkspace>>(&raw).map_err(|error| {
+                            format!("{catalog_target}: invalid workspace catalog: {error}")
+                        })?
+                    } else {
+                        state.workspaces.clone()
+                    };
+                    let checked = State {
+                        workspaces: records,
+                        ..State::default()
+                    };
+                    validate_workspaces(&checked)?;
+                    let raw = serde_json::to_vec(&checked.workspaces)
+                        .map_err(|error| error.to_string())?;
+                    Ok((checked.workspaces, raw))
+                })?;
         }
         Ok((state, raw))
     })
@@ -221,6 +347,14 @@ pub(crate) fn update_state(path: &str, change: StateChange<'_>) -> Result<State,
 /// mixing one file's contents into another.
 pub(crate) fn locked_update<T>(
     path: &str,
+    update: impl FnOnce(&str) -> Result<(T, Vec<u8>), String>,
+) -> Result<T, String> {
+    locked_update_with_limit(path, FILE_LIMIT, update)
+}
+
+pub(crate) fn locked_update_with_limit<T>(
+    path: &str,
+    limit: usize,
     update: impl FnOnce(&str) -> Result<(T, Vec<u8>), String>,
 ) -> Result<T, String> {
     let target = write_target(Path::new(path))?;
@@ -248,7 +382,7 @@ pub(crate) fn locked_update<T>(
         }
     }
     let (value, raw) = update(target_path)?;
-    atomic_write_target(&target, &raw, FILE_LIMIT)?;
+    atomic_write_target(&target, &raw, limit)?;
     Ok(value)
 }
 
@@ -315,8 +449,9 @@ fn atomic_write_target(target: &Path, raw: &[u8], limit: usize) -> Result<(), St
 }
 
 impl State {
-    pub(crate) fn apply(&mut self, change: StateChange<'_>) {
+    pub(crate) fn apply(&mut self, change: StateChange<'_>) -> Result<(), String> {
         match change {
+            StateChange::Groups(change) => self.groups.apply(change)?,
             StateChange::TogglePin { worker, session } => {
                 self.toggle_pin(worker, session);
             }
@@ -369,6 +504,7 @@ impl State {
                 });
             }
         }
+        Ok(())
     }
 
     pub fn is_pinned(&self, worker: &str, session: &str) -> bool {
@@ -396,6 +532,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::groups::{GroupId, SessionKey};
     use crate::launcher::LaunchMode;
     use crate::test_support::{EnvVar, TempDir, env_read, env_write};
     use std::io::Read;
@@ -966,6 +1103,7 @@ mod tests {
                 }],
             }],
             updated: 78,
+            lineage: None,
         }
     }
 
@@ -1142,5 +1280,715 @@ mod tests {
         let saved = load_state(path).unwrap();
         assert!(!saved.remember_workspaces);
         assert!(saved.workspace_recorders.is_empty() && saved.is_pinned("box", "work"));
+    }
+
+    #[test]
+    fn experimental_groups_toggle_is_durable_and_preserves_local_organization() {
+        let dir = TempDir::new();
+        let path = dir.path().join("state.json");
+        let path = path.to_str().unwrap();
+        let clean = load_state(path).unwrap();
+        assert!(!clean.groups.enabled);
+        assert!(!Path::new(&format!("{path}.groups.json")).exists());
+        update_state(
+            path,
+            StateChange::TogglePin {
+                worker: "box",
+                session: "work",
+            },
+        )
+        .unwrap();
+        let preferences = std::fs::read(path).unwrap();
+        update_state(path, StateChange::Groups(GroupChange::SetEnabled(true))).unwrap();
+        let enabled = update_state(
+            path,
+            StateChange::Groups(GroupChange::Create {
+                name: "Project",
+                sessions: &[SessionKey {
+                    worker: "box".into(),
+                    session: "work".into(),
+                }],
+            }),
+        )
+        .unwrap();
+        let id = enabled.groups.groups[0].id;
+        let saved =
+            update_state(path, StateChange::Groups(GroupChange::ToggleCollapsed(id))).unwrap();
+        assert!(load_state(path).unwrap().groups.enabled);
+        update_state(path, StateChange::Groups(GroupChange::SetEnabled(false))).unwrap();
+        let disabled = load_state(path).unwrap();
+        assert!(!disabled.groups.enabled);
+        assert_eq!(disabled.groups.groups, saved.groups.groups);
+        assert_eq!(disabled.groups.memberships, saved.groups.memberships);
+        assert_eq!(disabled.groups.collapsed, saved.groups.collapsed);
+        assert!(disabled.is_pinned("box", "work"));
+        assert!(!disabled.remember_workspaces);
+        let restored =
+            update_state(path, StateChange::Groups(GroupChange::SetEnabled(true))).unwrap();
+        assert_eq!(restored.groups, saved.groups);
+        assert_eq!(std::fs::read(path).unwrap(), preferences);
+    }
+
+    #[test]
+    fn disabled_groups_reject_a_stale_clients_mutations_under_the_catalog_lock() {
+        let dir = TempDir::new();
+        let path = dir.path().join("state.json");
+        let path = path.to_str().unwrap();
+        update_state(path, StateChange::Groups(GroupChange::SetEnabled(true))).unwrap();
+        let stale = update_state(
+            path,
+            StateChange::Groups(GroupChange::Create {
+                name: "Project",
+                sessions: &[],
+            }),
+        )
+        .unwrap();
+        let id = stale.groups.groups[0].id;
+        let other_path = path.to_owned();
+        std::thread::spawn(move || {
+            update_state(
+                &other_path,
+                StateChange::Groups(GroupChange::SetEnabled(false)),
+            )
+            .unwrap();
+        })
+        .join()
+        .unwrap();
+        assert!(stale.groups.enabled);
+        let catalog = format!("{path}.groups.json");
+        let before = std::fs::read(&catalog).unwrap();
+        for change in [
+            GroupChange::Create {
+                name: "New",
+                sessions: &[],
+            },
+            GroupChange::Rename {
+                id,
+                name: "Renamed",
+            },
+            GroupChange::Delete(id),
+            GroupChange::Assign {
+                sessions: &[SessionKey {
+                    worker: "box".into(),
+                    session: "work".into(),
+                }],
+                group: Some(id),
+            },
+            GroupChange::ToggleCollapsed(id),
+        ] {
+            assert!(update_state(path, StateChange::Groups(change)).is_err());
+            assert_eq!(std::fs::read(&catalog).unwrap(), before);
+        }
+        assert!(!load_state(path).unwrap().groups.enabled);
+    }
+
+    #[test]
+    fn failed_group_toggle_preserves_the_effective_setting_on_restart() {
+        let dir = TempDir::new();
+        let path = dir.path().join("state.json");
+        let path = path.to_str().unwrap();
+        update_state(path, StateChange::Groups(GroupChange::SetEnabled(true))).unwrap();
+        let catalog = format!("{path}.groups.json");
+        let before = std::fs::read(&catalog).unwrap();
+        let lock = format!("{catalog}.lock");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        assert!(update_state(path, StateChange::Groups(GroupChange::SetEnabled(false))).is_err());
+        assert_eq!(std::fs::read(&catalog).unwrap(), before);
+        assert!(load_state(path).unwrap().groups.enabled);
+    }
+
+    #[test]
+    fn group_changes_preserve_legacy_bytes_and_preferences_preserve_group_catalog() {
+        let dir = TempDir::new();
+        let path = dir.path().join("state.json");
+        let path = path.to_str().unwrap();
+        let raw = r#"{
+  "pins": [{"computer":"old","session":"pinned"}],
+  "recent": [{"computer":"old","session":"history"}],
+  "launcher": {"mode":"shell","profile":"","command":""},
+  "remember_workspaces": true,
+  "workspaces": [],
+  "workspace_recorders": [{"key":"old","name":"Old","destination":null}]
+}"#;
+        std::fs::write(path, raw).unwrap();
+        let legacy = load_state(path).unwrap();
+        update_state(path, StateChange::Groups(GroupChange::SetEnabled(true))).unwrap();
+        let sessions = [
+            SessionKey {
+                worker: "local".into(),
+                session: "main".into(),
+            },
+            SessionKey {
+                worker: "remote".into(),
+                session: "main".into(),
+            },
+        ];
+        let saved = update_state(
+            path,
+            StateChange::Groups(GroupChange::Create {
+                name: "Project",
+                sessions: &sessions,
+            }),
+        )
+        .unwrap();
+        let id = saved.groups.groups[0].id;
+        update_state(path, StateChange::Groups(GroupChange::ToggleCollapsed(id))).unwrap();
+        update_state(
+            path,
+            StateChange::Groups(GroupChange::Rename {
+                id,
+                name: "Renamed",
+            }),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), raw);
+        assert!(!Path::new(&format!("{path}.workspaces.json")).exists());
+        let loaded = load_state(path).unwrap();
+        assert_eq!(loaded.pins, legacy.pins);
+        assert_eq!(loaded.recent, legacy.recent);
+        assert_eq!(loaded.launcher, legacy.launcher);
+        assert_eq!(loaded.workspace_recorders, legacy.workspace_recorders);
+        assert!(loaded.remember_workspaces);
+        assert_eq!(loaded.groups.group(id).unwrap().name, "Renamed");
+        assert_eq!(loaded.groups.group_for("local", "main"), Some(id));
+        assert_eq!(loaded.groups.group_for("remote", "main"), Some(id));
+        assert!(loaded.groups.collapsed.contains(&id));
+        let catalog = format!("{path}.groups.json");
+        let group_raw = std::fs::read(&catalog).unwrap();
+        update_state(
+            path,
+            StateChange::TogglePin {
+                worker: "new",
+                session: "pin",
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&catalog).unwrap(), group_raw);
+        assert_eq!(load_state(path).unwrap().groups, loaded.groups);
+        let preferences: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(preferences.get("groups").is_none());
+        update_state(path, StateChange::Groups(GroupChange::Delete(id))).unwrap();
+        let deleted = load_state(path).unwrap();
+        assert!(deleted.groups.group_for("remote", "main").is_none());
+        assert!(deleted.groups.collapsed.is_empty());
+        let saved = update_state(
+            path,
+            StateChange::Groups(GroupChange::Create {
+                name: "Project",
+                sessions: &[],
+            }),
+        )
+        .unwrap();
+        assert!(saved.groups.groups[0].id > id);
+    }
+
+    #[test]
+    fn legacy_layouts_migrate_without_losing_memberships_or_collapsed_groups() {
+        for (layout, ungrouped_collapsed) in [("computers", false), ("groups", true)] {
+            let dir = TempDir::new();
+            let path = dir.path().join("state.json");
+            let path = path.to_str().unwrap();
+            let catalog = format!("{path}.groups.json");
+            let legacy = serde_json::to_vec(&serde_json::json!({
+                "layout": layout,
+                "groups": [{"id": 7, "name": "Project"}],
+                "memberships": {"local": {"main": 7}, "remote": {"main": 7}},
+                "collapsed": [7],
+                "ungrouped_collapsed": ungrouped_collapsed,
+                "next_id": 8,
+            }))
+            .unwrap();
+            std::fs::write(&catalog, &legacy).unwrap();
+            let loaded = load_state(path).unwrap();
+            assert!(!loaded.groups.enabled);
+            let id = GroupId(7);
+            assert_eq!(loaded.groups.group(id).unwrap().name, "Project");
+            assert_eq!(loaded.groups.group_for("local", "main"), Some(id));
+            assert_eq!(loaded.groups.group_for("remote", "main"), Some(id));
+            assert!(loaded.groups.collapsed.contains(&id));
+            assert_eq!(std::fs::read(&catalog).unwrap(), legacy);
+            update_state(path, StateChange::Groups(GroupChange::SetEnabled(true))).unwrap();
+
+            let saved = update_state(
+                path,
+                StateChange::Groups(GroupChange::Rename {
+                    id,
+                    name: "Renamed",
+                }),
+            )
+            .unwrap();
+            let serialized: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&catalog).unwrap()).unwrap();
+            assert_eq!(
+                serialized,
+                serde_json::json!({
+                    "enabled": true,
+                    "groups": [{"id": 7, "name": "Renamed"}],
+                    "memberships": {"local": {"main": 7}, "remote": {"main": 7}},
+                    "collapsed": [7],
+                    "next_id": 8,
+                })
+            );
+            assert_eq!(load_state(path).unwrap().groups, saved.groups);
+        }
+    }
+
+    #[test]
+    fn groups_without_preferences_are_private_and_atomically_replaced() {
+        let dir = TempDir::new();
+        let parent = dir.path().join("nested");
+        let path = parent.join("state.json");
+        let path = path.to_str().unwrap();
+        update_state(path, StateChange::Groups(GroupChange::SetEnabled(true))).unwrap();
+        update_state(
+            path,
+            StateChange::Groups(GroupChange::Create {
+                name: "First",
+                sessions: &[],
+            }),
+        )
+        .unwrap();
+        assert!(!Path::new(path).exists());
+        let catalog = format!("{path}.groups.json");
+        let original = std::fs::read_to_string(&catalog).unwrap();
+        let mut old_file = std::fs::File::open(&catalog).unwrap();
+        let saved = update_state(
+            path,
+            StateChange::Groups(GroupChange::Create {
+                name: "Second",
+                sessions: &[],
+            }),
+        )
+        .unwrap();
+        let mut old_contents = String::new();
+        old_file.read_to_string(&mut old_contents).unwrap();
+        assert_eq!(old_contents, original);
+        assert_eq!(load_state(path).unwrap(), saved);
+        assert_eq!(
+            std::fs::metadata(&catalog).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(!Path::new(path).exists());
+    }
+
+    #[test]
+    fn malformed_group_catalogs_refuse_load_and_updates_without_overwrite() {
+        let dir = TempDir::new();
+        let path = dir.path().join("state.json");
+        let path = path.to_str().unwrap();
+        let preferences = r#"{"pins":[],"recent":[]}"#;
+        std::fs::write(path, preferences).unwrap();
+        let catalog = format!("{path}.groups.json");
+        let base = serde_json::json!({
+            "groups": [{"id": 1, "name": "Project"}],
+            "memberships": {"local": {"main": 1}},
+            "collapsed": [1], "next_id": 2,
+        });
+        let mut invalid = vec![
+            b"not json".to_vec(),
+            b"null".to_vec(),
+            b"{}".to_vec(),
+            vec![0xff],
+        ];
+        for (field, value) in [
+            ("next_id", serde_json::json!(0)),
+            ("next_id", serde_json::json!(1)),
+            ("next_id", serde_json::Value::Null),
+            ("memberships", serde_json::json!({"local": {"main": 99}})),
+            ("memberships", serde_json::json!({"": {"main": 1}})),
+            (
+                "memberships",
+                serde_json::json!({"local": {"bad\nname": 1}}),
+            ),
+            ("memberships", serde_json::json!({"local": {}})),
+            ("collapsed", serde_json::json!([99])),
+            (
+                "groups",
+                serde_json::json!([{"id": 1, "name": "Ungrouped"}]),
+            ),
+            (
+                "groups",
+                serde_json::json!([{"id": 1, "name": " Project "}]),
+            ),
+            (
+                "groups",
+                serde_json::json!([{"id": 1, "name": "x".repeat(129)}]),
+            ),
+            (
+                "groups",
+                serde_json::json!([{"id": 1, "name": "Bad\u{1b}name"}]),
+            ),
+            ("groups", serde_json::json!([{"id": 0, "name": "Project"}])),
+            (
+                "groups",
+                serde_json::json!([{"id": 1, "name": "One"}, {"id": 1, "name": "Two"}]),
+            ),
+            ("unknown", serde_json::json!(true)),
+        ] {
+            let mut value_with_error = base.clone();
+            value_with_error[field] = value;
+            invalid.push(serde_json::to_vec(&value_with_error).unwrap());
+        }
+        for field in ["groups", "memberships", "collapsed", "next_id"] {
+            let mut missing_field = base.clone();
+            missing_field.as_object_mut().unwrap().remove(field);
+            invalid.push(serde_json::to_vec(&missing_field).unwrap());
+        }
+        let mut duplicate_names = base.clone();
+        duplicate_names["next_id"] = serde_json::json!(3);
+        duplicate_names["groups"] = serde_json::json!([
+            {"id": 1, "name": "Straße"}, {"id": 2, "name": "STRASSE"},
+        ]);
+        invalid.push(serde_json::to_vec(&duplicate_names).unwrap());
+        invalid.push(vec![b' '; FILE_LIMIT + 1]);
+        for raw in invalid {
+            std::fs::write(&catalog, &raw).unwrap();
+            assert!(load_state(path).is_err());
+            assert!(
+                update_state(
+                    path,
+                    StateChange::Groups(GroupChange::Create {
+                        name: "New",
+                        sessions: &[],
+                    }),
+                )
+                .is_err()
+            );
+            assert_eq!(std::fs::read(&catalog).unwrap(), raw);
+            assert_eq!(std::fs::read_to_string(path).unwrap(), preferences);
+        }
+        std::fs::remove_file(&catalog).unwrap();
+        std::fs::create_dir(&catalog).unwrap();
+        assert!(load_state(path).is_err());
+        assert!(
+            update_state(
+                path,
+                StateChange::Groups(GroupChange::Create {
+                    name: "New",
+                    sessions: &[],
+                })
+            )
+            .is_err()
+        );
+        assert!(Path::new(&catalog).is_dir());
+    }
+
+    #[test]
+    fn invalid_or_oversized_group_updates_preserve_saved_catalog() {
+        let dir = TempDir::new();
+        let path = dir.path().join("state.json");
+        let path = path.to_str().unwrap();
+        update_state(path, StateChange::Groups(GroupChange::SetEnabled(true))).unwrap();
+        let saved = update_state(
+            path,
+            StateChange::Groups(GroupChange::Create {
+                name: "Project",
+                sessions: &[],
+            }),
+        )
+        .unwrap();
+        let id = saved.groups.groups[0].id;
+        let catalog = format!("{path}.groups.json");
+        let original = std::fs::read(&catalog).unwrap();
+        let large: Vec<_> = (0..128)
+            .map(|index| SessionKey {
+                worker: "local".into(),
+                session: format!("{index}{}", "x".repeat(1000)),
+            })
+            .collect();
+        for change in [
+            GroupChange::Create {
+                name: "PROJECT",
+                sessions: &[],
+            },
+            GroupChange::Rename {
+                id,
+                name: "Ungrouped",
+            },
+            GroupChange::Assign {
+                sessions: &large,
+                group: Some(id),
+            },
+            GroupChange::Delete(GroupId(99)),
+        ] {
+            assert!(update_state(path, StateChange::Groups(change)).is_err());
+            assert_eq!(std::fs::read(&catalog).unwrap(), original);
+            assert_eq!(load_state(path).unwrap(), saved);
+        }
+    }
+
+    #[test]
+    fn group_catalogs_follow_preferences_and_catalog_symlinks() {
+        let dir = TempDir::new();
+        let stored = dir.path().join("stored");
+        std::fs::create_dir(&stored).unwrap();
+        let target = stored.join("state.json");
+        let alias = dir.path().join("alias.json");
+        std::fs::write(&target, r#"{"pins":[],"recent":[]}"#).unwrap();
+        symlink("stored/state.json", &alias).unwrap();
+        update_state(
+            alias.to_str().unwrap(),
+            StateChange::Groups(GroupChange::SetEnabled(true)),
+        )
+        .unwrap();
+        let first = update_state(
+            alias.to_str().unwrap(),
+            StateChange::Groups(GroupChange::Create {
+                name: "First",
+                sessions: &[],
+            }),
+        )
+        .unwrap();
+        let catalog = stored.join("state.json.groups.json");
+        let real_catalog = stored.join("groups.json");
+        std::fs::rename(&catalog, &real_catalog).unwrap();
+        symlink("groups.json", &catalog).unwrap();
+        let id = first.groups.groups[0].id;
+        let saved = update_state(
+            alias.to_str().unwrap(),
+            StateChange::Groups(GroupChange::Rename {
+                id,
+                name: "Renamed",
+            }),
+        )
+        .unwrap();
+        assert_eq!(load_state(target.to_str().unwrap()).unwrap(), saved);
+        assert_eq!(load_state(alias.to_str().unwrap()).unwrap(), saved);
+        assert_eq!(
+            std::fs::read_link(&alias).unwrap(),
+            Path::new("stored/state.json")
+        );
+        assert_eq!(
+            std::fs::read_link(&catalog).unwrap(),
+            Path::new("groups.json")
+        );
+        assert!(!dir.path().join("alias.json.groups.json").exists());
+        let real: Catalog = serde_json::from_slice(&std::fs::read(real_catalog).unwrap()).unwrap();
+        assert_eq!(real.group(id).unwrap().name, "Renamed");
+    }
+
+    #[test]
+    fn group_updates_refuse_dangling_looping_and_lock_symlinks() {
+        let dir = TempDir::new();
+        let path = dir.path().join("state.json");
+        let path = path.to_str().unwrap();
+        let catalog = format!("{path}.groups.json");
+        for destination in ["missing", "state.json.groups.json"] {
+            symlink(destination, &catalog).unwrap();
+            assert!(load_state(path).is_err());
+            assert!(
+                update_state(
+                    path,
+                    StateChange::Groups(GroupChange::Create {
+                        name: "New",
+                        sessions: &[],
+                    })
+                )
+                .is_err()
+            );
+            assert_eq!(
+                std::fs::read_link(&catalog).unwrap(),
+                Path::new(destination)
+            );
+            std::fs::remove_file(&catalog).unwrap();
+        }
+        assert!(!dir.path().join("missing").exists());
+        let unrelated = dir.path().join("unrelated");
+        std::fs::write(&unrelated, b"untouched").unwrap();
+        symlink("unrelated", format!("{catalog}.lock")).unwrap();
+        assert!(
+            update_state(
+                path,
+                StateChange::Groups(GroupChange::Create {
+                    name: "New",
+                    sessions: &[],
+                })
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"untouched");
+        assert!(!Path::new(&catalog).exists());
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture for concurrent_group_and_preference_updates_preserve_both_catalogs"]
+    fn concurrent_group_writer_process() {
+        let _env = env_read();
+        let path = std::env::var("DELUX_GROUP_TEST_PATH").expect("group writer fixture path");
+        let worker = std::env::var("DELUX_GROUP_TEST_WORKER").unwrap();
+        std::io::stdin().read_exact(&mut [0]).unwrap();
+        for index in 0..4 {
+            let session = format!("session-{index}");
+            let name = format!("{worker}-{index}");
+            update_state(
+                &path,
+                StateChange::Groups(GroupChange::Create {
+                    name: &name,
+                    sessions: &[SessionKey {
+                        worker: worker.clone(),
+                        session: session.clone(),
+                    }],
+                }),
+            )
+            .unwrap();
+            update_state(
+                &path,
+                StateChange::TogglePin {
+                    worker: &worker,
+                    session: &session,
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn concurrent_group_and_preference_updates_preserve_both_catalogs() {
+        let _env = env_read();
+        let dir = TempDir::new();
+        let path = dir.path().join("state.json");
+        let alias = dir.path().join("alias.json");
+        std::fs::write(
+            &path,
+            r#"{"pins":[],"recent":[{"computer":"old","session":"history"}]}"#,
+        )
+        .unwrap();
+        symlink("state.json", &alias).unwrap();
+        update_state(
+            path.to_str().unwrap(),
+            StateChange::Groups(GroupChange::SetEnabled(true)),
+        )
+        .unwrap();
+        let mut children: Vec<_> = (0..4)
+            .map(|index| {
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "state::tests::concurrent_group_writer_process",
+                        "--test-threads=1",
+                        "--ignored",
+                    ])
+                    .env(
+                        "DELUX_GROUP_TEST_PATH",
+                        if index % 2 == 0 { &path } else { &alias },
+                    )
+                    .env("DELUX_GROUP_TEST_WORKER", index.to_string())
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for child in &mut children {
+            child.stdin.take().unwrap().write_all(b"x").unwrap();
+        }
+        for child in children {
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let saved = load_state(path.to_str().unwrap()).unwrap();
+        assert_eq!(saved, load_state(alias.to_str().unwrap()).unwrap());
+        assert_eq!(saved.pins.len(), 16);
+        assert_eq!(saved.groups.groups.len(), 16);
+        assert_eq!(
+            saved.recent,
+            vec![Recent {
+                worker: "old".into(),
+                session: "history".into()
+            }]
+        );
+        let mut ids = std::collections::BTreeSet::new();
+        for worker in 0..4 {
+            let worker = worker.to_string();
+            for index in 0..4 {
+                let session = format!("session-{index}");
+                assert!(saved.is_pinned(&worker, &session));
+                let id = saved.groups.group_for(&worker, &session).unwrap();
+                assert!(ids.insert(id));
+                assert_eq!(
+                    saved.groups.group(id).unwrap().name,
+                    format!("{worker}-{index}")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_sidecars_do_not_hide_or_block_independent_preferences() {
+        let dir = TempDir::new();
+        let path = dir.path().join("state.json");
+        let path = path.to_str().unwrap();
+        update_state(
+            path,
+            StateChange::TogglePin {
+                worker: "local",
+                session: "first",
+            },
+        )
+        .unwrap();
+        std::fs::write(format!("{path}.groups.json"), b"broken groups").unwrap();
+        std::fs::write(format!("{path}.workspaces.json"), b"broken recovery").unwrap();
+        let loaded = load_picker_state(path).unwrap();
+        assert!(loaded.is_pinned("local", "first"));
+        assert_eq!(loaded.storage_errors.len(), 2);
+        let saved = update_state(
+            path,
+            StateChange::TogglePin {
+                worker: "local",
+                session: "second",
+            },
+        )
+        .unwrap();
+        assert!(saved.is_pinned("local", "first") && saved.is_pinned("local", "second"));
+        assert_eq!(
+            std::fs::read(format!("{path}.groups.json")).unwrap(),
+            b"broken groups"
+        );
+        assert_eq!(
+            std::fs::read(format!("{path}.workspaces.json")).unwrap(),
+            b"broken recovery"
+        );
+    }
+
+    #[test]
+    fn damaged_preferences_do_not_block_recovery() {
+        let dir = TempDir::new();
+        let path = dir.path().join("state.json");
+        let path = path.to_str().unwrap();
+        std::fs::write(path, b"broken preferences").unwrap();
+        let host = WorkspaceHost {
+            key: "local".into(),
+            name: "Laptop".into(),
+            destination: None,
+        };
+        let record = workspace_record(1);
+        let state = update_state(
+            path,
+            StateChange::MergeWorkspaces {
+                host: &host,
+                records: std::slice::from_ref(&record),
+            },
+        )
+        .unwrap();
+        assert_eq!(state.workspaces[0].record, record);
+        assert_eq!(std::fs::read(path).unwrap(), b"broken preferences");
+        assert!(
+            load_picker_state(path)
+                .unwrap()
+                .workspaces
+                .iter()
+                .any(|saved| saved.record == record)
+        );
     }
 }
