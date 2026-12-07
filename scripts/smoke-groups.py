@@ -954,7 +954,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--evidence", type=Path, required=True)
-    mode = parser.add_mutually_exclusive_group()
+    mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--reconnect-only", action="store_true",
                       help="run only the saved-session reconnect continuation with UI-created groups")
     mode.add_argument("--groups-only", action="store_true",
@@ -980,13 +980,10 @@ def main():
         journey.launch()
         if args.experimental_only:
             journey.exercise_experimental()
+        elif args.groups_only:
+            journey.exercise_groups()
         else:
-            if not args.reconnect_only:
-                journey.exercise_groups()
-            if not args.groups_only:
-                if not args.reconnect_only:
-                    journey.launch()
-                journey.exercise_reconnect()
+            journey.exercise_reconnect()
         summary["passed"] = True
     finally:
         signal.alarm(0)

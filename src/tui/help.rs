@@ -513,8 +513,8 @@ const SECTIONS: &[Section] = &[
                 "Select that exact row. Click it again to activate. The first click from terminal focus only selects.",
             ),
             (
-                "Click a create/history row or group heading",
-                "Activate that row. Click the view label to switch Browse / Attention; click reporting setup in Attention to inspect.",
+                "Click an action or disclosure row",
+                "Activate creation, history, or an enabled group heading. Click the view label to switch Browse / Attention; click reporting setup in Attention to inspect.",
             ),
             (
                 "Wheel over the list",

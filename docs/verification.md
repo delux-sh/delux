@@ -109,14 +109,16 @@ Verification passed:
 - Each ready computer exposes a Create session action. Clicking the remote-computer action opens the form without a group or computer chooser, creates on that computer with the default Ungrouped choice, and attaches to the new session.
 - Pin, restart, and unpin through the captured-terminal grouping journey, plus the isolated embedded-terminal journey covering input, focus, and detach.
 
-Reproduce the real grouping journey from the repository root:
+Reproduce each real Groups journey in its own fixture from the repository root:
 
 ```sh
-python3 scripts/smoke-groups.py "$PWD/target/debug/delux" \
-  --evidence /tmp/delux-groups-proof
+for mode in experimental groups reconnect; do
+  python3 scripts/smoke-groups.py "$PWD/target/debug/delux" \
+    "--$mode-only" --evidence "/tmp/delux-groups-$mode-proof"
+done
 ```
 
-The evidence directory must be new. The fixture requires Python 3, tmux, and OpenSSH including `/usr/sbin/sshd`. It uses private HOME/XDG/tmux/daemon directories, an ephemeral loopback SSH listener, and generated keys. It records commands, input events, actual terminal captures, the tested binary hash, and cleanup results. It never writes group state directly or uses user tmux sessions.
+Each evidence directory must be new. The fixture requires Python 3, tmux, and OpenSSH including `/usr/sbin/sshd`. It uses private HOME/XDG/tmux/daemon directories, an ephemeral loopback SSH listener, and generated keys. It records commands, input events, actual terminal captures, the tested binary hash, and cleanup results. It never writes group state directly or uses user tmux sessions.
 
 ## CLI 0.4.1 release preparation (December 3, 2026)
 
