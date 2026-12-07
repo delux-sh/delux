@@ -1,5 +1,16 @@
 # Verification record
 
+## CLI 0.6.0 release
+
+Groups ships as a default-off experiment alongside remembered work, F1 help, F6 fullscreen, direnv command launching and the discovery changes listed in the release notes. No iOS binary is published.
+
+- Formatting, Clippy with warnings denied and the debug build passed. The local release smoke passed inventory, attach, input, focus, detach and session preservation.
+- An independent [verification of PR #46](https://github.com/delux-sh/delux/pull/46#issuecomment-7484884793) compared head and v0.5.1 builds in private tmux PTYs. It confirmed Groups default-off and F2 enablement, F1, F6, Details, Resume with recording off, rescans that keep the picker open, and v0.5.1 downgrade compatibility with the new sidecars and the rewritten `cli.json`. It found one inaccurate note and three missing changes; the corrected notes [passed](https://github.com/delux-sh/delux/pull/46#issuecomment-7484914946) at `e65d0e2fa14d382cf7166ee0d3ad32ee7c7b5b4f`.
+- Nonpublishing [Release run 47838942374](https://github.com/delux-sh/delux/actions/runs/47838942374), at `7b11ac6b63b02aa3ac54662e9e380eeedba3f0eb`, passed macOS/Linux CI, the minimum Rust check, archive generation, and all four native package gates. Each installed the generated formula with dependencies, ran `brew test` and `brew audit --strict`, and exercised the installed picker. Publication was skipped. GitHub never assigned an Apple Silicon runner on the first attempt; only that unstarted job was rerun, and it passed.
+- All four downloaded archives passed SHA-256 verification and included the binary, README, and project, dependency, Rust, and musl license notices. The packaged Apple Silicon binary reported `delux 0.6.0 (7b11ac6b6)` and passed the release smoke. Later commits change only release notes, README wording and this record.
+
+No installed binary or user session was changed during 0.6.0 verification.
+
 ## Experimental Groups on current main
 
 Groups now starts disabled. F2 Settings stores the opt-in in the existing local group catalog, separate from workspace recording. Disabling hides group controls but keeps names, assignments and collapse state; re-enabling restores them. The integration retains 0.5.1 missing-directory confirmation, direnv command launching, companion shells, reconnect summaries and F6 fullscreen.
