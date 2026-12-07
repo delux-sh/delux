@@ -430,6 +430,23 @@ fn execute_command(
                 });
             });
         }
+        Command::Rename {
+            worker,
+            session,
+            name,
+            cancel,
+        } => {
+            let sender = sender.clone();
+            std::thread::spawn(move || {
+                let result = crate::app::rename_session(&cancel, &worker, &session, &name);
+                // A cancelled request still settles: tmux may already have renamed it.
+                let _ = sender.send(Message::Renamed {
+                    worker,
+                    session,
+                    result,
+                });
+            });
+        }
         Command::Launch(choice) => {
             if let Some(session) = &choice.session {
                 // Nesting the local session containing Delux would display itself.

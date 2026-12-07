@@ -21,6 +21,7 @@ enum Context {
     AddComputer,
     NewSession,
     EndSession,
+    RenameSession,
     Groups,
     GroupName,
     DeleteGroup,
@@ -51,6 +52,7 @@ impl Context {
             Self::AddComputer => "Add computer",
             Self::NewSession => "New session",
             Self::EndSession => "End session confirmation",
+            Self::RenameSession => "Rename session",
             Self::Groups => "Groups",
             Self::GroupName => "Group name",
             Self::DeleteGroup => "Delete group confirmation",
@@ -93,6 +95,9 @@ impl Context {
         }
         if picker.ending.is_some() {
             return Self::EndSession;
+        }
+        if picker.renaming.is_some() {
+            return Self::RenameSession;
         }
         if picker.creation.is_some() {
             return Self::NewSession;
@@ -232,6 +237,10 @@ const SECTIONS: &[Section] = &[
             (
                 "x",
                 "Review End session for a selected live session. Does not end it without confirmation.",
+            ),
+            (
+                "R",
+                "Rename the selected live session. Its pin and group membership follow it.",
             ),
             (
                 "a",
@@ -383,6 +392,25 @@ const SECTIONS: &[Section] = &[
             (
                 "Esc / Ctrl-C",
                 "Cancel or stop the pending request; an already-ended session cannot be restored.",
+            ),
+        ],
+    },
+    Section {
+        title: "Rename session",
+        scope: "The inline name field for the live session selected when R was pressed.",
+        shortcuts: &[
+            (
+                "Type / paste / Backspace",
+                "Edit the name. ? is literal input.",
+            ),
+            ("Ctrl-U", "Clear the name."),
+            (
+                "Enter",
+                "Rename once. Duplicate, invalid and unchanged names are refused in the field.",
+            ),
+            (
+                "Esc / Ctrl-C",
+                "Cancel, or stop waiting for a sent request; the session may already be renamed.",
             ),
         ],
     },

@@ -44,6 +44,9 @@ impl Picker {
         if self.ending.is_some() {
             return self.ending_key(key);
         }
+        if self.renaming.is_some() {
+            return self.rename_key(key);
+        }
         if self.creation.is_some() {
             return self.creation_key(key);
         }
@@ -257,6 +260,7 @@ impl Picker {
             KeyCode::Char('f') => self.toggle_pin(),
             KeyCode::Char('n') => return self.start_creation(),
             KeyCode::Char('x') => self.start_ending(),
+            KeyCode::Char('R') => self.start_renaming(),
             KeyCode::Char('u') => return self.start_user_input(false),
             KeyCode::Char('a') => {
                 if let Some(reason) = self.services.add_computer_unavailable {
@@ -296,6 +300,10 @@ impl Picker {
     pub(super) fn start_creation(&mut self) -> Option<Command> {
         if self.ending_pending.is_some() {
             self.notice = "Waiting for the end-session request to settle…".into();
+            return None;
+        }
+        if self.renaming_pending.is_some() {
+            self.notice = "Waiting for the rename request to settle…".into();
             return None;
         }
         if self.creation_pending.is_some() {
@@ -442,7 +450,10 @@ impl Picker {
     }
 
     fn start_closing_shell(&mut self) {
-        if self.ending_pending.is_some() || self.creation_pending.is_some() {
+        if self.ending_pending.is_some()
+            || self.creation_pending.is_some()
+            || self.renaming_pending.is_some()
+        {
             self.notice = "Waiting for the previous session request to settle…".into();
             return;
         }
@@ -458,7 +469,10 @@ impl Picker {
     }
 
     fn start_ending(&mut self) {
-        if self.ending_pending.is_some() || self.creation_pending.is_some() {
+        if self.ending_pending.is_some()
+            || self.creation_pending.is_some()
+            || self.renaming_pending.is_some()
+        {
             self.notice = "Waiting for the previous session request to settle…".into();
             return;
         }
@@ -554,7 +568,8 @@ impl Picker {
             return None;
         }
         self.show_scroll_hint = false;
-        if self.group_dialog.is_some() || self.continuity.panel.is_some() {
+        if self.group_dialog.is_some() || self.continuity.panel.is_some() || self.renaming.is_some()
+        {
             return None;
         }
         if self.workspace_ui.panel.is_some() {
@@ -748,6 +763,10 @@ impl Picker {
             return None;
         }
         if self.ending.is_some() {
+            return None;
+        }
+        if self.renaming.is_some() {
+            self.rename_paste(text);
             return None;
         }
         if let Some(form) = &mut self.creation {

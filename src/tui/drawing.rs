@@ -141,6 +141,7 @@ impl Picker {
                 tint.accent(),
             ));
         }
+        status_lines.extend(self.rename_lines(tint));
         if !self.terminal_expanded && (self.filtering || !self.filter.is_empty()) {
             status_lines.push(Line::from(vec![
                 Span::styled("/", tint.accent()),
@@ -671,6 +672,8 @@ impl Picker {
                 ),
                 ("tmux prefix d", "detach"),
             ]
+        } else if self.renaming.is_some() {
+            &[("enter", "rename"), ("ctrl-u", "clear"), ("esc", "cancel")]
         } else if self.input.is_some() || self.add_input.is_some() {
             if self.input.as_ref().is_some_and(|input| input.connect) {
                 &[
@@ -794,6 +797,7 @@ impl Picker {
                 ("a", "add"),
                 ("f", "pin"),
                 ("r", "rescan"),
+                ("R", "rename"),
                 ("↑↓", "move"),
                 ("n", "new session"),
                 ("u", "ssh user"),
@@ -806,6 +810,7 @@ impl Picker {
             && self.input.is_none()
             && self.creation.is_none()
             && self.add_input.is_none()
+            && self.renaming.is_none()
             && !self.filtering;
         let terminal_view_hint = (self.terminal_focused
             && self

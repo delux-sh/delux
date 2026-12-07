@@ -72,6 +72,16 @@ pub enum CreateError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameError {
+    /// Verified: the session kept its name. The name can be edited and sent again.
+    Rejected(String),
+    /// The selected lifetime ended, was replaced, or was renamed elsewhere.
+    Changed,
+    /// The outcome is unknown. Rescan; never retry automatically.
+    Uncertain(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
     pub worker: Worker,
     pub session: Option<Session>,
@@ -425,6 +435,42 @@ pub fn end_session(
         });
     }
     receipt.map_err(|error| uncertain((Status::ProbeFailed, error)))
+}
+
+/// Rename exactly once on the same bounded noninteractive path as creation.
+/// Success carries the inventory listed by the same command.
+pub fn rename_session(
+    cancel: &Cancel,
+    worker: &Worker,
+    session: &Session,
+    name: &str,
+) -> Result<(Session, Vec<Session>), RenameError> {
+    let script = crate::tmux::rename_script(session, name).map_err(RenameError::Rejected)?;
+    let uncertain = |detail: String| {
+        RenameError::Uncertain(format!(
+            "{}. The session may have been renamed; rescan before trying again.",
+            detail.trim_end_matches('.')
+        ))
+    };
+    let result = run_computer_command(cancel, worker, &script, Duration::from_secs(12), false)
+        .map_err(|error| uncertain(error.to_string()))?;
+    if result.code != 0 {
+        // Only prerequisite checks that fail before any output precede the rename.
+        if result.stdout.is_empty()
+            && matches!(result.code, MISSING_TMUX | UNSUPPORTED_TMUX | MISSING_TOOLS)
+        {
+            return Err(RenameError::Rejected(
+                failure(result.code, &result.stderr).1,
+            ));
+        }
+        return Err(uncertain(failure(result.code, &result.stderr).1));
+    }
+    match crate::tmux::parse_renamed_session(session, name, &result.stdout) {
+        Ok(crate::tmux::RenameOutcome::Renamed(session, sessions)) => Ok((session, sessions)),
+        Ok(crate::tmux::RenameOutcome::Refused(detail)) => Err(RenameError::Rejected(detail)),
+        Ok(crate::tmux::RenameOutcome::Changed) => Err(RenameError::Changed),
+        Err(error) => Err(uncertain(error)),
+    }
 }
 
 /// Capture a preview within five seconds, plus bounded SSH master reset on timeout.
@@ -1850,6 +1896,151 @@ exit "$DELUX_TEST_CODE"
                 uncertain: true,
                 ..
             })
+        ));
+        assert_eq!(fs::read_to_string(calls).unwrap(), expected_calls);
+    }
+
+    #[test]
+    fn rename_remote_maps_verified_and_uncertain_outcomes_without_retry() {
+        let _env = env_write();
+        let root = TempDir::new();
+        let ssh = root.path().join("ssh");
+        fs::write(
+            &ssh,
+            r#"#!/bin/sh
+for arg; do [ "$arg" != -O ] || exit 0; done
+printf x >> "$DELUX_TEST_CALLS"
+[ "$SSH_ASKPASS_REQUIRE" = never ] || exit 99
+if IFS= read -r input; then exit 99; fi
+printf '%s' "$DELUX_TEST_OUTPUT"
+printf '%s' "$DELUX_TEST_ERROR" >&2
+exit "$DELUX_TEST_CODE"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+        let calls = root.path().join("calls");
+        let _path = EnvVar::set("PATH", root.path());
+        let _calls = EnvVar::set("DELUX_TEST_CALLS", &calls);
+        let worker = Worker {
+            key: "remote:host".into(),
+            name: "host".into(),
+            destination: Some("user@host".into()),
+            online: Some(true),
+        };
+        let frame = |status: i32, message: &str, sessions: &[&Session]| {
+            let mut output = format!(
+                "DELUX_RENAME_1\n{status}\n{}\nDELUX_SESSIONS_4\n",
+                STANDARD.encode(message)
+            );
+            for s in sessions {
+                let fields = [
+                    s.id.clone(),
+                    s.name.clone(),
+                    s.windows.to_string(),
+                    s.attached.to_string(),
+                    s.server_pid.to_string(),
+                    s.server_start.to_string(),
+                    s.socket_path.clone(),
+                    s.created.to_string(),
+                    s.activity.to_string(),
+                    s.output.to_string(),
+                    s.command.clone(),
+                    s.path.clone(),
+                    String::new(),
+                ];
+                let encoded: Vec<_> = fields.iter().map(|field| STANDARD.encode(field)).collect();
+                output.push_str(&encoded.join("\t"));
+                output.push('\n');
+            }
+            output + "DELUX_END\n"
+        };
+        let original = session();
+        let mut renamed = original.clone();
+        renamed.name = "renamed".into();
+        let mut taken = original.clone();
+        taken.id = "$8".into();
+        taken.name = "renamed".into();
+        let receipt = "DELUX_RENAMED_1 $7 1234 1700000000";
+        let mut expected_calls = String::new();
+        for (code, stdout, stderr, expected) in [
+            (
+                0,
+                frame(0, receipt, &[&renamed]),
+                "",
+                Ok((renamed.clone(), vec![renamed.clone()])),
+            ),
+            (
+                0,
+                frame(1, "duplicate session: renamed", &[&original, &taken]),
+                "",
+                Err(RenameError::Rejected(
+                    "A session with that name already exists on this computer".into(),
+                )),
+            ),
+            (
+                0,
+                frame(1, "no server running", &[]),
+                "",
+                Err(RenameError::Changed),
+            ),
+            (
+                MISSING_TMUX,
+                String::new(),
+                "",
+                Err(RenameError::Rejected(failure(MISSING_TMUX, "").1)),
+            ),
+            (
+                MISSING_TOOLS,
+                String::new(),
+                "",
+                Err(RenameError::Rejected(failure(MISSING_TOOLS, "").1)),
+            ),
+        ] {
+            let _code = EnvVar::set("DELUX_TEST_CODE", code.to_string());
+            let _output = EnvVar::set("DELUX_TEST_OUTPUT", &stdout);
+            let _error = EnvVar::set("DELUX_TEST_ERROR", stderr);
+            assert_eq!(
+                rename_session(&Cancel::new(), &worker, &original, "renamed"),
+                expected
+            );
+            expected_calls.push('x');
+            assert_eq!(fs::read_to_string(&calls).unwrap(), expected_calls);
+        }
+        // Failures after the rename may have started are never treated as refusals.
+        for (code, stdout, stderr) in [
+            (255, String::new(), "Connection refused"),
+            (1, String::new(), "Permission denied"),
+            (
+                PROBE_FAILED,
+                frame(0, receipt, &[]).replace("DELUX_END\n", ""),
+                "",
+            ),
+            (MISSING_TOOLS, "DELUX_RENAME_1\n".to_owned(), ""),
+            (0, "malformed rename response".to_owned(), ""),
+        ] {
+            let _code = EnvVar::set("DELUX_TEST_CODE", code.to_string());
+            let _output = EnvVar::set("DELUX_TEST_OUTPUT", &stdout);
+            let _error = EnvVar::set("DELUX_TEST_ERROR", stderr);
+            let result = rename_session(&Cancel::new(), &worker, &original, "renamed");
+            let Err(RenameError::Uncertain(detail)) = result else {
+                panic!("{code}: {result:?}");
+            };
+            assert!(detail.contains("rescan before trying again"), "{detail}");
+            expected_calls.push('x');
+            assert_eq!(fs::read_to_string(&calls).unwrap(), expected_calls);
+        }
+        for name in ["", "work", "bad.name"] {
+            assert!(matches!(
+                rename_session(&Cancel::new(), &worker, &original, name),
+                Err(RenameError::Rejected(_))
+            ));
+        }
+        let cancel = Cancel::new();
+        cancel.cancel();
+        assert!(matches!(
+            rename_session(&cancel, &worker, &original, "renamed"),
+            Err(RenameError::Uncertain(_))
         ));
         assert_eq!(fs::read_to_string(calls).unwrap(), expected_calls);
     }

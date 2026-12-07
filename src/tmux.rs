@@ -91,21 +91,31 @@ pub struct NewSession {
     pub command: String,
 }
 
+/// Shared by creation and rename; tmux would rewrite '.' and ':' in names.
+pub fn validate_session_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("Enter a session name".into());
+    }
+    if name.chars().count() > 64 || name.chars().any(|c| c.is_control() || c == '.' || c == ':') {
+        return Err(
+            "Session names must be at most 64 characters, without controls, '.' or ':'".into(),
+        );
+    }
+    Ok(())
+}
+
+/// A rename must name a different, valid session name.
+pub fn validate_rename(session: &Session, name: &str) -> Result<(), String> {
+    validate_session_name(name)?;
+    if name == session.name {
+        return Err("Enter a different name; this is the session's current name".into());
+    }
+    Ok(())
+}
+
 impl NewSession {
     pub fn validate(&self) -> Result<(), String> {
-        if self.name.trim().is_empty() {
-            return Err("Enter a session name".into());
-        }
-        if self.name.chars().count() > 64
-            || self
-                .name
-                .chars()
-                .any(|c| c.is_control() || c == '.' || c == ':')
-        {
-            return Err(
-                "Session names must be at most 64 characters, without controls, '.' or ':'".into(),
-            );
-        }
+        validate_session_name(&self.name)?;
         for (label, value) in [("Directory", &self.directory), ("Command", &self.command)] {
             if value.chars().count() > 4096 || value.chars().any(char::is_control) {
                 return Err(format!(
@@ -688,6 +698,100 @@ pub fn parse_ended_session(session: &Session, output: &str) -> Result<(), String
     }
 }
 
+/// Rename only the captured lifetime, then list sessions in the same command so
+/// the outcome is verified by identity rather than by either name.
+pub fn rename_script(session: &Session, name: &str) -> Result<String, String> {
+    validate_session(session)?;
+    validate_rename(session, name)?;
+    let target = format!("{}:", session.id);
+    let condition = identity_condition(session);
+    // The action is one tmux command string, so its name is quoted for tmux's
+    // parser, where a quoted trailing ';' stays literal. rename-session also
+    // expands formats in the new name.
+    let action = format!(
+        "rename-session -t {} -- {} ; display-message -p {}",
+        shell_quote(&session.id),
+        shell_quote(&name.replace('#', "##")),
+        shell_quote(&rename_acknowledgment(session)),
+    );
+    let stale = "display-message -p 'DELUX_STALE: selected session changed'";
+    let mut script = String::from(TMUX_PRELUDE);
+    script.push_str(encoding_prelude!());
+    script.push_str("renamed=$(tmux_cmd");
+    for argument in ["if-shell", "-F", "-t", &target, &condition, &action, stale] {
+        script.push(' ');
+        script.push_str(&shell_quote(argument));
+    }
+    script.push_str(
+        " 2>&1)\n\
+         status=$?\n\
+         renamed=$(encode \"$renamed\") || exit 72\n\
+         printf '%s\\n' 'DELUX_RENAME_1' \"$status\" \"$renamed\"\n",
+    );
+    script.push_str(INVENTORY_SCRIPT);
+    Ok(script)
+}
+
+fn rename_acknowledgment(session: &Session) -> String {
+    format!(
+        "DELUX_RENAMED_1 {} {} {}",
+        session.id, session.server_pid, session.server_start
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameOutcome {
+    /// tmux acknowledged the rename; the session as listed afterwards.
+    Renamed(Session, Vec<Session>),
+    /// Verified: the captured session still has its captured name.
+    Refused(String),
+    /// The captured lifetime ended, was replaced, or was renamed elsewhere.
+    Changed,
+}
+
+/// Classify a rename against the inventory listed by the same command.
+pub fn parse_renamed_session(
+    session: &Session,
+    name: &str,
+    output: &str,
+) -> Result<RenameOutcome, String> {
+    let invalid = || "Malformed or truncated tmux rename result".to_owned();
+    let rest = output
+        .strip_prefix("DELUX_RENAME_1\n")
+        .ok_or_else(invalid)?;
+    let (status, rest) = rest.split_once('\n').ok_or_else(invalid)?;
+    let (message, inventory) = rest.split_once('\n').ok_or_else(invalid)?;
+    if !tmux_digits(status) {
+        return Err(invalid());
+    }
+    let message = decode_tmux_field(message)?;
+    let sessions = parse_inventory(inventory)?;
+    let Some(index) = sessions.iter().position(|current| {
+        current.id == session.id
+            && current.server_pid == session.server_pid
+            && current.server_start == session.server_start
+            && current.socket_path == session.socket_path
+            && current.created == session.created
+    }) else {
+        return Ok(RenameOutcome::Changed);
+    };
+    if status == "0" && message == rename_acknowledgment(session) {
+        let current = sessions[index].clone();
+        return Ok(RenameOutcome::Renamed(current, sessions));
+    }
+    if sessions[index].name != session.name {
+        return Ok(RenameOutcome::Changed);
+    }
+    let detail = if sessions.iter().any(|other| other.name == name) {
+        "A session with that name already exists on this computer".to_owned()
+    } else if message.trim().is_empty() {
+        "tmux did not rename the session".to_owned()
+    } else {
+        message.trim().to_owned()
+    };
+    Ok(RenameOutcome::Refused(detail))
+}
+
 /// Guard and switch the current pane's client in the existing tmux server.
 pub fn switch_script(session: &Session) -> Result<String, String> {
     validate_session(session)?;
@@ -1173,6 +1277,219 @@ mod tests {
             mutate(&mut changed);
             assert!(parse_ended_session(&changed, &receipt).is_err());
         }
+    }
+
+    fn rename_output(status: i32, message: &str, sessions: &[Session]) -> String {
+        format!(
+            "DELUX_RENAME_1\n{status}\n{}\n{}",
+            STANDARD.encode(message),
+            frame(sessions)
+        )
+    }
+
+    #[test]
+    fn rename_result_is_classified_by_the_captured_lifetime() {
+        let session = sample();
+        let mut renamed = session.clone();
+        renamed.name = "renamed".into();
+        let mut other = sample();
+        other.id = "$8".into();
+        other.name = "taken".into();
+        let receipt = format!(
+            "DELUX_RENAMED_1 {} {} {}",
+            session.id, session.server_pid, session.server_start
+        );
+        let listed = [renamed.clone(), other.clone()];
+        assert_eq!(
+            parse_renamed_session(&session, "renamed", &rename_output(0, &receipt, &listed)),
+            Ok(RenameOutcome::Renamed(renamed.clone(), listed.to_vec()))
+        );
+        // Without a receipt, only an unchanged listing proves that nothing happened.
+        let unchanged = [session.clone(), other.clone()];
+        assert_eq!(
+            parse_renamed_session(
+                &session,
+                "taken",
+                &rename_output(1, "duplicate session: taken", &unchanged)
+            ),
+            Ok(RenameOutcome::Refused(
+                "A session with that name already exists on this computer".into()
+            ))
+        );
+        assert_eq!(
+            parse_renamed_session(&session, "free", &rename_output(1, "refused\n", &unchanged)),
+            Ok(RenameOutcome::Refused("refused".into()))
+        );
+        for (status, message, sessions) in [
+            (0, receipt.as_str(), vec![other.clone()]),
+            (
+                0,
+                "DELUX_STALE: selected session changed",
+                vec![other.clone()],
+            ),
+            (1, "no server running", vec![]),
+            (1, "", vec![renamed.clone()]),
+        ] {
+            assert_eq!(
+                parse_renamed_session(
+                    &session,
+                    "renamed",
+                    &rename_output(status, message, &sessions)
+                ),
+                Ok(RenameOutcome::Changed),
+                "{message:?}"
+            );
+        }
+        for mutate in [
+            (|s: &mut Session| s.server_pid += 1) as fn(&mut Session),
+            |s| s.server_start += 1,
+            |s| s.created += 1,
+            |s| s.socket_path.push_str("other"),
+        ] {
+            let mut replacement = renamed.clone();
+            mutate(&mut replacement);
+            assert_eq!(
+                parse_renamed_session(
+                    &session,
+                    "renamed",
+                    &rename_output(0, &receipt, &[replacement])
+                ),
+                Ok(RenameOutcome::Changed)
+            );
+        }
+        let complete = rename_output(0, &receipt, &listed);
+        for invalid in [
+            String::new(),
+            format!("banner\n{complete}"),
+            complete.replacen("\n0\n", "\nx\n", 1),
+            complete.replace("DELUX_END\n", ""),
+            format!("{complete}trailer\n"),
+            "DELUX_RENAME_1\n0\n".into(),
+        ] {
+            assert!(
+                parse_renamed_session(&session, "renamed", &invalid).is_err(),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rename_validates_names_and_rejects_the_current_name() {
+        let session = sample();
+        for name in [
+            "",
+            " \t",
+            "a.b",
+            "a:b",
+            "bad\nname",
+            "bad\u{7f}",
+            &"x".repeat(65),
+        ] {
+            assert!(rename_script(&session, name).is_err(), "{name:?}");
+        }
+        assert!(rename_script(&session, &session.name).is_err());
+        assert!(rename_script(&session, &"雪".repeat(64)).is_ok());
+        let mut invalid = session.clone();
+        invalid.id = "7".into();
+        assert!(rename_script(&invalid, "renamed").is_err());
+    }
+
+    #[test]
+    fn live_rename_changes_only_the_captured_lifetime_and_keeps_literal_names() {
+        let _env = env_read();
+        let Some(f) = Fixture::new() else {
+            return;
+        };
+        f.must_tmux(&["new-session", "-d", "-s", "survivor", "sleep 120"]);
+        let survivor = |f: &Fixture| {
+            f.sessions()
+                .into_iter()
+                .find(|s| s.name == "survivor")
+                .unwrap()
+        };
+        let before = survivor(&f);
+        let mut current = f
+            .sessions()
+            .into_iter()
+            .find(|s| s.name == "first")
+            .unwrap();
+        for name in [
+            "雪 'single' \"double\" $HOME $(exit 9) #{pid} #(exit 9) ~ {x}",
+            "trailing;",
+            "end;;",
+            "-leading dash",
+            "  spaced  out",
+            "%if 1",
+        ] {
+            let result = f.script(&rename_script(&current, name).unwrap());
+            assert_eq!(result.status, 0, "{result:?}");
+            let Ok(RenameOutcome::Renamed(renamed, inventory)) =
+                parse_renamed_session(&current, name, &result.stdout)
+            else {
+                panic!("{name:?}: {result:?}");
+            };
+            assert_eq!(renamed.name, name);
+            assert_eq!(
+                (
+                    &renamed.id,
+                    renamed.server_pid,
+                    renamed.server_start,
+                    renamed.created
+                ),
+                (
+                    &current.id,
+                    current.server_pid,
+                    current.server_start,
+                    current.created
+                )
+            );
+            assert_eq!(inventory, f.sessions());
+            assert_eq!(survivor(&f), before);
+            current = renamed;
+        }
+
+        // Duplicate names are refused by tmux and verified unchanged.
+        let listed = f.sessions();
+        let result = f.script(&rename_script(&current, "survivor").unwrap());
+        assert_eq!(
+            parse_renamed_session(&current, "survivor", &result.stdout),
+            Ok(RenameOutcome::Refused(
+                "A session with that name already exists on this computer".into()
+            )),
+            "{result:?}"
+        );
+        assert_eq!(f.sessions(), listed);
+
+        // A same-ID replacement on a restarted server is never renamed.
+        f.must_tmux(&["kill-server"]);
+        f.must_tmux(&[
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            &current.name,
+            "sleep 120",
+        ]);
+        let replacement = f.session();
+        assert_eq!(replacement.id, current.id);
+        let result = f.script(&rename_script(&current, "stolen").unwrap());
+        assert_eq!(
+            parse_renamed_session(&current, "stolen", &result.stdout),
+            Ok(RenameOutcome::Changed),
+            "{result:?}"
+        );
+        assert_eq!(f.session(), replacement);
+
+        // An absent server is reported as changed and is never started.
+        f.must_tmux(&["kill-server"]);
+        let result = f.script(&rename_script(&replacement, "stolen").unwrap());
+        assert_eq!(
+            parse_renamed_session(&replacement, "stolen", &result.stdout),
+            Ok(RenameOutcome::Changed),
+            "{result:?}"
+        );
+        assert!(f.sessions().is_empty(), "rename started a server");
     }
 
     #[test]
@@ -1693,13 +2010,20 @@ exit 1
         let attachment = attach_script(&sample(), false).unwrap();
         let switching = switch_script(&sample()).unwrap();
         let preview = preview_script(&sample()).unwrap();
+        let renaming = rename_script(&sample(), "renamed").unwrap();
         let env = environment(&[
             ("PATH", root.path().as_os_str()),
             ("DELUX_TEST_MARKER", marker.as_os_str()),
             ("DELUX_TEST_VERSION", OsStr::new("tmux 3.1c")),
             ("DELUX_TEST_CAPABILITY", OsStr::new("1")),
         ]);
-        for script in [INVENTORY_SCRIPT, &attachment, &switching, &preview] {
+        for script in [
+            INVENTORY_SCRIPT,
+            &attachment,
+            &switching,
+            &preview,
+            &renaming,
+        ] {
             let result = run(&env, "/bin/sh", &["-c", script]);
             assert_eq!(
                 result.status,
@@ -1809,7 +2133,14 @@ esac
         let attachment = attach_script(&sample(), false).unwrap();
         let switching = switch_script(&sample()).unwrap();
         let preview = preview_script(&sample()).unwrap();
-        for script in [INVENTORY_SCRIPT, &attachment, &switching, &preview] {
+        let renaming = rename_script(&sample(), "renamed").unwrap();
+        for script in [
+            INVENTORY_SCRIPT,
+            &attachment,
+            &switching,
+            &preview,
+            &renaming,
+        ] {
             let result = run(&env, "/bin/sh", &["-c", script]);
             assert_eq!(result.status, crate::exit_codes::MISSING_TMUX, "{result:?}");
         }
@@ -1831,23 +2162,26 @@ esac
             let path = root.path().join(name);
             let original = fs::read_link(&path).unwrap();
             fs::remove_file(&path).unwrap();
-            for script in [INVENTORY_SCRIPT, &preview] {
+            for script in [INVENTORY_SCRIPT, &preview, &renaming] {
                 let result = run(&env, "/bin/sh", &["-c", script]);
                 assert_eq!(
                     result.status,
                     crate::exit_codes::MISSING_TOOLS,
                     "missing {name}: {result:?}"
                 );
+                // Callers rely on an empty stdout to prove nothing was attempted.
+                assert!(result.stdout.is_empty(), "missing {name}: {result:?}");
             }
             fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-            for script in [INVENTORY_SCRIPT, &preview] {
+            for script in [INVENTORY_SCRIPT, &preview, &renaming] {
                 let result = run(&env, "/bin/sh", &["-c", script]);
                 assert_eq!(
                     result.status,
                     crate::exit_codes::MISSING_TOOLS,
                     "broken {name}: {result:?}"
                 );
+                assert!(result.stdout.is_empty(), "broken {name}: {result:?}");
             }
             fs::remove_file(&path).unwrap();
             symlink(original, &path).unwrap();

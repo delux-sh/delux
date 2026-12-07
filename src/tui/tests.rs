@@ -18,6 +18,8 @@ mod continuity;
 mod groups;
 #[path = "help_tests.rs"]
 mod help;
+#[path = "rename_tests.rs"]
+mod rename;
 #[path = "terminal_view_tests.rs"]
 mod terminal_view;
 const NOW: i64 = 1_000_000;
@@ -278,6 +280,9 @@ impl Harness {
             }
             Command::End { .. } => {
                 panic!("End-session tests must deliver their completion explicitly")
+            }
+            Command::Rename { .. } => {
+                panic!("Rename tests must deliver their completion explicitly")
             }
             Command::Launch(choice) => {
                 self.effects.borrow_mut().launched.push(choice);

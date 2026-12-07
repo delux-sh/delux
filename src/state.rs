@@ -94,6 +94,13 @@ pub(crate) enum StateChange<'a> {
         worker: &'a str,
         session: &'a str,
     },
+    /// Follows a confirmed session rename. The renamed session's pin replaces
+    /// any stale pin for its new name, keeping the original pin's position.
+    RenamePin {
+        worker: &'a str,
+        from: &'a str,
+        to: &'a str,
+    },
     SetLauncher(&'a Launcher),
     SetWorkspacesEnabled(bool),
     RememberWorkspaceHost(&'a WorkspaceHost),
@@ -455,6 +462,20 @@ impl State {
             StateChange::TogglePin { worker, session } => {
                 self.toggle_pin(worker, session);
             }
+            StateChange::RenamePin { worker, from, to } => {
+                let mut moved = false;
+                self.pins.retain_mut(|pin| {
+                    if pin.worker != worker || (pin.session != from && pin.session != to) {
+                        return true;
+                    }
+                    if pin.session == from && !moved {
+                        to.clone_into(&mut pin.session);
+                        moved = true;
+                        return true;
+                    }
+                    false
+                });
+            }
             StateChange::SetLauncher(launcher) => {
                 self.launcher = Some(launcher.normalized());
             }
@@ -658,6 +679,47 @@ mod tests {
             assert_eq!(std::fs::read(path).unwrap(), raw);
             assert_eq!(load_state(path).unwrap(), saved);
         }
+    }
+
+    #[test]
+    fn session_rename_moves_pins_in_place_without_duplicates_or_touching_groups() {
+        let dir = TempDir::new();
+        let path = dir.path().join("state.json");
+        let path = path.to_str().unwrap();
+        let raw = serde_json::json!({
+            "pins": [
+                {"computer": "local", "session": "first"},
+                {"computer": "local", "session": "new"},
+                {"computer": "remote", "session": "old"},
+                {"computer": "local", "session": "old"},
+            ],
+            "recent": [{"computer": "local", "session": "old"}],
+        });
+        std::fs::write(path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let groups = format!("{path}.groups.json");
+        let rename = |from, to| StateChange::RenamePin {
+            worker: "local",
+            from,
+            to,
+        };
+        let saved = update_state(path, rename("old", "new")).unwrap();
+        let pins: Vec<_> = saved
+            .pins
+            .iter()
+            .map(|pin| (pin.worker.as_str(), pin.session.as_str()))
+            .collect();
+        assert_eq!(
+            pins,
+            [("local", "first"), ("remote", "old"), ("local", "new")]
+        );
+        assert_eq!(saved.recent, load_state(path).unwrap().recent);
+        assert_eq!(saved.recent[0].session, "old");
+        assert!(!Path::new(&groups).exists());
+        // An unpinned session clears a stale pin for its new name.
+        let saved = update_state(path, rename("missing", "first")).unwrap();
+        assert!(!saved.is_pinned("local", "first"));
+        assert!(saved.is_pinned("local", "new") && saved.is_pinned("remote", "old"));
+        assert_eq!(load_state(path).unwrap(), saved);
     }
 
     #[test]

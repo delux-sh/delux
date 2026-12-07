@@ -86,6 +86,13 @@ pub enum Change<'a> {
         group: Option<GroupId>,
     },
     ToggleCollapsed(GroupId),
+    /// Follows a confirmed session rename, even while Groups is disabled.
+    /// The renamed session's membership replaces any stale one for its new name.
+    RenameSession {
+        worker: &'a str,
+        from: &'a str,
+        to: &'a str,
+    },
 }
 
 impl Catalog {
@@ -98,15 +105,30 @@ impl Catalog {
     }
 
     pub fn apply(&mut self, change: Change<'_>) -> Result<(), String> {
-        if let Change::SetEnabled(enabled) = change {
-            self.enabled = enabled;
-            return Ok(());
+        match change {
+            Change::SetEnabled(enabled) => {
+                self.enabled = enabled;
+                return Ok(());
+            }
+            Change::RenameSession { worker, from, to } => {
+                validate_key(worker)?;
+                validate_key(to)?;
+                let group = self.group_for(worker, from);
+                let key = |session: &str| SessionKey {
+                    worker: worker.to_owned(),
+                    session: session.to_owned(),
+                };
+                self.assign(&[key(from)], None);
+                self.assign(&[key(to)], group);
+                return Ok(());
+            }
+            _ => {}
         }
         if !self.enabled {
             return Err("Groups are disabled. Enable Groups in F2 Settings.".into());
         }
         match change {
-            Change::SetEnabled(_) => unreachable!(),
+            Change::SetEnabled(_) | Change::RenameSession { .. } => unreachable!(),
             Change::Create { name, sessions } => {
                 let name = self.available_name(name, None)?;
                 if self.groups.len() >= GROUP_LIMIT {
@@ -354,6 +376,51 @@ mod tests {
             })
             .unwrap();
         assert!(catalog.groups[0].id > second);
+    }
+
+    #[test]
+    fn session_rename_moves_membership_even_while_disabled() {
+        let mut catalog = Catalog::default();
+        catalog.apply(Change::SetEnabled(true)).unwrap();
+        let sessions = [
+            key("laptop", "old"),
+            key("laptop", "stale"),
+            key("server", "old"),
+        ];
+        catalog
+            .apply(Change::Create {
+                name: "Project",
+                sessions: &sessions[..1],
+            })
+            .unwrap();
+        let project = catalog.groups[0].id;
+        catalog
+            .apply(Change::Create {
+                name: "Other",
+                sessions: &sessions[1..],
+            })
+            .unwrap();
+        let other = catalog.groups[1].id;
+        catalog.apply(Change::ToggleCollapsed(project)).unwrap();
+        catalog.apply(Change::SetEnabled(false)).unwrap();
+        let rename = |from, to| Change::RenameSession {
+            worker: "laptop",
+            from,
+            to,
+        };
+        // The renamed session's group wins over a stale membership for its new name.
+        catalog.apply(rename("old", "stale")).unwrap();
+        assert_eq!(catalog.group_for("laptop", "old"), None);
+        assert_eq!(catalog.group_for("laptop", "stale"), Some(project));
+        assert_eq!(catalog.group_for("server", "old"), Some(other));
+        assert!(catalog.collapsed.contains(&project));
+        assert!(!catalog.enabled);
+        // An ungrouped session clears a stale membership for its new name.
+        catalog.apply(rename("missing", "stale")).unwrap();
+        assert_eq!(catalog.memberships.get("laptop"), None);
+        assert_eq!(catalog.group_for("server", "old"), Some(other));
+        assert!(catalog.apply(rename("missing", "bad\nname")).is_err());
+        catalog.validate().unwrap();
     }
 
     #[test]
