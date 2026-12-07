@@ -282,7 +282,6 @@ impl Picker {
         self.list_state.select(self.cursor);
         let list = List::new(items)
             .block(block)
-            .highlight_symbol("❯ ")
             .highlight_style(if sidebar_inactive {
                 theme::inactive_selection()
             } else {
@@ -290,7 +289,7 @@ impl Picker {
             });
         frame.render_stateful_widget(list, list_area, &mut self.list_state);
         // List highlighting otherwise overwrites semantic marker colours.
-        let marker_x = self.list_area.x + 2;
+        let marker_x = self.list_area.x;
         if marker_x < self.list_area.right() {
             let now = (self.services.now)();
             for (y, row) in self
@@ -1076,11 +1075,13 @@ impl Picker {
 
     /// Session details live in the preview; rows use names and short ages.
     ///
+    /// `width` includes the sidebar border, so rows get `width - 2` columns;
+    /// selection is a full-width bar, so no column goes to a caret.
     /// Session rows lead with two one-character columns: the agent status and
     /// the pin, each followed by a gap, so names start at offset 4. Attention
     /// rows lead with the digit shortcut (or the status) and one gap.
     fn render_rows(&self, width: u16, inactive: bool) -> Vec<ListItem<'static>> {
-        let content_width = usize::from(width.saturating_sub(4));
+        let content_width = usize::from(width.saturating_sub(2));
         // Status, pin, their gaps, then the name, two spaces and a 4-wide age.
         let name_width = content_width.saturating_sub(10);
         let tint = self.tint;

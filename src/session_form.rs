@@ -817,11 +817,6 @@ impl SessionForm {
             .take(usize::from(rows))
             .enumerate()
         {
-            let pointer = if focused && mode == highlighted {
-                "›"
-            } else {
-                " "
-            };
             let mark = if mode == self.launcher.mode {
                 "•"
             } else {
@@ -829,8 +824,8 @@ impl SessionForm {
             };
             let note = self.note_for(mode);
             let text = match note {
-                Some(note) => format!("{pointer} ({mark}) {} ({note})", mode_label(mode)),
-                None => format!("{pointer} ({mark}) {}", mode_label(mode)),
+                Some(note) => format!("({mark}) {} ({note})", mode_label(mode)),
+                None => format!("({mark}) {}", mode_label(mode)),
             };
             let style = if focused && mode == highlighted {
                 tint.selected()
@@ -886,21 +881,16 @@ impl SessionForm {
             .take(usize::from(rows))
             .enumerate()
         {
-            let pointer = if focused && choice == highlighted {
-                "›"
-            } else {
-                " "
-            };
             let mark = if choice == self.group_selected {
                 "•"
             } else {
                 " "
             };
             let text = format!(
-                "{pointer} ({mark}) {}",
+                "({mark}) {}",
                 display(
                     self.group_name(choice),
-                    usize::from(area.width.saturating_sub(6))
+                    usize::from(area.width.saturating_sub(4))
                 )
             );
             frame.render_widget(
@@ -1389,6 +1379,27 @@ mod tests {
         (text, cursor)
     }
 
+    /// Text of rows drawn as the selection bar.
+    fn highlighted(form: &SessionForm, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| form.render(frame, frame.area(), Tint::Cyan))
+            .unwrap();
+        let bar = Tint::Cyan.selected();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .filter(|&y| {
+                (0..width).any(|x| {
+                    let cell = &buffer[(x, y)];
+                    Some(cell.fg) == bar.fg
+                        && cell.bg == bar.bg.unwrap_or(ratatui::style::Color::Reset)
+                        && cell.modifier.contains(bar.add_modifier)
+                })
+            })
+            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
     #[test]
     fn shell_default_submits_an_empty_command_and_saves_nothing() {
         let mut form = form();
@@ -1454,7 +1465,12 @@ mod tests {
         form.key(key(KeyCode::Down));
         let (text, _) = rendered(&form, 80, 24);
         assert!(text.contains("selected: Work"), "{text}");
-        assert!(text.contains("› ( ) Study"), "{text}");
+        assert!(
+            highlighted(&form, 80, 24)
+                .iter()
+                .any(|line| line.contains("( ) Study")),
+            "{text}"
+        );
         form.key(key(KeyCode::Enter));
         assert_eq!(form.field, Field::Start);
         assert_eq!(form.selected_group(), Some(GroupId(42)));
@@ -1503,11 +1519,21 @@ mod tests {
         form.key(key(KeyCode::Down));
         for (width, height) in [(24, 3), (40, 6), (80, 24)] {
             let (text, _) = rendered(&form, width, height);
-            assert!(text.contains("› ( ) Project 19"), "{text}");
+            assert!(
+                highlighted(&form, width, height)
+                    .iter()
+                    .any(|line| line.contains("( ) Project 19")),
+                "{text}"
+            );
         }
         form.key(key(KeyCode::Char(' ')));
         let (text, _) = rendered(&form, 24, 3);
-        assert!(text.contains("› (•) Project 19"), "{text}");
+        assert!(
+            highlighted(&form, 24, 3)
+                .iter()
+                .any(|line| line.contains("(•) Project 19")),
+            "{text}"
+        );
         form.key(key(KeyCode::Enter));
         for field in [Field::Start, Field::Create] {
             focus(&mut form, field);
@@ -2265,8 +2291,9 @@ mod tests {
         for (width, height) in [(28, 3), (40, 6), (70, 14)] {
             let (text, _) = rendered(&form, width, height);
             assert!(
-                text.lines()
-                    .any(|line| line.contains("Codex") && line.contains('›')),
+                highlighted(&form, width, height)
+                    .iter()
+                    .any(|line| line.contains("Codex")),
                 "{text}"
             );
         }

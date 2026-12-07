@@ -823,9 +823,7 @@ impl Picker {
         let footer = Rect::new(inner.x, body.bottom(), inner.width, footer_height);
         let mut state = ListState::default().with_selected(cursor);
         frame.render_stateful_widget(
-            List::new(items)
-                .highlight_symbol("❯ ")
-                .highlight_style(self.tint.selected()),
+            List::new(items).highlight_style(self.tint.selected()),
             body,
             &mut state,
         );

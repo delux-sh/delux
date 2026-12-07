@@ -84,7 +84,7 @@ class Journey(groups.Journey):
                   any("Cached · gamma" in row for row in self.sidebar()))
         self.click_sidebar("Cached · gamma")
         self.wait("history observation selected", lambda:
-                  any("❯" in row and "Cached · gamma" in row for _, row in self.sidebar_rows()))
+                  any("Cached · gamma" in row for _, row in self.selected_rows()))
 
     def resume_ready(self, state):
         screen = self.screen()
@@ -274,16 +274,12 @@ class Journey(groups.Journey):
 
     def exercise_mouse(self):
         self.set_groups_enabled(True)
-        def selected(name):
-            return any(text.lstrip().startswith("❯") and name in text
-                       for _, text in self.sidebar_rows())
-
         def attached(socket, name):
             return int(self.control(socket, "display-message", "-p", "-t", name,
                                     "#{session_attached}").stdout.strip()) > 0
 
         self.click_sidebar("gamma")
-        self.wait("mouse selects remote session", lambda: selected("gamma"))
+        self.wait("mouse selects remote session", lambda: self.selected_row("gamma"))
         require(not attached(self.sockets[1], "gamma"), "first click attached an unselected session")
         self.snapshot("mouse-selected-remote")
         self.click_sidebar("gamma")
@@ -299,7 +295,7 @@ class Journey(groups.Journey):
         self.snapshot("mouse-restores-browse-focus")
 
         self.click_sidebar("alpha")
-        self.wait("mouse selects local alpha", lambda: selected("alpha"))
+        self.wait("mouse selects local alpha", lambda: self.selected_row("alpha"))
         require(not attached(self.sockets[0], "alpha"), "selection attached local alpha")
         require(attached(self.sockets[1], "gamma"), "selection disconnected remote gamma")
         self.snapshot("mouse-preview-preserves-remote")
@@ -327,13 +323,13 @@ class Journey(groups.Journey):
         self.control(self.viewer, "resize-window", "-t", "picker", "-x", "70", "-y", "14")
         self.keys("End", "Up")
         self.wait("compact Browse scrolls to remote gamma", lambda:
-                  len(self.screen().splitlines()) == 14 and selected("gamma"))
+                  len(self.screen().splitlines()) == 14 and self.selected_row("gamma"))
         require(not any(text.strip() == "Groups" for _, text in self.sidebar_rows()),
                 "compact mouse test did not scroll the list")
         self.snapshot("mouse-compact-scrolled")
         visible_alphas = sum("alpha" in text for _, text in self.sidebar_rows())
         self.click_sidebar("alpha", occurrence=visible_alphas - 1)
-        self.wait("mouse selects same-named remote alpha", lambda: selected("alpha"))
+        self.wait("mouse selects same-named remote alpha", lambda: self.selected_row("alpha"))
         require(not attached(self.sockets[1], "alpha"), "compact selection attached remote alpha")
         require(attached(self.sockets[0], "alpha"), "compact selection disconnected local alpha")
         self.click_sidebar("alpha", occurrence=visible_alphas - 1)
@@ -351,7 +347,7 @@ class Journey(groups.Journey):
                   len(self.screen().splitlines()) == 40
                   and sum(line.startswith("╭") for line in self.screen().splitlines()) >= 2)
         self.click_sidebar("beta")
-        self.wait("stacked mouse selects local beta", lambda: selected("beta"))
+        self.wait("stacked mouse selects local beta", lambda: self.selected_row("beta"))
         require(not attached(self.sockets[0], "beta"), "stacked selection attached beta")
         require(attached(self.sockets[1], "alpha"), "stacked selection disconnected remote alpha")
         self.snapshot("mouse-stacked-preview")
@@ -409,8 +405,7 @@ class Journey(groups.Journey):
         self.find(name)
         self.wait("search exposes history", lambda: any(name in row for row in self.sidebar()))
         self.keys("End")
-        self.wait("historical session selected", lambda:
-                  any("❯" in line and name in line for line in self.screen().splitlines()))
+        self.wait("historical session selected", lambda: self.selected_row(name))
         require("end session" not in self.screen().lower(),
                 "historical row offered a live-session action")
         self.keys("Enter")

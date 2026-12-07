@@ -1313,7 +1313,8 @@ fn trailing_create_actions_keep_selected_labels_visible() {
             let row: String = (area.x..area.right())
                 .map(|x| buffer[(x, y)].symbol())
                 .collect();
-            assert!(row.contains('❯') && row.contains(label), "{row}");
+            assert!(row.contains(label), "{row}");
+            assert_eq!(harness.selected_rows(&buffer), [row.trim_end()]);
             let x = row[..row.find('+').unwrap()].chars().count() as u16 + area.x;
             let cell = &buffer[(x, y)];
             assert!(cell.modifier.contains(Modifier::BOLD | Modifier::REVERSED));
@@ -1367,17 +1368,16 @@ fn trailing_create_actions_keep_targets_through_filter_rescan_and_reorder() {
         harness.press(&["r"]);
         assert_eq!(harness.picker.selection, selection);
         assert!(harness.picker.current_row().unwrap().kind == kind);
-        let view = harness.rendered(120, 40);
+        let buffer = harness.buffer(120, 40);
+        let selected = harness.selected_rows(&buffer);
+        let label = if create_group {
+            "+ New group…"
+        } else {
+            "+ New session…"
+        };
         assert!(
-            view.lines().any(|line| {
-                line.contains('❯')
-                    && line.contains(if create_group {
-                        "+ New group…"
-                    } else {
-                        "+ New session…"
-                    })
-            }),
-            "{view}"
+            matches!(selected.as_slice(), [row] if row.contains(label)),
+            "{selected:?}"
         );
         assert!(harness.launched().is_empty());
         assert!(harness.picker.creation_pending.is_none());
@@ -1817,7 +1817,7 @@ fn experimental_groups_default_off_and_fifth_settings_row_persists_across_restar
         "Saved workspaces",
         "Computer:",
         "Set up exact OMP recovery",
-        "> [ ] Groups (experimental)",
+        "[ ] Groups (experimental)",
     ];
     let positions: Vec<_> = labels
         .iter()
@@ -1826,6 +1826,23 @@ fn experimental_groups_default_off_and_fifth_settings_row_persists_across_restar
     assert!(
         positions.windows(2).all(|pair| pair[0] < pair[1]),
         "{settings}"
+    );
+    let buffer = harness.buffer(140, 30);
+    let bar = harness.picker.tint.selected();
+    let selected: Vec<String> = (0..30)
+        .flat_map(|y| {
+            let cells: Vec<_> = (0..140).map(|x| &buffer[(x, y)]).collect();
+            cells
+                .split(|cell| cell.symbol() == "│")
+                .filter(|panel| !panel.is_empty() && panel.iter().all(|cell| is_bar(cell, bar)))
+                .map(|panel| panel.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+        })
+        .filter(|panel| labels.iter().any(|label| panel.contains(label)))
+        .collect();
+    assert!(
+        matches!(selected.as_slice(), [row] if row.trim_end() == labels[4]),
+        "{selected:?}"
     );
     harness.press(&["enter", "esc"]);
     assert!(harness.rendered(120, 30).contains("+ New group"));

@@ -996,9 +996,7 @@ impl Picker {
                 );
             } else {
                 frame.render_stateful_widget(
-                    List::new(items)
-                        .highlight_symbol("> ")
-                        .highlight_style(self.tint.accent()),
+                    List::new(items).highlight_style(self.tint.selected()),
                     content,
                     &mut self.continuity.list,
                 );
