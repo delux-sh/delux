@@ -169,9 +169,7 @@ impl Setup {
             .collect();
         self.list.select(Some(self.cursor));
         frame.render_stateful_widget(
-            List::new(items)
-                .highlight_symbol("> ")
-                .highlight_style(tint.selected()),
+            List::new(items).highlight_style(tint.selected()),
             list_area,
             &mut self.list,
         );

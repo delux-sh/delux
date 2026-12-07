@@ -821,30 +821,51 @@ impl Picker {
                         if self.state.groups.enabled { "x" } else { " " }
                     ),
                 ];
-                let mut lines: Vec<Line<'static>> = labels
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, label)| {
-                        Line::styled(
-                            format!("{} {label}", if *cursor == i { ">" } else { " " }),
-                            if *cursor == i {
-                                self.tint.accent()
+                // Each option wraps on its own so the selected one is a full-width bar.
+                let mut rest = content;
+                for (i, label) in labels.into_iter().enumerate() {
+                    let option =
+                        Paragraph::new(label)
+                            .wrap(Wrap { trim: false })
+                            .style(if *cursor == i {
+                                self.tint.selected()
                             } else {
                                 theme::muted()
-                            },
-                        )
-                    })
-                    .collect();
-                lines.extend([
+                            });
+                    let height = (option.line_count(rest.width) as u16).min(rest.height);
+                    let [row, below] =
+                        Layout::vertical([Constraint::Length(height), Constraint::Min(0)])
+                            .areas(rest);
+                    frame.render_widget(option, row);
+                    rest = below;
+                }
+                let lines = vec![
                     Line::raw(""),
-                    Line::raw("Default off. Remembers discovered tmux sessions and directories on each computer (Python 3 required)."),
-                    Line::raw("No automatic restart or command replay. OMP recovery requires explicit extension installation per profile."),
-                    Line::raw("Reinstall existing OMP recorders explicitly to preserve restored lineage with older installations."),
-                    Line::raw("Records stay on disk after disabling. Remote recording stops when that computer can be reached."),
-                    Line::raw(format!("Pending recorder shutdowns: {}", if self.state.remember_workspaces { 0 } else { self.state.workspace_recorders.len() })),
-                    Line::raw("Groups are local organization only, default off. Disabling keeps group metadata and running sessions."),
-                ]);
-                frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), content);
+                    Line::raw(
+                        "Default off. Remembers discovered tmux sessions and directories on each computer (Python 3 required).",
+                    ),
+                    Line::raw(
+                        "No automatic restart or command replay. OMP recovery requires explicit extension installation per profile.",
+                    ),
+                    Line::raw(
+                        "Reinstall existing OMP recorders explicitly to preserve restored lineage with older installations.",
+                    ),
+                    Line::raw(
+                        "Records stay on disk after disabling. Remote recording stops when that computer can be reached.",
+                    ),
+                    Line::raw(format!(
+                        "Pending recorder shutdowns: {}",
+                        if self.state.remember_workspaces {
+                            0
+                        } else {
+                            self.state.workspace_recorders.len()
+                        }
+                    )),
+                    Line::raw(
+                        "Groups are local organization only, default off. Disabling keeps group metadata and running sessions.",
+                    ),
+                ];
+                frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), rest);
                 "↑↓ select · Enter/Space change · Esc back"
             }
             Panel::Profile { worker, text } => {

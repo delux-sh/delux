@@ -25,6 +25,46 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+SGR = re.compile(r"\x1b\[([0-9;:]*)m")
+
+
+def styled_cells(line):
+    """(character, reversed, background) for each cell of a `capture-pane -e` line."""
+    cells, reverse, background, position = [], False, None, 0
+    for escape in ESCAPE.finditer(line):
+        cells.extend((char, reverse, background) for char in line[position:escape.start()])
+        position = escape.end()
+        sgr = SGR.fullmatch(escape.group())
+        params = sgr.group(1).split(";") if sgr else []
+        while params:
+            code = params.pop(0)
+            if code in ("", "0"):
+                reverse, background = False, None
+            elif code in ("7", "27"):
+                reverse = code == "7"
+            elif code in ("38", "48"):
+                extended = params[:1] + params[1:2 if params[:1] == ["5"] else 4]
+                del params[:len(extended)]
+                if code == "48":
+                    background = ";".join(extended)
+            elif code.startswith("48:"):
+                background = code
+            elif code == "49":
+                background = None
+            elif code.isdigit() and (40 <= int(code) <= 47 or 100 <= int(code) <= 107):
+                background = code
+    cells.extend((char, reverse, background) for char in line[position:])
+    return cells
+
+
+def painted(cells, border):
+    """Cells drawn as the selection bar: reversed (default tint) or on a
+    background other than their border's (tinted or inactive bar)."""
+    return bool(cells) and all(reverse or background not in (None, border[2])
+                               for _, reverse, background in cells)
+
+
 class Journey:
     def __init__(self, binary, evidence, root):
         self.binary, self.evidence, self.root = binary, evidence, root
@@ -217,7 +257,14 @@ class Journey:
     def keys(self, *keys):
         self.record("keys", keys=keys)
         for key in keys:
+            before = self.screen() if key == "Escape" else None
             self.control(self.viewer, "send-keys", "-t", "picker:0.0", key)
+            if before is not None:
+                # ESC and a key read together parse as Alt+key. Let the picker handle
+                # ESC first; a no-op Escape changes nothing, so stop waiting after 2s.
+                deadline = time.monotonic() + 2
+                while self.screen() == before and time.monotonic() < deadline:
+                    time.sleep(0.05)
 
     def text(self, text):
         self.record("text-input", text=text)
@@ -231,6 +278,35 @@ class Journey:
             if "│" in line:
                 rows.append((index, line.split("│", 2)[1]))
         return rows
+
+    def styled_screen(self):
+        capture = self.control(self.viewer, "capture-pane", "-p", "-e", "-t", "picker:0.0").stdout
+        return [styled_cells(line) for line in capture.splitlines()]
+
+    def selected_rows(self):
+        """Sidebar rows drawn as the selection bar after their marker column."""
+        rows = []
+        for index, cells in enumerate(self.styled_screen(), 1):
+            if cells and cells[0][0] == "╰":
+                break
+            borders = [column for column, (char, _, _) in enumerate(cells) if char == "│"]
+            if not borders:
+                continue
+            left = borders[0]
+            right = borders[1] if len(borders) > 1 else len(cells)
+            if painted(cells[left + 2:right], cells[left]):
+                rows.append((index, "".join(char for char, _, _ in cells[left + 1:right])))
+        return rows
+
+    def selected_panels(self):
+        """Text of every `│`-bounded run of cells drawn entirely as the selection bar."""
+        panels = []
+        for cells in self.styled_screen():
+            borders = [column for column, (char, _, _) in enumerate(cells) if char == "│"]
+            panels.extend("".join(char for char, _, _ in cells[left + 1:right])
+                          for left, right in zip(borders, borders[1:])
+                          if painted(cells[left + 1:right], cells[left]))
+        return panels
 
     def click_at(self, column, row, label=""):
         self.record("mouse-click", label=label, column=column, row=row)
@@ -254,8 +330,7 @@ class Journey:
                   and "Groups (experimental)" in self.screen())
         self.keys("Down", "Down", "Down", "Down")
         self.wait("fifth settings row selected", lambda:
-                  any(line.lstrip("│ ").startswith(">") and "Groups (experimental)" in line
-                      for line in self.screen().splitlines()))
+                  any("Groups (experimental)" in panel for panel in self.selected_panels()))
         self.keys(key)
         checkbox = "[x]" if enabled else "[ ]"
         self.wait("Groups setting durably saved", lambda:
@@ -296,9 +371,8 @@ class Journey:
 
     def select_session(self, name):
         self.find(name)
-        selected = lambda: any("❯" in line and name in line for line in self.screen().splitlines())
-        self.wait("filtered list selection rendered", lambda:
-                  any("❯" in line for line in self.screen().splitlines()))
+        selected = lambda: any(name in row for _, row in self.selected_rows())
+        self.wait("filtered list selection rendered", lambda: bool(self.selected_rows()))
         if not selected():
             self.keys("Down")
         self.wait("session row selected", selected)
@@ -310,7 +384,7 @@ class Journey:
         return self.catalog().get("memberships", {}).get(computer, {}).get(session)
 
     def sidebar(self):
-        return [text.strip().removeprefix("❯").strip() for _, text in self.sidebar_rows()]
+        return [text.strip() for _, text in self.sidebar_rows()]
 
     def unified_sections(self, attention=False):
         rows = self.sidebar()
@@ -724,12 +798,11 @@ class Journey:
         matches = [(index, row) for index, row in self.sidebar_rows()
                    if re.search(rf"\b{re.escape(name)}\b", row)]
         require(matches, f"remote {name} is not visible in the host-filtered list")
-        index, row = matches[-1]
-        if "❯" not in row:
+        index = matches[-1][0]
+        selected = lambda: any(row_index == index for row_index, _ in self.selected_rows())
+        if not selected():
             self.click_at(5, index, f"remote {name}")
-        self.wait(f"remote {name} selected without attaching", lambda:
-                  any(row_index == index and "❯" in text
-                      for row_index, text in self.sidebar_rows()))
+        self.wait(f"remote {name} selected without attaching", selected)
 
     def top_rows(self):
         rows = self.sidebar()
@@ -875,7 +948,7 @@ class Journey:
         group_row = summary_rows[1][0]
         self.click_at(5, group_row, "first click selects the group reconnect summary")
         self.wait("first summary click selects without opening sign-in", lambda:
-                  any(index == group_row and "❯" in row for index, row in self.sidebar_rows())
+                  any(index == group_row for index, _ in self.selected_rows())
                   and "Remote username:" not in self.screen())
         self.click_at(5, group_row, "second click reconnects")
         self.wait_sign_in()
@@ -883,7 +956,7 @@ class Journey:
         self.keys("Escape")
         self.wait("Escape cancels reconnect and retains selected group summary", lambda:
                   "Remote username:" not in self.screen() and self.reconnect_counts() == [2, 2]
-                  and any(index == group_row and "❯" in row for index, row in self.sidebar_rows()))
+                  and any(index == group_row for index, _ in self.selected_rows()))
         require(self.catalog() == before_groups, "cancelled reconnect changed group metadata")
         require(self.remote_work_identities() == before_work,
                 "offline discovery discarded or replaced remote observations")
@@ -944,7 +1017,7 @@ class Journey:
         self.keys("Enter")
 
     def selected_row(self, name):
-        return any("❯" in row and name in row for _, row in self.sidebar_rows())
+        return any(name in row for _, row in self.selected_rows())
 
     def exercise_rename(self):
         self.set_groups_enabled(True)

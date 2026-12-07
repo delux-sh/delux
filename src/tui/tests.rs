@@ -8,7 +8,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{self, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -23,6 +23,13 @@ mod rename;
 #[path = "terminal_view_tests.rs"]
 mod terminal_view;
 const NOW: i64 = 1_000_000;
+
+/// A cell painted with the selection bar style.
+fn is_bar(cell: &ratatui::buffer::Cell, bar: Style) -> bool {
+    bar.fg.is_none_or(|fg| cell.fg == fg)
+        && bar.bg.is_none_or(|bg| cell.bg == bg)
+        && cell.modifier.contains(bar.add_modifier)
+}
 
 fn discovery(workers: Vec<Worker>, warning: String) -> crate::workers::DiscoveryReport {
     crate::workers::DiscoveryReport {
@@ -369,6 +376,26 @@ impl Harness {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Sidebar rows painted as the selection bar after their marker column.
+    fn selected_rows(&self, buffer: &Buffer) -> Vec<String> {
+        let area = self.picker.list_area;
+        let bar = if self.picker.terminal_focused {
+            theme::inactive_selection()
+        } else {
+            self.picker.tint.selected()
+        };
+        (area.top()..area.bottom())
+            .filter(|&y| (area.left() + 1..area.right()).all(|x| is_bar(&buffer[(x, y)], bar)))
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
     }
 
     fn launched(&self) -> Vec<Choice> {
@@ -5021,10 +5048,74 @@ fn agent_markers_keep_columns_and_waiting_header_in_both_layouts() {
             })
             .unwrap();
         let cell = &buffer[(
-            harness.picker.list_area.x + 2,
+            harness.picker.list_area.x,
             harness.picker.list_area.y + (index - harness.picker.list_state.offset()) as u16,
         )];
         assert_eq!(cell.fg, expected.fg.unwrap());
+    }
+}
+
+#[test]
+fn sidebar_selection_is_a_full_width_bar_without_a_caret_gutter() {
+    let computer = worker("box", "box");
+    // 20 columns: two more than names had beside the old caret gutter.
+    let long = "twenty-column-name-x";
+    let sessions = vec![
+        with_agent(session("$1", long), AgentState::Waiting, Some(NOW - 180)),
+        session("$2", "quiet"),
+    ];
+    let mut harness = Harness::new(vec![computer.clone()], vec![ready(&computer, sessions)]);
+    harness.picker.cursor = harness.picker.rows.iter().position(|row| {
+        row.kind == RowKind::Session
+            && harness
+                .picker
+                .session(*row)
+                .is_some_and(|session| session.name == long)
+    });
+    harness.picker.remember();
+    for focused in [false, true] {
+        harness.picker.terminal_focused = focused;
+        let buffer = harness.buffer(120, 30);
+        let area = harness.picker.list_area;
+        assert_eq!(area.width, 30);
+        let rows: Vec<String> = (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect()
+            })
+            .collect();
+        assert!(
+            rows.iter()
+                .all(|row| !row.contains('❯') && !row.starts_with('>')),
+            "{rows:#?}"
+        );
+        // The waiting session is listed under Needs input (shortcut first) and
+        // under its computer (status, pin gap, then the name).
+        let attention = rows.iter().position(|row| row.contains(long)).unwrap();
+        assert!(rows[attention].starts_with("1 "), "{rows:#?}");
+        let session_row = |name| {
+            rows.iter()
+                .rposition(|row: &String| row.contains(name))
+                .unwrap()
+        };
+        for name in [long, "quiet"] {
+            let row = &rows[session_row(name)];
+            assert_eq!(row.find(name), Some(4), "{row}");
+        }
+        let selected = harness.selected_rows(&buffer);
+        assert!(
+            matches!(selected.as_slice(), [row] if row.starts_with("?") && row.contains(long)),
+            "{selected:?}"
+        );
+        let y = area.top() + session_row(long) as u16;
+        let marker = &buffer[(area.x, y)];
+        assert_eq!(marker.symbol(), "?");
+        assert_eq!(marker.fg, theme::warning().fg.unwrap());
+        assert!(!marker.modifier.contains(Modifier::REVERSED));
+        if focused {
+            assert_eq!(marker.bg, theme::inactive_selection().bg.unwrap());
+        }
     }
 }
 
