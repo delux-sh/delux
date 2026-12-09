@@ -1242,10 +1242,7 @@ fn trailing_create_actions_align_below_items_at_wide_and_narrow_widths() {
                 assert!(rows[research + 1].contains("beta"));
                 assert_eq!(empty_group, research + 2);
                 assert_eq!(new_group, empty_group + 1);
-                assert_eq!(
-                    column(&rows[new_group], "+"),
-                    column(&rows[project], "Project")
-                );
+                assert_eq!(column(&rows[new_group], "+"), column(&rows[project], "▾"));
             } else {
                 assert_eq!(new_group, groups + 1);
             }

@@ -649,7 +649,7 @@ impl Picker {
                         if row.kind == RowKind::CreateSession {
                             "    + New session…"
                         } else {
-                            "  + New group…"
+                            "+ New group…"
                         },
                         width,
                     ),
