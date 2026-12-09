@@ -1244,7 +1244,7 @@ fn trailing_create_actions_align_below_items_at_wide_and_narrow_widths() {
                 assert_eq!(new_group, empty_group + 1);
                 assert_eq!(
                     column(&rows[new_group], "+"),
-                    column(&rows[project], "Project")
+                    column(&rows[project], "▾")
                 );
             } else {
                 assert_eq!(new_group, groups + 1);
