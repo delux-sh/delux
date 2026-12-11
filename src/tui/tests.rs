@@ -18,6 +18,8 @@ mod continuity;
 mod groups;
 #[path = "help_tests.rs"]
 mod help;
+#[path = "organized_tests.rs"]
+mod organized;
 #[path = "rename_tests.rs"]
 mod rename;
 #[path = "terminal_view_tests.rs"]
@@ -4515,7 +4517,8 @@ fn only_explicit_pins_are_shown_and_saved() {
         "attaching does not save history"
     );
     // Pinning another session saves it; it then appears in the pinned section.
-    harness.press(&["G", "up", "f"]);
+    harness.picker.show_session("b", "$2");
+    harness.press(&["f"]);
     let saved = harness.effects.borrow().states.last().cloned().unwrap();
     assert!(saved.is_pinned("b", "side"), "{saved:?}");
     assert_eq!(saved.recent, harness.picker.state.recent);
@@ -4613,7 +4616,12 @@ fn pinned_rows_keep_their_computer_visible_in_the_sidebar() {
     assert!(!sidebar.iter().any(|line| line.contains("New group")));
     assert!(sidebar[computers - 1].trim().is_empty());
     assert!(sidebar[computers + 1].contains("studio"));
-    harness.press(&["g", "down", "down", "down", "enter"]);
+    harness.picker.cursor = harness.picker.rows.iter().position(|row| {
+        matches!(row.kind, RowKind::OrganizedSessions(_))
+            && harness.picker.entries[row.entry].worker.key == "a"
+    });
+    harness.picker.remember();
+    harness.press(&["enter", "down", "enter"]);
     let launched = harness.launched();
     assert_eq!(launched[0].worker.key, "a");
     assert_eq!(launched[0].session.as_ref().unwrap().id, "$0");

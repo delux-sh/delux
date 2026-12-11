@@ -48,12 +48,16 @@ fn groups_bulk_assignment_distinguishes_computers_and_keeps_pins() {
         session: "alpha".into(),
     });
     let mut harness = two_computers(state);
-    harness.press(&[" ", "down", "down", "down", " "]);
+    harness.press(&[" "]);
+    harness.picker.show_session("left", "$1");
+    harness.press(&[" "]);
     assert!(
         harness.picker.marked.is_empty(),
         "pin and normal row toggle the same session"
     );
-    harness.press(&[" ", "down", "down", " ", "m", "down", "enter"]);
+    harness.press(&[" "]);
+    harness.picker.show_session("right", "$1");
+    harness.press(&[" ", "m", "down", "enter"]);
     assert_eq!(
         harness.picker.state.groups.group_for("left", "alpha"),
         Some(id)
@@ -79,7 +83,7 @@ fn groups_bulk_assignment_distinguishes_computers_and_keeps_pins() {
 fn groups_single_assignment_and_ungrouping_do_not_attach() {
     let (state, id) = grouped_state(&[]);
     let mut harness = two_computers(state);
-    harness.press(&["down", "down", "m", "down", "enter"]);
+    harness.press(&["down", "down", "down", "m", "down", "enter"]);
     assert_eq!(
         harness.picker.state.groups.group_for("left", "alpha"),
         Some(id)
@@ -155,8 +159,17 @@ fn groups_collapsed_filter_matches_names_hosts_and_groups_without_saving_expansi
             .iter()
             .filter(|row| row.kind == RowKind::Session)
             .count(),
+        0,
+        "grouped computer copies start behind their own disclosures"
+    );
+    assert_eq!(
+        harness
+            .picker
+            .rows
+            .iter()
+            .filter(|row| { matches!(row.kind, RowKind::OrganizedSessions(1)) })
+            .count(),
         2,
-        "collapsing a group leaves both computer copies available"
     );
     for query in ["PROJECT", "alpha", "Buildbox"] {
         harness.press(&["/", query]);
@@ -180,7 +193,7 @@ fn groups_collapsed_filter_matches_names_hosts_and_groups_without_saving_expansi
             .iter()
             .any(|row| matches!(row.kind, RowKind::GroupSession(_)))
     );
-    assert!(restarted.rendered(120, 30).contains("alpha"));
+    assert!(!restarted.rendered(120, 30).contains("alpha"));
     restarted.press(&["/", "Project", "enter"]);
     assert!(restarted.rendered(120, 30).contains("alpha"));
 }
@@ -261,45 +274,171 @@ fn groups_refresh_unavailable_and_rediscovery_preserve_target_and_never_fabricat
 }
 
 #[test]
-fn groups_creation_requires_explicit_computer_and_assigns_only_after_success() {
-    let (state, id) = grouped_state(&[]);
+fn groups_creation_actions_choose_computer_and_assign_only_after_success() {
+    for populated in [false, true] {
+        for activation in ["header-n", "enter", "tab", "n", "click"] {
+            let (mut state, _) = grouped_state(&[key("right", "alpha")]);
+            let members = [key("left", "alpha")];
+            state
+                .groups
+                .apply(GroupChange::Create {
+                    name: "Research",
+                    sessions: if populated { &members } else { &[] },
+                })
+                .unwrap();
+            let id = state.groups.groups[1].id;
+            let mut harness = two_computers(state);
+            let kind = if activation == "header-n" {
+                RowKind::GroupHeader(id)
+            } else {
+                RowKind::CreateGroupSession(id)
+            };
+            let index = harness
+                .picker
+                .rows
+                .iter()
+                .position(|row| row.kind == kind)
+                .unwrap();
+            harness.picker.cursor = Some(index);
+            harness.picker.remember();
+            if activation == "click" {
+                harness.press(&["g"]);
+                harness.buffer(120, 40);
+                let area = harness.picker.list_area;
+                let y = index - harness.picker.list_state.offset();
+                let command = harness.picker.mouse(wheel(
+                    MouseEventKind::Down(event::MouseButton::Left),
+                    area.x,
+                    area.y + y as u16,
+                ));
+                harness.drive(command);
+            } else {
+                harness.press(&[if activation == "header-n" {
+                    "n"
+                } else {
+                    activation
+                }]);
+            }
+            assert!(
+                harness
+                    .rendered(100, 24)
+                    .contains("New session · Research · choose computer")
+            );
+            assert!(harness.picker.creation.is_none());
+            assert!(harness.picker.creation_pending.is_none());
+            assert!(harness.launched().is_empty());
+            harness.press(&["down", "enter"]);
+            let form = harness.picker.creation.as_ref().unwrap();
+            assert_eq!(form.worker.key, "right");
+            assert_eq!(form.selected_group(), Some(id));
+            harness.press(&["new-work", "up"]);
+            let Some(Command::Create { worker, .. }) = harness
+                .picker
+                .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            else {
+                panic!("expected explicit creation");
+            };
+            assert_eq!(
+                harness.picker.state.groups.group_for("right", "new-work"),
+                None
+            );
+            let created = session("$7", "new-work");
+            let command = harness.picker.update(Message::Created {
+                worker,
+                result: Ok((created.clone(), vec![created])),
+            });
+            harness.drive(command);
+            assert_eq!(
+                harness.picker.state.groups.group_for("right", "new-work"),
+                Some(id)
+            );
+            assert_eq!(harness.launched()[0].worker.key, "right");
+        }
+    }
+}
+
+#[test]
+fn group_creation_action_keeps_its_group_through_filter_reorder_and_cancel() {
+    let (mut state, group) = grouped_state(&[]);
+    state
+        .groups
+        .apply(GroupChange::Create {
+            name: "Other",
+            sessions: &[],
+        })
+        .unwrap();
     let mut harness = two_computers(state);
-    harness.press(&["n"]);
-    assert!(!harness.rendered(100, 24).contains("choose group"));
-    assert!(harness.rendered(100, 24).contains("choose computer"));
+    harness.press(&["g", "down"]);
+    assert_eq!(
+        harness.picker.selection,
+        Selection::CreateGroupSession(group)
+    );
+    harness.press(&["/", "Project"]);
+    assert!(
+        !harness
+            .picker
+            .rows
+            .iter()
+            .any(|row| matches!(row.kind, RowKind::CreateGroupSession(_)))
+    );
+    harness.press(&["esc"]);
+    harness.picker.state.groups.groups.reverse();
+    harness.picker.entries.reverse();
+    harness.picker.rebuild();
+    assert_eq!(
+        harness.picker.selection,
+        Selection::CreateGroupSession(group)
+    );
+    assert!(harness.picker.current_row().unwrap().kind == RowKind::CreateGroupSession(group));
+    harness.press(&["enter", "enter"]);
+    let form = harness.picker.creation.as_ref().unwrap();
+    assert_eq!(form.worker.key, "right");
+    assert_eq!(form.selected_group(), Some(group));
+    harness.press(&["esc"]);
     assert!(harness.picker.creation.is_none());
-    assert!(harness.picker.creation_pending.is_none());
-    harness.press(&["down", "enter"]);
-    assert_eq!(
-        harness.picker.creation.as_ref().unwrap().worker.key,
-        "right"
+    assert!(harness.effects.borrow().states.is_empty());
+    assert!(harness.launched().is_empty());
+    harness.press(&["m", "d", "y"]);
+    assert!(harness.picker.state.groups.group(group).is_none());
+    assert_eq!(harness.picker.selection, Selection::CreateGroup);
+    assert!(harness.picker.current_row().unwrap().kind == RowKind::CreateGroup);
+}
+
+#[test]
+fn group_creation_actions_follow_collapse_and_groups_enablement_without_computers() {
+    let (state, group) = grouped_state(&[]);
+    let mut harness = Harness::with_state(vec![], vec![], state);
+    harness.press(&["g", "down", "enter", "enter"]);
+    assert!(harness.rendered(100, 24).contains("No computer selected"));
+    assert!(harness.picker.creation.is_none());
+    harness.press(&["esc", "g", "enter"]);
+    assert!(
+        !harness
+            .picker
+            .rows
+            .iter()
+            .any(|row| matches!(row.kind, RowKind::CreateGroupSession(_)))
     );
+    harness.press(&["enter", "down"]);
     assert_eq!(
-        harness.picker.creation.as_ref().unwrap().selected_group(),
-        Some(id)
+        harness.picker.selection,
+        Selection::CreateGroupSession(group)
     );
-    harness.press(&["new-work", "up"]);
-    let Some(Command::Create { worker, .. }) = harness
-        .picker
-        .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-    else {
-        panic!("expected explicit creation");
-    };
-    assert_eq!(
-        harness.picker.state.groups.group_for("right", "new-work"),
-        None
+    open_groups_setting(&mut harness);
+    harness.press(&["enter", "esc"]);
+    assert!(!harness.picker.state.groups.enabled);
+    assert!(
+        !harness
+            .picker
+            .rows
+            .iter()
+            .any(|row| matches!(row.kind, RowKind::CreateGroupSession(_)))
     );
-    let created = session("$7", "new-work");
-    let command = harness.picker.update(Message::Created {
-        worker,
-        result: Ok((created.clone(), vec![created])),
-    });
-    harness.drive(command);
-    assert_eq!(
-        harness.picker.state.groups.group_for("right", "new-work"),
-        Some(id)
-    );
-    assert_eq!(harness.launched()[0].worker.key, "right");
+    assert!(!matches!(
+        harness.picker.selection,
+        Selection::CreateGroupSession(_)
+    ));
+    assert!(harness.launched().is_empty());
 }
 
 #[test]
@@ -566,7 +705,8 @@ fn groups_creation_on_a_session_preserves_computer_and_directory_but_defaults_un
     harness
         .picker
         .update(Message::Checked(ready(&right, vec![existing])));
-    harness.press(&["G", "up", "n"]);
+    harness.picker.show_session("right", "$1");
+    harness.press(&["n"]);
     let form = harness
         .picker
         .creation
@@ -686,7 +826,13 @@ fn browse_sections_keep_groups_and_all_computers_together() {
         row.kind,
         RowKind::GroupSession(_) | RowKind::Reconnect { .. }
     )));
-    harness.press(&["down", "down", "enter"]);
+    harness.picker.cursor = harness
+        .picker
+        .rows
+        .iter()
+        .position(|row| matches!(row.kind, RowKind::OrganizedSessions(_)));
+    harness.picker.remember();
+    harness.press(&["enter", "down", "enter"]);
     assert_eq!(harness.launched()[0].worker.key, "left");
     harness.press(&["G", "enter"]);
     assert_eq!(harness.picker.input.as_ref().unwrap().key, "offline");
@@ -750,7 +896,11 @@ fn group_pin_and_computer_copies_share_one_bulk_assignment_key() {
         harness.picker.marked.is_empty(),
         "group copy toggles the pin's mark"
     );
-    harness.press(&["down", " ", "down", "down", " ", "down", "down", " "]);
+    harness.press(&["down", " "]);
+    harness.picker.show_session("left", "$1");
+    harness.press(&[" "]);
+    harness.picker.show_session("right", "$1");
+    harness.press(&[" "]);
     assert_eq!(harness.picker.marked, HashSet::from([key("left", "alpha")]));
     harness.press(&["g", " "]);
     assert!(
@@ -785,7 +935,7 @@ fn duplicate_rows_retain_their_section_across_refresh_filter_and_disappearance()
         vec!["g"],
         vec!["g", "down"],
         vec!["g", "down", "down", "down"],
-        vec!["G", "up", "up", "up"],
+        vec!["G", "up", "up", "enter", "down"],
     ] {
         let (mut state, _) = grouped_state(&[key("left", "alpha"), key("right", "alpha")]);
         state.pins.push(Pin {
@@ -861,7 +1011,7 @@ fn collapsing_a_selected_group_child_never_jumps_to_its_computer_copy() {
         harness.picker.current_row().unwrap().kind,
         RowKind::GroupSession(_)
     ));
-    harness.press(&["G", "up", "up", "up"]);
+    harness.picker.show_session("left", "$1");
     assert!(
         harness
             .picker
@@ -1257,8 +1407,15 @@ fn trailing_create_actions_align_below_items_at_wide_and_narrow_widths() {
                 assert!(groups < project && project + 1 < research);
                 assert!(rows[project + 1].contains("alpha"));
                 assert!(rows[research + 1].contains("beta"));
-                assert_eq!(empty_group, research + 2);
-                assert_eq!(new_group, empty_group + 1);
+                assert_eq!(empty_group, research + 3);
+                assert_eq!(new_group, empty_group + 2);
+                for action in [project + 2, research + 2, empty_group + 1] {
+                    assert!(rows[action].contains("+ New session…"));
+                    assert_eq!(
+                        column(&rows[action], "+"),
+                        column(&rows[project + 1], "alpha")
+                    );
+                }
                 assert_eq!(column(&rows[new_group], "+"), column(&rows[project], "▾"));
             } else {
                 assert_eq!(new_group, groups + 1);
@@ -1272,20 +1429,36 @@ fn trailing_create_actions_align_below_items_at_wide_and_narrow_widths() {
                 .find(|(_, row)| row.contains("Studio"))
                 .unwrap()
                 .0;
-            assert!(rows[studio + 1].contains("alpha"));
-            assert!(rows[studio + 2].contains("zeta"));
-            assert!(rows[studio + 3].contains("+ New session…"));
+            let studio_action = if with_groups {
+                assert!(rows[studio + 1].contains("zeta"));
+                assert!(rows[studio + 3].contains("Grouped / pinned (1)"));
+                studio + 2
+            } else {
+                assert!(rows[studio + 1].contains("alpha"));
+                assert!(rows[studio + 2].contains("zeta"));
+                studio + 3
+            };
+            assert!(rows[studio_action].contains("+ New session…"));
             assert!(rows[studio + 4].contains("Session history (1)"));
             assert!(!rows.iter().any(|row| row.contains("finished")));
             let buildbox = studio + 5;
             assert!(rows[buildbox].contains("Buildbox"));
-            assert!(rows[buildbox + 1].contains("beta"));
-            assert!(rows[buildbox + 2].contains("+ New session…"));
+            let buildbox_action = if with_groups {
+                assert!(rows[buildbox + 2].contains("Grouped / pinned (1)"));
+                buildbox + 1
+            } else {
+                assert!(rows[buildbox + 1].contains("beta"));
+                buildbox + 2
+            };
+            assert!(rows[buildbox_action].contains("+ New session…"));
             let vacant = buildbox + 3;
             assert!(rows[vacant].contains("Vacant"));
             assert!(rows[vacant + 1].contains("+ New session…"));
-            let name_column = column(&rows[studio + 1], "alpha");
-            for index in [studio + 3, buildbox + 2, vacant + 1] {
+            let name_column = column(
+                &rows[studio + 1],
+                if with_groups { "zeta" } else { "alpha" },
+            );
+            for index in [studio_action, buildbox_action, vacant + 1] {
                 assert_eq!(column(&rows[index], "+"), name_column);
                 let cell = &buffer[(area.x + name_column as u16, area.y + index as u16)];
                 assert_eq!(cell.fg, harness.picker.tint.secondary().fg.unwrap());
@@ -1353,7 +1526,7 @@ fn trailing_create_actions_keep_targets_through_filter_rescan_and_reorder() {
         let mut harness = two_computers(state);
         let target = harness.picker.entries[1].worker.clone();
         if create_group {
-            harness.press(&["g", "down", "down"]);
+            harness.press(&["g", "down", "down", "down", "down"]);
         } else {
             select_create_session(&mut harness, "right");
         }

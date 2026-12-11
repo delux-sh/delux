@@ -79,7 +79,9 @@ impl Picker {
                 Selection::Cached(host, id, WorkSection::Group(_)) => {
                     Selection::Cached(host.clone(), id.clone(), WorkSection::Computer)
                 }
-                Selection::Group(_) | Selection::CreateGroup => Selection::None,
+                Selection::Group(_) | Selection::CreateGroupSession(_) | Selection::CreateGroup => {
+                    Selection::None
+                }
                 _ => continue,
             };
         }
@@ -106,6 +108,7 @@ impl Picker {
             | RowKind::ComputerHeading
             | RowKind::CreateSession
             | RowKind::SessionHistory(_)
+            | RowKind::OrganizedSessions(_)
             | RowKind::Reconnect { .. }
             | RowKind::Session
             | RowKind::GroupSession(_)
@@ -284,6 +287,10 @@ impl Picker {
                 .push(Row::new(RowKind::GroupHeader(group.id), 0, 0));
             if !self.group_collapsed(group.id) || !query.is_empty() {
                 self.rows.extend(rows);
+                if query.is_empty() {
+                    self.rows
+                        .push(Row::new(RowKind::CreateGroupSession(group.id), 0, 0));
+                }
             }
         }
         if query.is_empty() {
@@ -316,6 +323,7 @@ impl Picker {
     fn selected_group(&self) -> Option<GroupId> {
         let row = self.current_row()?;
         if let RowKind::GroupHeader(group)
+        | RowKind::CreateGroupSession(group)
         | RowKind::Reconnect {
             section: WorkSection::Group(group),
             ..
@@ -485,7 +493,10 @@ impl Picker {
                 if key.code == KeyCode::Char('y') && self.persist_group(GroupChange::Delete(*id)) {
                     self.notice =
                         "Group deleted. Sessions were not ended; they are now Ungrouped.".into();
-                    if self.selection == Selection::Group(*id) {
+                    if matches!(
+                        self.selection,
+                        Selection::Group(group) | Selection::CreateGroupSession(group) if group == *id
+                    ) {
                         self.selection = Selection::CreateGroup;
                     }
                     self.rebuild();
@@ -594,6 +605,11 @@ impl Picker {
                 display(&self.entries[row.entry].worker.name, 160),
                 "Enter, Tab or n: new session here.",
             ),
+            RowKind::CreateGroupSession(group) => (
+                "New session".into(),
+                format!("Group · {}", display(self.group_name(Some(group)), 160)),
+                "Enter, Tab or n: choose a computer.",
+            ),
             RowKind::GroupHeader(group) => (
                 display(self.group_name(Some(group)), 160),
                 "Session group".into(),
@@ -644,16 +660,16 @@ impl Picker {
                 ),
                 style,
             ))),
-            RowKind::CreateSession | RowKind::CreateGroup => {
+            RowKind::CreateSession | RowKind::CreateGroupSession(_) | RowKind::CreateGroup => {
                 let selected = self
                     .current_row()
                     .is_some_and(|current| current.kind == row.kind && current.entry == row.entry);
                 Some(ListItem::new(Line::styled(
                     fit(
-                        if row.kind == RowKind::CreateSession {
-                            "    + New session…"
-                        } else {
+                        if row.kind == RowKind::CreateGroup {
                             "+ New group…"
+                        } else {
+                            "    + New session…"
                         },
                         width,
                     ),

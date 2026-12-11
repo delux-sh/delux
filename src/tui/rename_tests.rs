@@ -116,6 +116,10 @@ fn rename_is_offered_only_on_live_session_rows() {
         .picker
         .update(Message::Checked(ready(&local, vec![session("$0", "work")])));
     select(&mut harness, |kind| {
+        matches!(kind, RowKind::OrganizedSessions(_))
+    });
+    harness.press(&["enter"]);
+    select(&mut harness, |kind| {
         matches!(kind, RowKind::SessionHistory(_))
     });
     harness.press(&["enter"]);
@@ -150,8 +154,10 @@ fn rename_is_offered_only_on_live_session_rows() {
         RowKind::GroupHeader(GroupId(1)),
         RowKind::Computer,
         RowKind::CreateSession,
+        RowKind::CreateGroupSession(GroupId(1)),
         RowKind::CreateGroup,
         RowKind::SessionHistory(0),
+        RowKind::OrganizedSessions(1),
         RowKind::Cached(0, WorkSection::Computer),
         RowKind::Reconnect {
             count: 0,
@@ -554,7 +560,7 @@ fn rename_metadata_save_failure_keeps_the_rename_and_names_what_was_not_moved() 
         pinned_grouped_state(true),
     );
     harness.picker.services.update_state = Box::new(|_| Err("disk full".into()));
-    select(&mut harness, |kind| kind == RowKind::Session);
+    harness.picker.show_session(&computer.key, &original.id);
     let (worker, session, _) = request(&mut harness, "new");
     let result = renamed(&original, "new");
     harness.picker.update(Message::Renamed {
@@ -587,7 +593,7 @@ fn uncertain_or_changed_rename_rescans_without_retrying_or_moving_metadata() {
             vec![ready(&computer, vec![original.clone()])],
             pinned_grouped_state(true),
         );
-        select(&mut harness, |kind| kind == RowKind::Session);
+        harness.picker.show_session(&computer.key, &original.id);
         let (worker, session, _) = request(&mut harness, "new");
         let generation = harness.picker.generation;
         let command = harness.picker.update(Message::Renamed {
@@ -624,7 +630,7 @@ fn stale_rename_does_not_move_pins_or_groups() {
         vec![ready(&computer, vec![original.clone()])],
         state,
     );
-    select(&mut harness, |kind| kind == RowKind::Session);
+    harness.picker.show_session(&computer.key, &original.id);
     let (worker, session, _) = request(&mut harness, "new");
     let middle = renamed(&original, "middle");
     harness

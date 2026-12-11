@@ -112,11 +112,13 @@ enum RowKind {
     GroupSession(GroupId),
     CreateGroup,
     CreateSession,
+    CreateGroupSession(GroupId),
     Reconnect {
         count: usize,
         section: WorkSection,
     },
     SessionHistory(usize),
+    OrganizedSessions(usize),
     Cached(usize, WorkSection),
     Session,
     Computer,
@@ -153,6 +155,7 @@ enum Selection {
     None,
     Computer(String),
     SessionHistory(String),
+    OrganizedSessions(String),
     Group(GroupId),
     Grouped {
         group: GroupId,
@@ -165,6 +168,7 @@ enum Selection {
     },
     CreateGroup,
     CreateSession(String),
+    CreateGroupSession(GroupId),
     Cached(
         crate::state::WorkspaceHost,
         crate::continuity::WorkId,
@@ -482,6 +486,7 @@ struct Picker {
     attention_waiting: usize,
     checks_expanded: bool,
     expanded_history: HashSet<String>,
+    organized_expanded: HashSet<String>,
     status_errors: HashMap<String, String>,
     status_pending: HashSet<String>,
     view_area: Rect,
@@ -581,6 +586,7 @@ impl Picker {
             attention_waiting: 0,
             checks_expanded: false,
             expanded_history: HashSet::new(),
+            organized_expanded: HashSet::new(),
             status_errors: HashMap::new(),
             status_pending: HashSet::new(),
             view_area: Rect::default(),
@@ -1563,6 +1569,7 @@ impl Picker {
                 | RowKind::GroupSession(_)
                 | RowKind::CreateGroup
                 | RowKind::CreateSession
+                | RowKind::CreateGroupSession(_)
                 | RowKind::Pinned
                 | RowKind::AttentionSession
                 | RowKind::Computer
@@ -1570,6 +1577,7 @@ impl Picker {
                 | RowKind::Reconnect { .. }
                 | RowKind::Cached(_, _)
                 | RowKind::SessionHistory(_)
+                | RowKind::OrganizedSessions(_)
         )
     }
 
@@ -1633,6 +1641,7 @@ impl Picker {
             }
             RowKind::GroupHeader(group) => return Selection::Group(group),
             RowKind::CreateGroup => return Selection::CreateGroup,
+            RowKind::CreateGroupSession(group) => return Selection::CreateGroupSession(group),
             RowKind::Reconnect { section, .. } => {
                 return Selection::Reconnect {
                     host: crate::state::WorkspaceHost::from_worker(&self.entries[row.entry].worker),
@@ -1658,6 +1667,7 @@ impl Picker {
         match row.kind {
             RowKind::Computer => Selection::Computer(worker.key.clone()),
             RowKind::SessionHistory(_) => Selection::SessionHistory(worker.key.clone()),
+            RowKind::OrganizedSessions(_) => Selection::OrganizedSessions(worker.key.clone()),
             RowKind::CreateSession => Selection::CreateSession(worker.key.clone()),
             RowKind::AttentionSession => self.session(row).map_or(Selection::None, |session| {
                 Selection::Attention(attention::Identity::new(worker, session))
@@ -1846,6 +1856,16 @@ impl Picker {
             self.rows.extend(pinned);
         }
         self.append_group_rows(&query);
+        let selected_cached = match &self.selection {
+            Selection::Cached(host, id, WorkSection::Computer) => {
+                self.continuity.catalog.work.iter().find(|work| {
+                    work.host.key == host.key
+                        && work.host.destination == host.destination
+                        && work.id == *id
+                })
+            }
+            _ => None,
+        };
         // Keep discovery/rescan order within each section. Only availability
         // moves a computer across the divider during background updates.
         for other in [false, true] {
@@ -1912,10 +1932,53 @@ impl Picker {
                     RowKind::ComputerHeading
                 };
                 self.rows.push(Row::new(kind, i, 0));
-                self.rows
-                    .extend(visible.map(|j| Row::new(RowKind::Session, i, j)));
+                let organized = |session: &Session| {
+                    self.state.is_pinned(&entry.worker.key, &session.name)
+                        || (groups.enabled
+                            && groups.group_for(&entry.worker.key, &session.name).is_some())
+                };
+                let mut organized_count = 0;
+                let mut expanded = self.organized_expanded.contains(&entry.worker.key);
+                for j in visible {
+                    if query.is_empty() && organized(&sessions[j]) {
+                        organized_count += 1;
+                        if !expanded
+                            && (matches!(
+                                &self.selection,
+                                Selection::Session { worker, session }
+                                    if *worker == entry.worker.key && *session == sessions[j].id
+                            ) || selected_cached.is_some_and(|work| {
+                                let session = &sessions[j];
+                                work.host.matches(&entry.worker)
+                                    && work.runtime.id == session.id
+                                    && work.runtime.server_pid == session.server_pid
+                                    && work.runtime.server_start == session.server_start
+                                    && work.runtime.socket_path == session.socket_path
+                                    && work.runtime.created == session.created
+                            }))
+                        {
+                            self.organized_expanded.insert(entry.worker.key.clone());
+                            expanded = true;
+                        }
+                    } else {
+                        self.rows.push(Row::new(RowKind::Session, i, j));
+                    }
+                }
                 if query.is_empty() && entry.status() == Status::Ready {
                     self.rows.push(Row::new(RowKind::CreateSession, i, 0));
+                }
+                if organized_count > 0 {
+                    self.rows
+                        .push(Row::new(RowKind::OrganizedSessions(organized_count), i, 0));
+                    if expanded {
+                        self.rows.extend(
+                            sessions
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, session)| organized(session))
+                                .map(|(j, _)| Row::new(RowKind::Session, i, j)),
+                        );
+                    }
                 }
                 if cached_count == 0 {
                     continue;
@@ -1954,7 +2017,8 @@ impl Picker {
         }
         if let Selection::Computer(worker) = &self.selection
             && let Some(index) = self.rows.iter().position(|row| {
-                row.kind == RowKind::Session && self.entries[row.entry].worker.key == *worker
+                matches!(row.kind, RowKind::Session | RowKind::OrganizedSessions(_))
+                    && self.entries[row.entry].worker.key == *worker
             })
         {
             self.cursor = Some(index);
@@ -1963,7 +2027,9 @@ impl Picker {
         }
         let retained = match &self.selection {
             Selection::None => true,
-            Selection::Computer(worker) | Selection::SessionHistory(worker) => {
+            Selection::Computer(worker)
+            | Selection::SessionHistory(worker)
+            | Selection::OrganizedSessions(worker) => {
                 self.entries.iter().any(|entry| entry.worker.key == *worker)
             }
             Selection::Session { worker, session } => self.entries.iter().any(|entry| {
@@ -1981,7 +2047,9 @@ impl Picker {
                 self.state.groups.group_for(&key.worker, &key.session) == Some(*group)
                     && self.resolve(&key.worker, &key.session).is_some()
             }
-            Selection::Group(group) => self.state.groups.group(*group).is_some(),
+            Selection::Group(group) | Selection::CreateGroupSession(group) => {
+                self.state.groups.group(*group).is_some()
+            }
             Selection::Attention(identity) => self.attention_order.contains(identity),
             Selection::Cached(_, _, _) => false,
             Selection::Reconnect { host, .. } => self
@@ -1997,7 +2065,10 @@ impl Picker {
         if self.selection == Selection::None || (self.filtering && retained) {
             self.cursor = self.rows.iter().copied().position(|row| {
                 Self::selectable(row)
-                    && row.kind != RowKind::CreateSession
+                    && !matches!(
+                        row.kind,
+                        RowKind::CreateSession | RowKind::CreateGroupSession(_)
+                    )
                     && (row.kind != RowKind::CreateGroup || self.entries.is_empty())
             });
             if self.selection == Selection::None
@@ -2014,6 +2085,14 @@ impl Picker {
     fn activate(&mut self) -> Option<Command> {
         let row = self.current_row()?;
         match row.kind {
+            RowKind::OrganizedSessions(_) => {
+                let worker = &self.entries[row.entry].worker.key;
+                if !self.organized_expanded.remove(worker) {
+                    self.organized_expanded.insert(worker.clone());
+                }
+                self.rebuild();
+                return None;
+            }
             RowKind::SessionHistory(_) => {
                 let worker = &self.entries[row.entry].worker.key;
                 if !self.expanded_history.remove(worker) {
@@ -2032,7 +2111,9 @@ impl Picker {
                 self.open_details();
                 return None;
             }
-            RowKind::CreateSession => return self.start_creation(),
+            RowKind::CreateSession | RowKind::CreateGroupSession(_) => {
+                return self.start_creation();
+            }
             RowKind::CreateGroup => {
                 self.group_dialog = Some(groups::Dialog::Name {
                     id: None,
