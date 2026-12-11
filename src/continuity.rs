@@ -38,6 +38,8 @@ pub struct Work {
     pub directory: String,
     pub program: String,
     pub last_seen: Option<i64>,
+    #[serde(default)]
+    pub missing: bool,
     pub origin: Option<Origin>,
     #[serde(default)]
     pub intent: Intent,
@@ -337,7 +339,20 @@ impl Catalog {
                     origin: None,
                     intent: Intent::Open,
                     workspace_updated: None,
+                    missing: false,
                 });
+            }
+        }
+        for work in &mut self.work {
+            if same_host(&work.host, host) {
+                let runtime = &work.runtime;
+                work.missing = !identities.contains(&(
+                    runtime.id.as_str(),
+                    runtime.server_pid,
+                    runtime.server_start,
+                    runtime.socket_path.as_str(),
+                    runtime.created,
+                ));
             }
         }
         Ok(())
@@ -383,6 +398,7 @@ impl Catalog {
                 let incoming = &saved.record.session;
                 let mut restored = self.work[index].clone();
                 restored.runtime = incoming.clone();
+                restored.missing = false;
                 // Keep the high-water mark even when a causal restore moves the
                 // remote clock backwards, so an older snapshot cannot undo it.
                 restored.workspace_updated =
@@ -403,6 +419,7 @@ impl Catalog {
                     restored.directory.clone_from(&live.directory);
                     restored.program.clone_from(&live.program);
                     restored.last_seen = live.last_seen;
+                    restored.missing = live.missing;
                     if let Some(origin) = &live.origin
                         && restored
                             .origin
@@ -434,6 +451,7 @@ impl Catalog {
                     origin: None,
                     intent: Intent::Open,
                     workspace_updated: Some(saved.record.updated),
+                    missing: false,
                 });
             }
         }
@@ -738,9 +756,177 @@ mod tests {
         assert_eq!(catalog, prior);
         assert!(catalog.observe(&worker, &[session(1)], -1).is_err());
         assert_eq!(catalog, prior);
+        assert!(
+            catalog
+                .observe(&worker, &[session(1), session(1)], 101)
+                .is_err()
+        );
+        assert_eq!(catalog, prior);
+        catalog.observe(&worker, &[], 99).unwrap();
+        assert_eq!(catalog, prior);
         catalog.observe(&worker, &[], 102).unwrap();
-        assert_eq!(catalog.work, prior.work);
+        let mut expected = prior.work;
+        expected[0].missing = true;
+        assert_eq!(catalog.work, expected);
         assert_eq!(catalog.hosts[0].last_seen, Some(102));
+    }
+
+    #[test]
+    fn confirmed_absence_survives_reload_and_outage_metadata_updates() {
+        let dir = TempDir::new();
+        let path = dir.path().join("continuity.json");
+        let path = path.to_str().unwrap();
+        let worker = worker();
+        let catalog = update(
+            path,
+            Change::Observe {
+                worker: &worker,
+                sessions: &[session(0)],
+                now: 100,
+            },
+        )
+        .unwrap();
+        let saved = saved(&worker, &catalog.work[0].runtime);
+        let catalog = update(path, Change::Seed(std::slice::from_ref(&saved))).unwrap();
+        let work = &catalog.work[0];
+        update(
+            path,
+            Change::Intent {
+                host: &work.host,
+                id: &work.id,
+                intent: Intent::Kept,
+            },
+        )
+        .unwrap();
+        let catalog = update(
+            path,
+            Change::Origin {
+                host: &work.host,
+                runtime: &work.runtime,
+                origin: &origin(99),
+            },
+        )
+        .unwrap();
+        let mut expected = catalog.work;
+        expected[0].missing = true;
+        update(
+            path,
+            Change::Observe {
+                worker: &worker,
+                sessions: &[],
+                now: 101,
+            },
+        )
+        .unwrap();
+        assert_eq!(load(path).unwrap().work, expected);
+        // An outage supplies no successful inventory, only cached saved work.
+        update(path, Change::Seed(&[saved])).unwrap();
+        update(
+            path,
+            Change::Aliases {
+                worker: &worker,
+                aliases: &["build.example".into()],
+            },
+        )
+        .unwrap();
+        let reloaded = load(path).unwrap();
+        assert_eq!(reloaded.work, expected);
+        assert_eq!(reloaded.hosts[0].last_seen, Some(101));
+    }
+
+    #[test]
+    fn equal_timestamp_inventories_apply_absence_and_reappearance_in_order() {
+        let worker = worker();
+        let mut catalog = Catalog::default();
+        catalog.observe(&worker, &[session(0)], 100).unwrap();
+        let expected = catalog.work[0].clone();
+        catalog.observe(&worker, &[], 100).unwrap();
+        assert!(catalog.work[0].missing);
+        catalog.observe(&worker, &[session(0)], 100).unwrap();
+        assert_eq!(catalog.work, [expected]);
+        catalog.observe(&worker, &[], 100).unwrap();
+        assert!(catalog.work[0].missing);
+    }
+
+    #[test]
+    fn stale_inventory_cannot_revive_missing_work_but_reappearance_can() {
+        let worker = worker();
+        let mut catalog = Catalog::default();
+        catalog.observe(&worker, &[session(0)], 100).unwrap();
+        catalog.observe(&worker, &[], 102).unwrap();
+        let prior = catalog.clone();
+        catalog.observe(&worker, &[session(0)], 101).unwrap();
+        assert_eq!(catalog, prior);
+        let mut returning = session(0);
+        returning.name = "renamed".into();
+        catalog.observe(&worker, &[returning], 103).unwrap();
+        assert_eq!(catalog.work.len(), 1);
+        assert!(!catalog.work[0].missing);
+        assert_eq!(catalog.work[0].runtime, prior.work[0].runtime);
+        assert_eq!(catalog.work[0].name, "renamed");
+        assert_eq!(catalog.work[0].last_seen, Some(103));
+    }
+
+    #[test]
+    fn same_name_replacement_marks_only_the_old_lifetime_missing() {
+        let worker = worker();
+        let mut catalog = Catalog::default();
+        catalog.observe(&worker, &[session(0)], 100).unwrap();
+        let original = catalog.work[0].clone();
+        catalog
+            .set_intent(&original.host, &original.id, Intent::Kept)
+            .unwrap();
+        let mut replacement = session(0);
+        replacement.created += 1;
+        catalog.observe(&worker, &[replacement], 101).unwrap();
+        assert_eq!(catalog.work.len(), 2);
+        assert!(catalog.work[0].missing);
+        assert_eq!(catalog.work[0].runtime, original.runtime);
+        assert_eq!(catalog.work[0].intent, Intent::Kept);
+        assert!(!catalog.work[1].missing);
+        assert_eq!(catalog.work[1].name, original.name);
+        assert_eq!(
+            catalog.work[1].runtime.created,
+            original.runtime.created + 1
+        );
+        assert_eq!(catalog.work[1].intent, Intent::Open);
+    }
+
+    #[test]
+    fn empty_inventory_preserves_other_host_keys_and_routes() {
+        let worker = worker();
+        let mut rerouted = worker.clone();
+        rerouted.destination = Some("me@other".into());
+        let mut other = worker.clone();
+        other.key = "other-peer".into();
+        let mut catalog = Catalog::default();
+        for worker in [&worker, &rerouted, &other] {
+            catalog.observe(worker, &[session(0)], 100).unwrap();
+        }
+        let prior = catalog.clone();
+        catalog.observe(&worker, &[], 101).unwrap();
+        assert!(catalog.work[0].missing);
+        assert_eq!(catalog.work[1..], prior.work[1..]);
+        assert_eq!(catalog.hosts[1..], prior.hosts[1..]);
+        catalog.observe(&rerouted, &[], 101).unwrap();
+        assert!(catalog.work[0].missing);
+        assert!(catalog.work[1].missing);
+        assert_eq!(catalog.work[2], prior.work[2]);
+    }
+
+    #[test]
+    fn legacy_catalog_without_missing_field_retains_unknown_liveness() {
+        let dir = TempDir::new();
+        let path = dir.path().join("continuity.json");
+        let mut catalog = Catalog::default();
+        catalog.observe(&worker(), &[session(0)], 100).unwrap();
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&catalog.encode().unwrap()).unwrap();
+        raw["work"][0].as_object_mut().unwrap().remove("missing");
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let loaded = load(path.to_str().unwrap()).unwrap();
+        assert!(!loaded.work[0].missing);
+        assert_eq!(loaded, catalog);
     }
 
     #[test]
@@ -865,6 +1051,53 @@ mod tests {
         assert_eq!(imported.work[0].last_seen, None);
         assert_eq!(imported.work[0].directory, "/saved");
         assert_eq!(imported.work[0].program, "");
+        assert!(!imported.work[0].missing);
+    }
+
+    #[test]
+    fn seed_preserves_absence_only_for_the_same_lifetime() {
+        let worker = worker();
+        let mut catalog = Catalog::default();
+        catalog.observe(&worker, &[session(0)], 100).unwrap();
+        catalog.observe(&worker, &[], 101).unwrap();
+        let mut saved = saved(&worker, &catalog.work[0].runtime);
+        catalog.seed(&[saved.clone()]).unwrap();
+        assert!(catalog.work[0].missing);
+        assert_eq!(
+            catalog.work[0].id,
+            WorkId::Workspace(saved.record.id.clone())
+        );
+        saved.record.updated += 1;
+        catalog.seed(&[saved.clone()]).unwrap();
+        assert!(catalog.work[0].missing);
+        saved.record.session.id = "$1".into();
+        saved.record.updated += 1;
+        catalog.seed(&[saved.clone()]).unwrap();
+        assert_eq!(catalog.work[0].runtime, saved.record.session);
+        assert!(!catalog.work[0].missing);
+        assert_eq!(catalog.work[0].last_seen, None);
+        catalog.observe(&worker, &[session(1)], 102).unwrap();
+        assert_eq!(catalog.work.len(), 1);
+        assert!(!catalog.work[0].missing);
+        assert_eq!(catalog.work[0].last_seen, Some(102));
+    }
+
+    #[test]
+    fn seed_restore_preserves_confirmed_absence_of_merged_runtime() {
+        let worker = worker();
+        let mut catalog = Catalog::default();
+        catalog.observe(&worker, &[session(0)], 100).unwrap();
+        let mut saved = saved(&worker, &catalog.work[0].runtime);
+        catalog.seed(&[saved.clone()]).unwrap();
+        catalog.observe(&worker, &[session(1)], 101).unwrap();
+        saved.record.session = catalog.work[1].runtime.clone();
+        saved.record.updated += 1;
+        catalog.observe(&worker, &[], 102).unwrap();
+        catalog.seed(&[saved.clone()]).unwrap();
+        assert_eq!(catalog.work.len(), 1);
+        assert_eq!(catalog.work[0].runtime, saved.record.session);
+        assert!(catalog.work[0].missing);
+        assert_eq!(catalog.work[0].last_seen, Some(101));
     }
 
     #[test]
@@ -889,6 +1122,7 @@ mod tests {
         assert_eq!(catalog.work[0].last_seen, Some(110));
         assert_eq!(catalog.work[0].intent, Intent::Kept);
         assert_eq!(catalog.work[0].name, "work-1");
+        assert!(!catalog.work[0].missing);
     }
 
     #[test]
@@ -1254,17 +1488,15 @@ mod tests {
                 session
             })
             .collect();
-        for chunk in sessions.chunks(128) {
-            update(
-                path,
-                Change::Observe {
-                    worker: &worker,
-                    sessions: chunk,
-                    now: 100,
-                },
-            )
-            .unwrap();
-        }
+        update(
+            path,
+            Change::Observe {
+                worker: &worker,
+                sessions: &sessions,
+                now: 100,
+            },
+        )
+        .unwrap();
         let catalog = load(path).unwrap();
         assert_eq!(catalog.work.len(), 256);
         for (work, session) in catalog.work.iter().zip(&sessions) {
@@ -1273,6 +1505,7 @@ mod tests {
             assert_eq!(work.directory, session.path);
             assert_eq!(work.program, "omp");
             assert_eq!(work.last_seen, Some(100));
+            assert!(!work.missing);
         }
         assert!(std::fs::metadata(path).unwrap().len() > 64 * 1024);
     }
@@ -1362,6 +1595,9 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), bytes);
 
         let admitted = update(path, observe).unwrap();
+        for work in &mut expected.work[..WORK_LIMIT - 2] {
+            work.missing = true;
+        }
         assert_eq!(&admitted.work[..WORK_LIMIT - 1], expected.work);
         assert_eq!(admitted.work.last().unwrap().runtime.id, "$1024");
         assert_eq!(admitted.work[0].intent, Intent::Kept);

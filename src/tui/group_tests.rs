@@ -465,18 +465,35 @@ fn groups_create_from_attention_or_pin_moves_one_membership_without_attaching() 
 #[test]
 fn groups_management_leaves_the_connected_client_running() {
     let mut harness = terminal_harness(&["/bin/cat"]);
+    assert!(harness.picker.persist_group(GroupChange::SetEnabled(true)));
     let started = harness.picker.active.as_ref().unwrap().started;
     harness
         .picker
         .key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
     harness.press(&["m", "n", "Connected", "enter"]);
+    let group = harness.picker.state.groups.groups[0].id;
+    assert_eq!(
+        harness.picker.state.groups.group(group).unwrap().name,
+        "Connected"
+    );
+    assert_eq!(
+        harness.picker.state.groups.group_for("box", "work"),
+        Some(group)
+    );
     assert_eq!(harness.picker.active.as_ref().unwrap().started, started);
     assert!(!harness.picker.terminal_focused);
     harness.press(&["m", "r"]);
     harness
         .picker
         .key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-    harness.press(&["Renamed", "enter", "m", "d", "y"]);
+    harness.press(&["Renamed", "enter"]);
+    assert_eq!(
+        harness.picker.state.groups.group(group).unwrap().name,
+        "Renamed"
+    );
+    harness.press(&["m", "d", "y"]);
+    assert!(harness.picker.state.groups.groups.is_empty());
+    assert_eq!(harness.picker.state.groups.group_for("box", "work"), None);
     assert_eq!(harness.picker.active.as_ref().unwrap().started, started);
     assert!(!harness.picker.terminal_focused);
     assert!(harness.launched().is_empty());
@@ -2078,4 +2095,264 @@ fn fresh_preferences_clear_a_disabled_group_dialog_and_open_form_group_field() {
         );
         assert!(harness.launched().is_empty());
     }
+}
+
+#[test]
+fn groups_wait_for_cancelled_rename_to_settle_before_capturing_assignment() {
+    let (mut state, _) = grouped_state(&[key("left", "alpha")]);
+    state
+        .groups
+        .apply(GroupChange::Create {
+            name: "Next",
+            sessions: &[],
+        })
+        .unwrap();
+    let next_group = state.groups.groups[1].id;
+    let mut harness = two_computers(state);
+    harness.picker.show_session("left", "$1");
+    harness.press(&["R"]);
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    harness.press(&["renamed"]);
+    let Some(Command::Rename {
+        worker,
+        session: original,
+        ..
+    }) = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    else {
+        panic!("rename request");
+    };
+    harness.press(&["esc", "m"]);
+    assert!(harness.picker.group_dialog.is_none());
+    assert!(
+        harness
+            .rendered(120, 30)
+            .contains("Waiting for the previous session request")
+    );
+    let renamed = Session {
+        name: "renamed".into(),
+        ..original.clone()
+    };
+    harness.picker.update(Message::Renamed {
+        worker,
+        session: original,
+        result: Ok((renamed.clone(), vec![renamed])),
+    });
+    harness.press(&["m", "down", "enter"]);
+    assert_eq!(
+        harness.picker.state.groups.group_for("left", "renamed"),
+        Some(next_group)
+    );
+    assert_eq!(harness.picker.state.groups.group_for("left", "alpha"), None);
+    assert!(
+        harness
+            .rendered(120, 30)
+            .contains("Assigned 1 sessions to Next")
+    );
+}
+
+#[test]
+fn group_changes_preserve_independent_storage_warnings() {
+    for recovery in [false, true] {
+        let dir = crate::test_support::TempDir::new();
+        let path = dir.path().join("state.json").to_str().unwrap().to_owned();
+        update_state(&path, StateChange::Groups(GroupChange::SetEnabled(true))).unwrap();
+        let damaged = if recovery {
+            format!("{path}.workspaces.json")
+        } else {
+            path.clone()
+        };
+        std::fs::write(&damaged, "{").unwrap();
+        let state = crate::state::load_picker_state(&path).unwrap();
+        let warning = state.storage_errors.join("\n");
+        assert!(!warning.is_empty());
+        let mut harness = Harness::with_state(vec![], vec![], state);
+        let saved_path = path.clone();
+        harness.picker.services.update_state =
+            Box::new(move |change| update_state(&saved_path, change));
+        harness.press(&["g", "enter", "Project", "enter"]);
+        assert_eq!(harness.picker.state.groups.groups[0].name, "Project");
+        let view = harness.rendered(240, 30);
+        assert!(view.contains(&warning), "{view}");
+        harness.press(&["enter"]);
+        assert!(harness.rendered(240, 30).contains(&warning));
+        assert_eq!(std::fs::read_to_string(damaged).unwrap(), "{");
+    }
+}
+
+#[test]
+fn narrow_group_dialogs_show_validation_and_save_errors_before_hints() {
+    for (width, height) in [(20, 8), (40, 12), (80, 24)] {
+        for (name, expected) in [
+            ("", "Group name cannot be empty"),
+            ("Ungrouped", "Ungrouped is reserved"),
+        ] {
+            let mut harness = Harness::with_state(vec![], vec![], enabled_state());
+            harness.press(&["g", "enter", name, "enter"]);
+            let view = harness.rendered(width, height);
+            let plain = view.replace('│', " ");
+            let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(plain.contains(expected), "{view}");
+            assert!(view.contains('▏'), "{view}");
+            assert!(harness.picker.state.groups.groups.is_empty());
+        }
+        let mut harness = Harness::with_state(vec![], vec![], enabled_state());
+        harness.picker.services.update_state = Box::new(|_| Err("disk full".into()));
+        harness.press(&["g", "enter", "Project", "enter"]);
+        let view = harness.rendered(width, height);
+        assert!(view.contains("disk full"), "{view}");
+        assert!(view.contains("Project▏"), "{view}");
+    }
+}
+
+#[test]
+fn long_group_name_edits_keep_the_suffix_and_caret_visible() {
+    for name in [
+        format!("{}tail", "a".repeat(90)),
+        format!("{}tail", "界".repeat(30)),
+    ] {
+        let mut harness = Harness::with_state(vec![], vec![], enabled_state());
+        harness.press(&["g", "enter", &name]);
+        for width in [20, 40, 80, 120] {
+            let view = harness.rendered(width, 12);
+            assert!(view.contains("tail▏"), "{view}");
+        }
+        harness.press(&["enter", "m", "r"]);
+        for width in [20, 80] {
+            let view = harness.rendered(width, 12);
+            assert!(view.contains("tail▏"), "{view}");
+        }
+        harness.press(&["backspace"]);
+        assert!(harness.rendered(20, 12).contains("tai▏"));
+        harness.press(&["Z", "enter"]);
+        assert_eq!(
+            harness.picker.state.groups.groups[0].name,
+            format!("{}Z", &name[..name.len() - 1])
+        );
+    }
+}
+
+#[test]
+fn ended_group_and_pin_members_stay_hidden_after_outage_and_restart() {
+    let dir = crate::test_support::TempDir::new();
+    let path = dir
+        .path()
+        .join("continuity.json")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let (mut harness, computer, group) = reconnect_fixture();
+    harness.picker.continuity.path = Some(path.clone());
+    harness.picker.update(Message::Checked(ready(
+        &computer,
+        vec![session("$2", "alpha"), session("$3", "beta")],
+    )));
+    harness.picker.update(Message::Checked(ready(
+        &computer,
+        vec![session("$3", "beta")],
+    )));
+    harness.picker.update(Message::Checked(failed(
+        &computer,
+        Status::Unreachable,
+        "offline",
+    )));
+    let state = harness.picker.state.clone();
+    let catalog = crate::continuity::load(&path).unwrap();
+    let mut restarted = Harness::with_state(
+        vec![computer.clone()],
+        vec![failed(&computer, Status::Unreachable, "offline")],
+        state.clone(),
+    );
+    restarted.picker.continuity.catalog = catalog;
+    restarted.picker.continuity.path = Some(path);
+    restarted.picker.rebuild();
+    for current in [&harness, &restarted] {
+        for section in [WorkSection::Pinned, WorkSection::Group(group)] {
+            assert!(current.picker.rows.iter().any(|row| matches!(
+                row.kind,
+                RowKind::Reconnect { count: 1, section: s } if s == section
+            )));
+            assert!(!current.picker.rows.iter().any(|row| matches!(
+                row.kind,
+                RowKind::Reconnect { count, section: s } if s == section && count != 1
+            )));
+        }
+    }
+    restarted
+        .picker
+        .update(Message::Checked(ready(&computer, vec![])));
+    restarted.picker.update(Message::Checked(failed(
+        &computer,
+        Status::Unreachable,
+        "offline",
+    )));
+    assert!(
+        !restarted
+            .picker
+            .rows
+            .iter()
+            .any(|row| matches!(row.kind, RowKind::Reconnect { .. }))
+    );
+    assert!(
+        restarted
+            .picker
+            .continuity
+            .catalog
+            .work
+            .iter()
+            .any(|work| work.name == "alpha")
+    );
+    restarted.picker.update(Message::Checked(ready(
+        &computer,
+        vec![session("$7", "alpha")],
+    )));
+    restarted.picker.update(Message::Checked(failed(
+        &computer,
+        Status::Unreachable,
+        "offline",
+    )));
+    assert!(restarted.picker.rows.iter().any(|row| matches!(
+        row.kind,
+        RowKind::Reconnect { count: 1, section: WorkSection::Group(id) } if id == group
+    )));
+    assert_eq!(restarted.picker.state.groups, state.groups);
+    assert_eq!(restarted.picker.state.pins, state.pins);
+}
+
+#[test]
+fn creation_observes_other_live_group_members_in_its_inventory() {
+    let computer = worker("left", "Studio");
+    let existing = session("$1", "alpha");
+    let (state, group) = grouped_state(&[key("left", "alpha")]);
+    let mut harness = Harness::with_state(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![existing.clone()])],
+        state,
+    );
+    select_create_session(&mut harness, "left");
+    harness.press(&["enter", "new-work", "up"]);
+    let Some(Command::Create { worker, .. }) = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    else {
+        panic!("creation request");
+    };
+    let created = session("$2", "new-work");
+    let next = harness.picker.update(Message::Created {
+        worker,
+        result: Ok((created.clone(), vec![existing, created])),
+    });
+    assert!(matches!(next, Some(Command::Launch(_))));
+    harness.picker.update(Message::Checked(failed(
+        &computer,
+        Status::Unreachable,
+        "offline",
+    )));
+    assert!(harness.picker.rows.iter().any(|row| matches!(
+        row.kind,
+        RowKind::Reconnect { count: 1, section: WorkSection::Group(id) } if id == group
+    )));
 }

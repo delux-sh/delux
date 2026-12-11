@@ -170,7 +170,7 @@ impl Picker {
                 && current.destination == worker.destination
                 && same_session(&selected, &session)
         });
-        let Some(entry) = self.entries.iter_mut().find(|entry| {
+        let Some(index) = self.entries.iter().position(|entry| {
             entry.worker.key == worker.key && entry.worker.destination == worker.destination
         }) else {
             self.notice = format!(
@@ -180,7 +180,8 @@ impl Picker {
         };
         // A scan started before the rename must not restore the old name.
         self.pending.remove(&worker.key);
-        entry.update_inventory(
+        self.observe_work(&worker, &sessions);
+        self.entries[index].update_inventory(
             Inventory {
                 worker: worker.clone(),
                 sessions,
@@ -189,7 +190,6 @@ impl Picker {
             },
             false,
         );
-        self.observe_work(&worker, std::slice::from_ref(&renamed));
         // Terminals are bound to the lifetime; only their labels change.
         if let Some(active) = &mut self.active
             && active.matches(&worker, Some(&renamed))

@@ -11,7 +11,7 @@ use super::{
     Status, View, WorkSection,
 };
 use crate::crt::{Screen, Signal};
-use crate::display::display;
+use crate::display::{display, suffix};
 use crate::theme;
 
 pub(super) enum Dialog {
@@ -158,7 +158,7 @@ impl Picker {
         match (self.services.update_state)(StateChange::Groups(change)) {
             Ok(state) => {
                 self.state = state;
-                self.state_error.clear();
+                self.state_error = self.state.storage_errors.join("\n");
                 self.rebuild();
                 true
             }
@@ -192,7 +192,7 @@ impl Picker {
             for work in &self.continuity.catalog.work {
                 if work.host.key == worker && work.name == name {
                     observed = true;
-                    if work.host.matches(&entry.worker) {
+                    if work.host.matches(&entry.worker) && !work.missing {
                         return true;
                     }
                 }
@@ -341,6 +341,10 @@ impl Picker {
 
     pub(super) fn open_group_management(&mut self) {
         if !self.require_groups() {
+            return;
+        }
+        if self.renaming_pending.is_some() {
+            self.notice = "Waiting for the previous session request to settle…".into();
             return;
         }
         let mut sessions: Vec<_> = if self.marked.is_empty() {
@@ -739,6 +743,8 @@ impl Picker {
         let Some(dialog) = &self.group_dialog else {
             return;
         };
+        let bordered = area.width >= 3 && area.height >= 3;
+        let content_width = area.width.saturating_sub(if bordered { 2 } else { 0 });
         let mut items = Vec::new();
         let (title, hint, cursor) = match dialog {
             Dialog::Manage { cursor, sessions } => {
@@ -782,7 +788,13 @@ impl Picker {
                 )
             }
             Dialog::Name { id, text, .. } => {
-                items.push(ListItem::new(format!("Name: {}▏", display(text, 200))));
+                let prefix = if content_width > 7 { "Name: " } else { "" };
+                let rendered = display(text, usize::MAX);
+                let width = usize::from(content_width).saturating_sub(prefix.len() + 1);
+                items.push(ListItem::new(format!(
+                    "{prefix}{}▏",
+                    suffix(&rendered, width)
+                )));
                 (
                     if id.is_some() {
                         "Rename group"
@@ -806,14 +818,28 @@ impl Picker {
         let block = Block::bordered()
             .title(title)
             .border_style(self.tint.border());
-        let inner = if area.width >= 3 && area.height >= 3 {
+        let inner = if bordered {
             let inner = block.inner(area);
             frame.render_widget(block, area);
             inner
         } else {
             area
         };
-        let footer_height = inner.height.saturating_sub(1).min(3);
+        let mut lines = Vec::new();
+        if !self.state_error.is_empty() {
+            lines.push(Line::styled(
+                display(&self.state_error, 400),
+                theme::warning(),
+            ));
+        }
+        if !self.notice.is_empty() {
+            lines.push(Line::styled(display(&self.notice, 400), theme::warning()));
+        }
+        lines.push(Line::styled(hint, self.tint.accent()));
+        let footer_text = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let footer_height = footer_text
+            .line_count(inner.width)
+            .min(usize::from(inner.height.saturating_sub(1))) as u16;
         let body = Rect::new(
             inner.x,
             inner.y,
@@ -827,17 +853,7 @@ impl Picker {
             body,
             &mut state,
         );
-        let mut lines = vec![Line::styled(hint, self.tint.accent())];
-        if !self.state_error.is_empty() {
-            lines.push(Line::styled(
-                display(&self.state_error, 400),
-                theme::warning(),
-            ));
-        }
-        if !self.notice.is_empty() {
-            lines.push(Line::styled(display(&self.notice, 400), theme::warning()));
-        }
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), footer);
+        frame.render_widget(footer_text, footer);
     }
 }
 

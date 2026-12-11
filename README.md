@@ -133,6 +133,8 @@ Each ready computer has a **+ New session…** action below its live sessions an
 
 **Renaming a session.** Select a live session and press `R` (Shift-R; `r` still rescans). Edit the name inline, then press Enter, or Esc to cancel. Delux renames only the exact tmux session it listed, never a newer session that reuses its name or ID. Duplicate, unchanged, and invalid names (empty, longer than 64 characters, or containing controls, `.` or `:`) are refused in the field without changing anything. The open terminal, its companion shell, and the selection stay with the renamed session. Its pin and group membership move to the new name, even while Groups is disabled. If saving them fails, the session keeps its new name and Delux says which were not moved. When the outcome is uncertain, for example after a dropped SSH connection, Delux rescans instead of retrying.
 
+If another window renamed the session, Delux refuses the stale rename. Refresh before trying again. Group assignment waits for an in-flight rename to settle, including after Esc stops waiting for it.
+
 When the terminal has focus, the sidebar turns gray and typing goes to the session. Use `shift-tab` or click a Browse row to restore list focus. Clicking an ordinary row selects it; clicking the selected row while Browse has focus opens it, just like Enter or Tab. Creation actions and group/history disclosures work with one click. Selecting another row previews it without disconnecting the open terminal. Click a session preview to attach, or a connected terminal to type there again. Detach with your tmux prefix followed by `d` (usually Ctrl-B, then `d`). Detaching or quitting Delux leaves sessions running.
 
 The panel title distinguishes **Preview** (Enter to attach), **Connected** (Tab to interact), and **Active** (Shift-Tab for the list). Inactive borders and titles are muted; session output stays readable.
@@ -196,6 +198,8 @@ Press **d** for diagnostics and **r** to refresh. Diagnostics distinguish missin
 Friendly names prefer explicit configuration, then a previously accepted label, then current discovery. Labels never change routing identity. A fresh exact peer ID can fill a missing configured display name without replacing its destination. Scope flags and ignored computers apply to remembered rows and recovery requests.
 
 The private local `state.json.continuity.json` catalog has its own lock and an 8 MiB budget, with at most 256 computers and 1024 work records. It is separate from preferences, Groups, and remote recovery payloads. A malformed or full catalog reports an error rather than overwriting or silently discarding work. Forget local observations in Details to free catalog space. Live browsing remains available.
+
+Confirmed absence is retained across outages and restarts without deleting session history or group assignments. Delux 0.6.1 and earlier cannot read the newer observation catalog. Before upgrading, back up `state.json.continuity.json` if you need to downgrade later. Restore that backup only after closing all Delux instances.
 
 ### Experimental workspaces
 
