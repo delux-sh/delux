@@ -2017,7 +2017,8 @@ impl Picker {
         }
         if let Selection::Computer(worker) = &self.selection
             && let Some(index) = self.rows.iter().position(|row| {
-                row.kind == RowKind::Session && self.entries[row.entry].worker.key == *worker
+                matches!(row.kind, RowKind::Session | RowKind::OrganizedSessions(_))
+                    && self.entries[row.entry].worker.key == *worker
             })
         {
             self.cursor = Some(index);

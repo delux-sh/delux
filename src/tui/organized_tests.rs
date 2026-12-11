@@ -621,3 +621,62 @@ fn organized_cached_selection_reveals_only_the_same_returning_lifetime() {
         assert!(harness.launched().is_empty());
     }
 }
+
+#[test]
+fn organized_returning_sessions_keep_selected_computer_reachable() {
+    for name in ["group-only", "pin-only"] {
+        let computer = worker("studio", "Studio");
+        let mut state = State::default();
+        if name == "group-only" {
+            state.groups.apply(GroupChange::SetEnabled(true)).unwrap();
+            state
+                .groups
+                .apply(GroupChange::Create {
+                    name: "Project",
+                    sessions: &[SessionKey {
+                        worker: computer.key.clone(),
+                        session: name.into(),
+                    }],
+                })
+                .unwrap();
+        } else {
+            state.pins.push(Pin {
+                worker: computer.key.clone(),
+                session: name.into(),
+            });
+        }
+        let mut harness = Harness::with_state(
+            vec![computer.clone()],
+            vec![ready(&computer, vec![])],
+            state,
+        );
+        let index = harness
+            .picker
+            .rows
+            .iter()
+            .position(|row| {
+                row.kind == RowKind::Computer
+                    && harness.picker.entries[row.entry].worker.key == computer.key
+            })
+            .unwrap();
+        select_row(&mut harness, index);
+        let returning = session("$9", name);
+        let inventory = ready(&computer, vec![returning.clone()]);
+        harness.picker.services.scan = Arc::new(move |_, _| {
+            let (sender, receiver) = mpsc::channel();
+            sender.send(inventory.clone()).unwrap();
+            receiver
+        });
+        harness.press(&["r"]);
+        assert_eq!(
+            harness.picker.selection,
+            Selection::OrganizedSessions(computer.key.clone())
+        );
+        assert!(harness.picker.current_row().unwrap().kind == RowKind::OrganizedSessions(1));
+        assert!(computer_sessions(&harness, &computer.key).is_empty());
+        assert!(harness.launched().is_empty());
+        harness.press(&["enter", "down", "enter"]);
+        assert_eq!(harness.launched()[0].worker, computer);
+        assert_eq!(harness.launched()[0].session.as_ref(), Some(&returning));
+    }
+}
