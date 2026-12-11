@@ -420,6 +420,72 @@ fn successful_rename_moves_pin_and_group_and_selection_follows() {
 }
 
 #[test]
+fn rename_keeps_other_sessions_eligible_for_reconnect_after_the_host_goes_offline() {
+    let computer = remote("box", "box", "alice@box");
+    let original = session("$0", "work");
+    let other = session("$1", "other");
+    let mut state = State::default();
+    state.groups.apply(GroupChange::SetEnabled(true)).unwrap();
+    let sessions = ["work", "other"].map(|name| SessionKey {
+        worker: computer.key.clone(),
+        session: name.into(),
+    });
+    state
+        .groups
+        .apply(GroupChange::Create {
+            name: "Project",
+            sessions: &sessions,
+        })
+        .unwrap();
+    let project = state.groups.groups[0].id;
+    for key in sessions {
+        state.pins.push(Pin {
+            worker: key.worker,
+            session: key.session,
+        });
+    }
+    let mut harness = Harness::with_state(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![original.clone(), other.clone()])],
+        state,
+    );
+    harness.picker.show_session(&computer.key, &original.id);
+    let (worker, session, _) = request(&mut harness, "new");
+    assert_eq!(session, original);
+    let result = renamed(&original, "new");
+    harness.picker.update(Message::Renamed {
+        worker,
+        session,
+        result: Ok((result.clone(), vec![result, other.clone()])),
+    });
+    let observed = harness
+        .picker
+        .continuity
+        .catalog
+        .work
+        .iter()
+        .find(|work| work.runtime.id == other.id)
+        .unwrap();
+    assert!(!observed.missing);
+    harness.picker.update(Message::Checked(failed(
+        &computer,
+        Status::Unreachable,
+        "connection refused",
+    )));
+    assert!(harness.picker.entries[0].sessions().is_empty());
+    for section in [WorkSection::Pinned, WorkSection::Group(project)] {
+        assert!(
+            harness
+                .picker
+                .rows
+                .iter()
+                .any(|row| { row.kind == RowKind::Reconnect { count: 2, section } })
+        );
+    }
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
 fn rename_from_computer_rows_follows_and_older_scans_cannot_restore_the_old_name() {
     let computer = worker("box", "box");
     let original = session("$0", "work");
@@ -544,6 +610,42 @@ fn uncertain_or_changed_rename_rescans_without_retrying_or_moving_metadata() {
         assert!(harness.picker.state.is_pinned("box", "work"));
         assert!(harness.effects.borrow().states.is_empty());
     }
+}
+
+#[test]
+fn stale_rename_does_not_move_pins_or_groups() {
+    let computer = worker("box", "box");
+    let original = session("$0", "work");
+    let state = pinned_grouped_state(true);
+    let project = state.groups.groups[0].id;
+    let stale = state.groups.groups[1].id;
+    let mut harness = Harness::with_state(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![original.clone()])],
+        state,
+    );
+    select(&mut harness, |kind| kind == RowKind::Session);
+    let (worker, session, _) = request(&mut harness, "new");
+    let middle = renamed(&original, "middle");
+    harness
+        .picker
+        .update(Message::Checked(ready(&computer, vec![middle.clone()])));
+    let command = harness.picker.update(Message::Renamed {
+        worker,
+        session,
+        result: Err(RenameError::Changed),
+    });
+    assert!(matches!(command, Some(Command::Discover { .. })));
+    assert_eq!(harness.picker.entries[0].sessions(), [middle]);
+    let state = &harness.picker.state;
+    assert!(state.is_pinned("box", "work"));
+    assert!(state.is_pinned("box", "new"));
+    assert!(!state.is_pinned("box", "middle"));
+    assert_eq!(state.groups.group_for("box", "work"), Some(project));
+    assert_eq!(state.groups.group_for("box", "new"), Some(stale));
+    assert_eq!(state.groups.group_for("box", "middle"), None);
+    assert!(harness.effects.borrow().states.is_empty());
+    assert!(harness.launched().is_empty());
 }
 
 #[test]

@@ -698,13 +698,21 @@ pub fn parse_ended_session(session: &Session, output: &str) -> Result<(), String
     }
 }
 
-/// Rename only the captured lifetime, then list sessions in the same command so
-/// the outcome is verified by identity rather than by either name.
+/// Rename only the captured lifetime while it still has its captured name.
+/// Verify the outcome by receipt and lifetime in the returned inventory.
 pub fn rename_script(session: &Session, name: &str) -> Result<String, String> {
     validate_session(session)?;
     validate_rename(session, name)?;
     let target = format!("{}:", session.id);
-    let condition = identity_condition(session);
+    let expected_name = session
+        .name
+        .replace('#', "##")
+        .replace(',', "#,")
+        .replace('}', "#}");
+    let condition = format!(
+        "#{{&&:{},#{{==:#{{session_name}},{expected_name}}}}}",
+        identity_condition(session),
+    );
     // The action is one tmux command string, so its name is quoted for tmux's
     // parser, where a quoted trailing ';' stays literal. rename-session also
     // expands formats in the new name.
@@ -1490,6 +1498,60 @@ mod tests {
             "{result:?}"
         );
         assert!(f.sessions().is_empty(), "rename started a server");
+    }
+
+    #[test]
+    fn live_rename_refuses_a_stale_name_and_preserves_the_concurrent_rename() {
+        let _env = env_read();
+        let Some(f) = Fixture::new() else {
+            return;
+        };
+        let original = f.session();
+        f.must_tmux(&["new-session", "-d", "-s", "survivor", "sleep 120"]);
+        let survivor = f
+            .sessions()
+            .into_iter()
+            .find(|session| session.name == "survivor")
+            .unwrap();
+        for old in ["old", "雪 '#{pid}',{x}}#", r#"old\path\\#{pid},} '雪' {x}"#] {
+            f.must_tmux(&[
+                "rename-session",
+                "-t",
+                &original.id,
+                "--",
+                &old.replace('#', "##"),
+            ]);
+            let captured = f
+                .sessions()
+                .into_iter()
+                .find(|session| session.id == original.id)
+                .unwrap();
+            // tmux stores backslashes doubled; compare the inventory's exact name.
+            assert_eq!(captured.name, old.replace('\\', "\\\\"));
+            let middle = "middle #{pid},} '{雪}'";
+            let result = f.script(&rename_script(&captured, middle).unwrap());
+            assert_eq!(result.status, 0, "{result:?}");
+            let Ok(RenameOutcome::Renamed(renamed, inventory)) =
+                parse_renamed_session(&captured, middle, &result.stdout)
+            else {
+                panic!("{old:?}: {result:?}");
+            };
+            assert_eq!(renamed.name, middle);
+            assert_eq!(renamed.id, captured.id);
+            assert_eq!(
+                inventory.iter().find(|session| session.id == survivor.id),
+                Some(&survivor)
+            );
+
+            let result = f.script(&rename_script(&captured, "final").unwrap());
+            assert_eq!(result.status, 0, "{result:?}");
+            assert_eq!(
+                parse_renamed_session(&captured, "final", &result.stdout),
+                Ok(RenameOutcome::Changed),
+                "{old:?}: {result:?}"
+            );
+            assert_eq!(f.sessions(), inventory);
+        }
     }
 
     #[test]

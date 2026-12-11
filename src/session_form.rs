@@ -12,7 +12,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     directory_completion::DirectoryCompletion,
-    display::display,
+    display::{display, suffix},
     groups::{Group, GroupId},
     launcher::{InstalledLaunchers, LaunchMode, Launcher},
     theme::{self, Tint},
@@ -1242,22 +1242,6 @@ fn common_prefix(matches: &[String]) -> &str {
             .map_or(0, |((index, a), _)| index + a.len_utf8());
     }
     &first[..end]
-}
-
-// Keep the end of an input and its real cursor visible, accounting for wide
-// characters and the escaped representation of invisible Unicode characters.
-fn suffix(text: &str, width: usize) -> &str {
-    let mut start = text.len();
-    let mut used = 0;
-    for (index, character) in text.char_indices().rev() {
-        let columns = unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
-        if used + columns > width {
-            break;
-        }
-        used += columns;
-        start = index;
-    }
-    &text[start..]
 }
 
 #[cfg(test)]

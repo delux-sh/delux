@@ -1102,7 +1102,7 @@ impl Picker {
                     self.notice = error;
                     return Some(self.rescan(false));
                 }
-                let Some(entry) = self.entries.iter_mut().find(|entry| {
+                let Some(index) = self.entries.iter().position(|entry| {
                     entry.worker.key == worker.key && entry.worker.destination == worker.destination
                 }) else {
                     self.creation = None;
@@ -1115,7 +1115,8 @@ impl Picker {
                         // running. Ignore its older inventory for this computer,
                         // but let the remaining computers finish refreshing.
                         self.pending.remove(&worker.key);
-                        entry.update_inventory(
+                        self.observe_work(&worker, &sessions);
+                        self.entries[index].update_inventory(
                             Inventory {
                                 worker: worker.clone(),
                                 sessions,
@@ -1124,7 +1125,6 @@ impl Picker {
                             },
                             false,
                         );
-                        self.observe_work(&worker, std::slice::from_ref(&session));
                         if let Some(origin) = submitted {
                             let host = crate::state::WorkspaceHost::from_worker(&worker);
                             let runtime = crate::workspaces::Identity::from_session(&session);
@@ -1183,7 +1183,7 @@ impl Picker {
                         let needs_sign_in = worker.destination.is_some()
                             && matches!(status, Status::AuthRequired | Status::HostTrust);
                         if needs_sign_in {
-                            entry.inventory = Some(Inventory {
+                            self.entries[index].inventory = Some(Inventory {
                                 worker,
                                 sessions: Vec::new(),
                                 status,

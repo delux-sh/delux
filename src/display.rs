@@ -10,6 +10,20 @@ pub(crate) fn preview_display(value: &str, following_graphic: &mut bool) -> Stri
     render(value, usize::MAX, true, following_graphic)
 }
 
+pub(crate) fn suffix(text: &str, width: usize) -> &str {
+    let mut start = text.len();
+    let mut used = 0;
+    for (index, character) in text.char_indices().rev() {
+        let columns = unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
+        if used + columns > width {
+            break;
+        }
+        used += columns;
+        start = index;
+    }
+    &text[start..]
+}
+
 fn render(value: &str, limit: usize, preview: bool, following_graphic: &mut bool) -> String {
     let mut rendered = String::new();
     for (count, character) in value.chars().enumerate() {
