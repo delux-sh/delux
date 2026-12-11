@@ -225,7 +225,12 @@ impl Picker {
             KeyCode::Tab => {
                 if self.current_row().is_some_and(|row| {
                     self.session(row).is_some()
-                        || matches!(row.kind, RowKind::CreateSession | RowKind::Reconnect { .. })
+                        || matches!(
+                            row.kind,
+                            RowKind::CreateSession
+                                | RowKind::CreateGroupSession(_)
+                                | RowKind::Reconnect { .. }
+                        )
                 }) {
                     return self.activate();
                 } else if self.active.is_some() {
@@ -314,7 +319,7 @@ impl Picker {
             self.notice = "Select a computer before creating a session.".into();
             return None;
         };
-        if let RowKind::GroupHeader(group) = row.kind {
+        if let RowKind::GroupHeader(group) | RowKind::CreateGroupSession(group) = row.kind {
             self.group_dialog = Some(super::groups::Dialog::Computer {
                 worker: self.entries.first().map(|entry| entry.worker.key.clone()),
                 group: Some(group),
@@ -662,7 +667,9 @@ impl Picker {
                         row.kind,
                         RowKind::CreateGroup
                             | RowKind::CreateSession
+                            | RowKind::CreateGroupSession(_)
                             | RowKind::SessionHistory(_)
+                            | RowKind::OrganizedSessions(_)
                             | RowKind::GroupHeader(_)
                     ) || (browse_focused && self.cursor == Some(index));
                     self.cursor = Some(index);

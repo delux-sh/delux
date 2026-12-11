@@ -277,7 +277,9 @@ impl Picker {
                 | Selection::Cached(_, _, _)
                 | Selection::Reconnect { .. }
                 | Selection::SessionHistory(_)
+                | Selection::OrganizedSessions(_)
                 | Selection::CreateSession(_)
+                | Selection::CreateGroupSession(_)
                 | Selection::CreateGroup => false,
             };
             if retained {

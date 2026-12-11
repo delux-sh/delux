@@ -721,10 +721,12 @@ impl Picker {
                 ("r", "rescan"),
                 ("q", "quit"),
             ]
-        } else if self
-            .current_row()
-            .is_some_and(|row| row.kind == RowKind::CreateSession)
-        {
+        } else if self.current_row().is_some_and(|row| {
+            matches!(
+                row.kind,
+                RowKind::CreateSession | RowKind::CreateGroupSession(_)
+            )
+        }) {
             &[
                 ("enter/tab/n", "create session"),
                 ("/", "filter"),
@@ -744,7 +746,9 @@ impl Picker {
         } else if self.current_row().is_some_and(|row| {
             matches!(
                 row.kind,
-                RowKind::GroupHeader(_) | RowKind::SessionHistory(_)
+                RowKind::GroupHeader(_)
+                    | RowKind::SessionHistory(_)
+                    | RowKind::OrganizedSessions(_)
             )
         }) {
             &[
@@ -878,7 +882,10 @@ impl Picker {
             || self.current_row().is_none_or(|row| {
                 matches!(
                     row.kind,
-                    RowKind::Cached(_, _) | RowKind::SessionHistory(_) | RowKind::Reconnect { .. }
+                    RowKind::Cached(_, _)
+                        | RowKind::SessionHistory(_)
+                        | RowKind::OrganizedSessions(_)
+                        | RowKind::Reconnect { .. }
                 )
             });
         let help_hint = ("f1", "help");
@@ -952,6 +959,18 @@ impl Picker {
         };
         if let Some(screen) = self.group_screen(row) {
             return screen;
+        }
+        if let RowKind::OrganizedSessions(count) = row.kind {
+            return Screen {
+                label: format!("Grouped / pinned ({count})"),
+                detail: display(&self.entries[row.entry].worker.name, 160),
+                lines: vec![
+                    Line::raw("Live sessions already listed in Groups or Pinned sessions."),
+                    Line::raw("Enter or click: expand/collapse this computer's copies."),
+                    Line::raw("Search reveals matching sessions without changing this disclosure."),
+                ],
+                signal: Signal::Standby,
+            };
         }
         let entry = &self.entries[row.entry];
         if let Some(session) = self.session(row) {
@@ -1167,6 +1186,29 @@ impl Picker {
                     return item;
                 }
                 match row.kind {
+                    RowKind::OrganizedSessions(count) => {
+                        return ListItem::new(Line::styled(
+                            fit_name(
+                                &format!(
+                                    "  {} Grouped / pinned ({count})",
+                                    if self
+                                        .organized_expanded
+                                        .contains(&self.entries[row.entry].worker.key,)
+                                    {
+                                        "▾"
+                                    } else {
+                                        "▸"
+                                    }
+                                ),
+                                content_width,
+                            ),
+                            if inactive {
+                                theme::inactive_sidebar()
+                            } else {
+                                self.tint.text()
+                            },
+                        ));
+                    }
                     RowKind::NeedsInputHeader => {
                         return ListItem::new(Line::styled("Needs input", secondary));
                     }
@@ -1313,9 +1355,11 @@ impl Picker {
                     | RowKind::GroupsHeader
                     | RowKind::CreateGroup
                     | RowKind::CreateSession
+                    | RowKind::CreateGroupSession(_)
                     | RowKind::GroupHeader(_)
                     | RowKind::Cached(_, _)
                     | RowKind::SessionHistory(_)
+                    | RowKind::OrganizedSessions(_)
                     | RowKind::GroupSession(_)
                     | RowKind::Reconnect { .. } => {
                         unreachable!(
