@@ -740,11 +740,18 @@ def assert_conversations_idle(conversations):
                 "An exact OMP conversation appears in a running process; refusing duplicate resume.")
 
 
-def restore(store, tmux, requested):
+def restore(store, tmux, requested, chooser=None, extension=None, source=None):
     requested = validate_record(requested)
     records = store.load()
     require(requested['id'] in records and records[requested['id']] == requested, "Saved workspace changed; rescan before restarting.")
     record = records[requested['id']]
+    if chooser is not None:
+        pane_id = chooser.get('pane_id')
+        require(isinstance(pane_id, str) and re.fullmatch(r'%[0-9]+', pane_id), "Invalid OMP chooser pane id.")
+        profile(chooser.get('profile'))
+        target = next((p for w in record['windows'] for p in w['panes'] if p['id'] == pane_id), None)
+        require(target is not None, "OMP chooser pane is not in the saved workspace.")
+        require(target.get('omp') is None, "This pane already has an exact OMP conversation; use exact resume.")
     before = snapshot(store, tmux)
     require(record['session'] not in Tmux(record['session']['socket_path']).sessions(),
             "Workspace is still running on its captured tmux socket.")
@@ -764,8 +771,9 @@ def restore(store, tmux, requested):
     for saved in before['records']:
         if saved['session'] in before['live']:
             require(not any(p.get('omp') and p['omp']['session_id'] in ids for w in saved['windows'] for p in w['panes']), "An OMP conversation is already running.")
-    executable = shutil.which('omp') if wanted else None
-    require(not wanted or executable, "OMP executable is unavailable; no sessions were started.")
+    launches_omp = bool(wanted) or chooser is not None
+    executable = shutil.which('omp') if launches_omp else None
+    require(not launches_omp or executable, "OMP executable is unavailable; no sessions were started.")
     for value in wanted:
         verify_session(value)
     for window in record['windows']:
@@ -779,6 +787,9 @@ def restore(store, tmux, requested):
     attempt = 'restart-' + record['id']
     require(read_file(store.root, attempt) is None,
             "A previous restart outcome is uncertain. Inspect the runtime before doing anything else. Forget permanently abandons this saved record; it does not retry recovery. OMP history is retained.")
+    recorder_path = None
+    if chooser is not None or (wanted and extension is not None):
+        recorder_path = prepare_extension(store, extension, source)
     # This durable intent precedes all tmux mutations, including server startup.
     # A killed worker therefore cannot silently replay a partially applied restore.
     atomic(store.root, attempt, encoded({'session': record['session'], 'started': int(time.time())}))
@@ -829,38 +840,89 @@ def restore(store, tmux, requested):
         if window['active']:
             active_window = window_id
         mappings.append(mapping)
+        if chooser is not None and chooser['pane_id'] in mapping:
+            chooser_pane, chooser_window = mapping[chooser['pane_id']], window_id
     tmux.guarded(session, ['select-window', '-t', active_window])
-    # All structure is in place before any exact conversation starts. respawn
-    # uses argv (not send-keys); no saved shell command or prompt is replayed.
+    if chooser is not None:
+        tmux.guarded(session, ['select-pane', '-t', chooser_pane])
+        tmux.guarded(session, ['select-window', '-t', chooser_window])
+    # All structure is in place before OMP starts. respawn uses argv (not
+    # send-keys); no saved shell command or prompt is replayed.
+    launched = []
     for window, mapping in zip(record['windows'], mappings):
         for pane in window['panes']:
             value = pane.get('omp')
-            if value:
-                verify_session(value)
-                # Keep a failed launch visible and recoverable instead of losing
-                # its pane and exact identity on the next capture.
-                tmux.guarded(session, ['set-option', '-p', '-t', mapping[pane['id']], 'remain-on-exit', 'failed'])
-                args = ['respawn-pane', '-k', '-t', mapping[pane['id']], '-c', value['cwd'].replace('#', '##'), '--', executable]
-                args += ['--profile', profile(value['profile']) or 'default', '--resume', value['session_file']]
+            choose = chooser is not None and pane['id'] == chooser['pane_id']
+            if value or choose:
+                if value:
+                    verify_session(value)
+                # Retain every early exit, including a clean exit before a
+                # conversation/chooser opens, rather than silently losing a pane.
+                restored_pane = mapping[pane['id']]
+                tmux.guarded(session, ['set-option', '-p', '-t', restored_pane, 'remain-on-exit', 'on'])
+                cwd = value['cwd'] if value else pane['directory']
+                selected = value['profile'] if value else chooser['profile']
+                args = ['respawn-pane', '-k', '-t', restored_pane, '-c', cwd.replace('#', '##'), '--', executable,
+                        '--profile', profile(selected) or 'default', '--resume']
+                if value:
+                    args.append(value['session_file'])
+                if recorder_path is not None:
+                    args += ['--extension', recorder_path]
                 tmux.guarded(session, args)
-                # A fast failed launch can leave a retained pane without a PID.
-                # Read death and PID together; only a known-dead pane skips the process guard.
-                pid = tmux.field(mapping[pane['id']], '?pane_dead,dead,#{pane_pid}')
-                process = None if pid == 'dead' else process_identity(int(pid))
-                sidecar = {'version': 1, 'session': session, 'pane_id': mapping[pane['id']], 'omp': value,
-                           'process': process, 'updated': int(time.time())}
-                store.save_sidecar(sidecar)
+                launched.append(restored_pane)
+                if value:
+                    # Keep exact identity even when startup fails before a PID
+                    # can be observed. The recorder supplies chooser identity.
+                    pid = tmux.field(restored_pane, '?pane_dead,dead,#{pane_pid}')
+                    process = None if pid == 'dead' else process_identity(int(pid))
+                    sidecar = {'version': 1, 'session': session, 'pane_id': restored_pane, 'omp': value,
+                               'process': process, 'updated': int(time.time())}
+                    store.save_sidecar(sidecar)
     captured = tmux.capture(session)
     require(captured['id'] == record['id'], "Restored workspace claim changed.")
     store.save(merge(captured, store.sidecars(), recovery))
+    if launched:
+        # respawn-pane acknowledges spawning, not successful startup. Observe
+        # early exits before dropping the uncertainty guard or auto-attaching.
+        deadline = time.monotonic() + 0.25
+        while True:
+            rows = tmux.guarded(session, ['list-panes', '-s', '-t', sid, '-F', '#{pane_id} #{pane_dead}'])
+            states = dict(row.split() for row in rows.splitlines())
+            for pane_id in launched:
+                require(states.get(pane_id) == '0',
+                        "OMP exited during startup in pane " + pane_id
+                        + ". Inspect the retained pane output and fix its launch error; the partial workspace and restart guard were preserved. No successful resume is claimed.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+        for pane_id in launched:
+            tmux.guarded(session, ['set-option', '-p', '-t', pane_id, 'remain-on-exit', 'failed'])
     os.unlink(attempt, dir_fd=store.root)
     os.fsync(store.root)
     return session
 
 
+def bundled_extension(extension, source):
+    require(isinstance(source, str), "Bundled worker source is unavailable.")
+    require(isinstance(extension, str) and extension.startswith(MARKER + '\n') and extension.count(SENTINEL) == 1, "Invalid bundled recorder extension.")
+    data = extension.replace(SENTINEL, json.dumps(source)).encode()
+    require(len(data) <= LIMIT, "Bundled recorder exceeds size limit.")
+    return data
+
+
+def prepare_extension(store, extension, source):
+    data = bundled_extension(extension, source)
+    name = 'recorder.ts'
+    existing = read_file(store.root, name)
+    require(existing is None or existing.startswith((MARKER + '\n').encode()), "Refusing to replace an unowned workspace extension.")
+    atomic(store.root, name, data, expected=(existing,), no_clobber=True)
+    return os.path.join(root_path(), name)
+
+
 def install_extension(profile_value, extension, source):
     selected = profile(profile_value)
-    require(isinstance(extension, str) and extension.startswith(MARKER + '\n') and extension.count(SENTINEL) == 1, "Invalid bundled recorder extension.")
+    data = bundled_extension(extension, source)
     home = os.environ.get('HOME', '')
     require(os.path.isabs(home), "HOME must be absolute.")
     root = os.path.normpath(os.path.join(home, (os.environ.get('PI_CONFIG_DIR') or '.omp').lstrip('/')))
@@ -881,8 +943,6 @@ def install_extension(profile_value, extension, source):
     try:
         existing = read_file(fd, name)
         require(existing is None or existing.startswith((MARKER + '\n').encode()), "Refusing to replace an unowned workspace extension.")
-        data = extension.replace(SENTINEL, json.dumps(source)).encode()
-        require(len(data) <= LIMIT, "Bundled recorder exceeds size limit.")
         atomic(fd, name, data, expected=(existing,), no_clobber=True)
     finally:
         os.close(fd)
@@ -911,8 +971,13 @@ def execute(request, source=None):
             result = snapshot(store) if store is not None else {
                 'records': [], 'live': [], 'recording': False, 'pending_restarts': []}
             return {'snapshot': result, 'restored': None, 'detail': ''}
-    require(action in ('scan', 'disable', 'forget', 'restart', 'stop', 'install_omp'), "Unknown workspace action.")
+    require(action in ('scan', 'disable', 'forget', 'restart', 'choose_omp', 'stop', 'install_omp', 'prepare_omp'), "Unknown workspace action.")
     with Store() as store:
+        if action == 'prepare_omp':
+            recorder_path = prepare_extension(store, request.get('extension'), source)
+            return {'snapshot': {'records': [], 'live': [], 'pending_restarts': [], 'recording': store.enabled()},
+                    'restored': None, 'recorder_path': recorder_path,
+                    'detail': 'OMP workspace recorder prepared; recording preference was not changed.'}
         tmux = Tmux()
         restored = None
         detail = ''
@@ -938,9 +1003,19 @@ def execute(request, source=None):
             os.fsync(store.records)
             os.fsync(store.omp)
             detail = 'Workspace forgotten; running processes and conversation history were not changed.'
-        elif action == 'restart':
-            restored = restore(store, tmux, request.get('record'))
-            detail = 'Workspace restored. Shells are fresh; only validated exact OMP conversations were resumed.'
+        elif action in ('restart', 'choose_omp'):
+            chooser = {'pane_id': request.get('pane_id'), 'profile': request.get('profile')} if action == 'choose_omp' else None
+            record = request.get('record')
+            restored = restore(store, tmux, record, chooser, request.get('extension'), source)
+            exact = sum(bool(p.get('omp')) for w in record['windows'] for p in w['panes'])
+            if chooser is not None:
+                detail = 'OMP history chooser opened; select the conversation to resume. No historical conversation was guessed.'
+                if exact:
+                    detail += ' Other recorded exact OMP conversations were resumed.'
+            elif exact:
+                detail = 'Recorded exact OMP conversations resumed; other panes are fresh shells.'
+            else:
+                detail = 'Shell-only workspace layout restored with fresh shells. No OMP conversation was resumed.'
         elif action == 'stop':
             stop(store, tmux, request.get('record'))
             detail = 'Session stopped after saving workspace metadata. Unsaved application state was not preserved.'

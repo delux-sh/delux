@@ -488,14 +488,13 @@ class Journey(groups.Journey):
                   self.resume_ready("Missing"))
         require("x stop" not in self.screen().lower(), "missing saved work advertised stopping")
         self.snapshot("resume-missing-actions")
-        self.keys("Enter")
-        self.wait("layout-only restart review", lambda:
-                  "Restart beta" in self.screen() and "shell" in self.screen().lower())
+        self.keys("l")
+        self.wait("explicit shell-layout review", lambda:
+                  "Restore shell layout for beta" in self.screen() and "shell" in self.screen().lower())
         self.snapshot("layout-restart-review")
+        require("\\n" not in self.screen(), "confirmation displayed escaped newlines")
+        require("Enter restore shells" in self.screen(), "default restore action is unclear")
         self.keys("Enter")
-        require(self.control(self.sockets[0], "has-session", "-t", "=beta", check=False).returncode != 0,
-                "Enter approved restart")
-        self.keys("y")
         self.wait("replacement beta exists", lambda:
                   self.control(self.sockets[0], "has-session", "-t", "=beta", check=False).returncode == 0)
         self.wait("restore lineage persisted", lambda:

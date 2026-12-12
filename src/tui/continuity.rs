@@ -40,6 +40,7 @@ pub(super) enum PrimaryAction {
     Attach,
     Check,
     Review,
+    Choose,
     Details,
 }
 
@@ -49,7 +50,8 @@ impl PrimaryAction {
             Self::Focus => "focus existing terminal",
             Self::Attach => "attach",
             Self::Check => "check again",
-            Self::Review => "review recovery",
+            Self::Review => "resume conversation(s)",
+            Self::Choose => "choose conversation",
             Self::Details => "details",
         }
     }
@@ -59,7 +61,8 @@ impl PrimaryAction {
             Self::Focus => "Enter focus existing terminal",
             Self::Attach => "Enter attach to this session",
             Self::Check => "Enter check again; no automatic attach",
-            Self::Review => "Enter review recovery; confirm to restart",
+            Self::Review => "Enter resume conversation(s); review exact identities",
+            Self::Choose => "Enter choose conversation; select in OMP",
             Self::Details => "Enter details; r refresh to check",
         }
     }
@@ -84,6 +87,7 @@ struct WorkActions {
     primary: Option<PrimaryAction>,
     stop: bool,
     forget: Option<ForgetAction>,
+    shell_layout: bool,
 }
 
 #[derive(Default)]
@@ -335,7 +339,7 @@ impl Picker {
         }
         if let Some(saved) = self.saved_work(work) {
             parts.push(self.workspace_status(saved));
-            parts.push("Saved");
+            parts.push(self.work_recoverability(work, saved));
         }
         parts.join(" · ")
     }
@@ -363,6 +367,26 @@ impl Picker {
                     WorkId::Runtime(runtime) => saved.record.session == *runtime,
                 }
         })
+    }
+
+    fn work_recoverability(&self, work: &Work, saved: &SavedWorkspace) -> &'static str {
+        if saved
+            .record
+            .windows
+            .iter()
+            .flat_map(|window| &window.panes)
+            .any(|pane| pane.omp.is_some())
+        {
+            "Conversations recorded"
+        } else if work.program == "omp"
+            || work.origin.as_ref().is_some_and(|origin| {
+                matches!(origin.mode.as_str(), "OMP" | "Resume OMP" | "Resume OMP…")
+            })
+        {
+            "OMP conversation not recorded"
+        } else {
+            "Shell-only record; conversations not recorded"
+        }
     }
 
     fn work_actions(&self, work: &Work) -> WorkActions {
@@ -403,12 +427,36 @@ impl Picker {
         } else {
             Some(match decision {
                 Some(Decision::Running) => PrimaryAction::Attach,
-                Some(Decision::Review) => PrimaryAction::Review,
+                Some(Decision::Review) => {
+                    if saved.is_some_and(|saved| {
+                        saved
+                            .record
+                            .windows
+                            .iter()
+                            .flat_map(|window| &window.panes)
+                            .any(|pane| pane.omp.is_some())
+                    }) {
+                        PrimaryAction::Review
+                    } else {
+                        PrimaryAction::Choose
+                    }
+                }
                 _ => PrimaryAction::Details,
             })
         };
         WorkActions {
             primary,
+            shell_layout: idle
+                && in_scope
+                && decision == Some(Decision::Review)
+                && saved.is_some_and(|saved| {
+                    !saved
+                        .record
+                        .windows
+                        .iter()
+                        .flat_map(|window| &window.panes)
+                        .any(|pane| pane.omp.is_some())
+                }),
             stop: idle && in_scope && decision == Some(Decision::Running),
             forget: if !idle || saved.is_none() {
                 None
@@ -528,7 +576,10 @@ impl Picker {
         let action = self.work_actions(&work).primary?;
         if matches!(
             action,
-            PrimaryAction::Attach | PrimaryAction::Check | PrimaryAction::Review
+            PrimaryAction::Attach
+                | PrimaryAction::Check
+                | PrimaryAction::Review
+                | PrimaryAction::Choose
         ) {
             if let Err(error) = self.validate_current_scope(&work.host.worker()) {
                 self.notice = error;
@@ -570,7 +621,7 @@ impl Picker {
                 let saved = self.saved_work(&work)?.clone();
                 return self.review_saved_work(&saved, KeyCode::Enter);
             }
-            PrimaryAction::Review => {
+            PrimaryAction::Review | PrimaryAction::Choose => {
                 let saved = self.saved_work(&work)?.clone();
                 return self.review_saved_work(&saved, KeyCode::Enter);
             }
@@ -591,6 +642,7 @@ impl Picker {
             Some(
                 super::workspaces::Panel::Confirm { .. }
                     | super::workspaces::Panel::ForgetLocal { .. }
+                    | super::workspaces::Panel::ChooseProfile { .. }
             )
         ) {
             self.continuity.panel = None;
@@ -642,11 +694,12 @@ impl Picker {
                     self.continuity.scroll = 0;
                 }
                 KeyCode::Enter | KeyCode::Tab => return self.resume_work(self.resume_selected()?),
-                code @ (KeyCode::Char('x') | KeyCode::Char('f')) => {
+                code @ (KeyCode::Char('x') | KeyCode::Char('f') | KeyCode::Char('l')) => {
                     let work = &self.continuity.catalog.work[self.resume_selected()?];
                     let actions = self.work_actions(work);
                     if (code == KeyCode::Char('x') && actions.stop)
                         || (code == KeyCode::Char('f') && actions.forget.is_some())
+                        || (code == KeyCode::Char('l') && actions.shell_layout)
                     {
                         let saved = self.saved_work(work)?.clone();
                         return self.review_saved_work(&saved, code);
@@ -828,7 +881,15 @@ impl Picker {
                 .iter()
                 .flat_map(|window| &window.panes)
                 .any(|pane| pane.omp.is_some());
-            lines.push(if exact { "Recovery fidelity: recorded exact OMP conversations; other panes shells only" } else { "Recovery fidelity: layout only; shells only, no process memory or command replay" }.into());
+            lines.push(format!(
+                "Recovery fidelity: {}",
+                self.work_recoverability(work, saved)
+            ));
+            if !exact {
+                lines.push("The recorder did not capture an exact OMP identity for this work. Historical conversation identity cannot be reconstructed from its name or directory.".into());
+                lines.push("When Missing is confirmed, Enter offers Choose conversation: review the profile, then explicitly launch OMP --resume on this computer in the saved active pane directory. Select the conversation yourself. l restores shells only.".into());
+                lines.push("The chooser loads Delux's private recorder for this launch; global profile extensions are unchanged. For other existing OMP sessions, use F2 → Set up exact OMP recovery, then safely restart/resume OMP to load the recorder. Setup cannot retroactively recover missing identities.".into());
+            }
             for window in &saved.record.windows {
                 lines.push(format!("Window: {}", window.name));
                 for pane in &window.panes {
@@ -883,11 +944,16 @@ impl Picker {
             .primary
             .map_or(("", "Request pending"), |action| ("Enter ", action.label()));
         let stop = if actions.stop { " · x stop" } else { "" };
+        let layout = if actions.shell_layout {
+            "l restore shell layout · "
+        } else {
+            ""
+        };
         let (forget, separator) = actions
             .forget
             .map_or(("", ""), |action| (action.label(), " · "));
         format!(
-            "↑↓ select · {prefix}{primary} · i details{stop} · Esc back\n{forget}{separator}{completed} · r refresh · F2 recording"
+            "↑↓ select · {prefix}{primary} · i details{stop} · Esc back\n{layout}{forget}{separator}{completed} · r refresh · F2 recording"
         )
     }
 
@@ -966,18 +1032,25 @@ impl Picker {
                     ListItem::new(vec![
                         Line::raw(display(
                             &format!(
-                                "{} · {} · {} · {}",
+                                "{} · {} · {} · {}{}",
                                 work.name,
                                 work.host.name,
                                 intent_label(work.intent),
-                                state
+                                state,
+                                self.saved_work(work)
+                                    .map_or_else(String::new, |saved| format!(
+                                        " · {}",
+                                        self.work_recoverability(work, saved)
+                                    )),
                             ),
                             500,
                         )),
-                        Line::raw(self.work_actions(work).primary.map_or(
-                            "  Request pending; wait for completion",
-                            PrimaryAction::hint,
-                        )),
+                        Line::raw(
+                            self.work_actions(work).primary.map_or(
+                                "Request pending; wait for completion",
+                                PrimaryAction::hint,
+                            ),
+                        ),
                     ])
                 })
                 .collect();

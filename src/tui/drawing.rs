@@ -67,6 +67,21 @@ impl Picker {
             return;
         }
         if self.workspace_ui.panel.is_some() {
+            if matches!(
+                &self.workspace_ui.panel,
+                Some(super::workspaces::Panel::Confirm {
+                    action: crate::workspaces::Action::Restart(_)
+                        | crate::workspaces::Action::ChooseOmp { .. },
+                    ..
+                })
+            ) {
+                let panel = self.workspace_ui.panel.take();
+                self.render_content(frame);
+                self.workspace_ui.panel = panel;
+                frame
+                    .buffer_mut()
+                    .set_style(area, Style::default().add_modifier(Modifier::DIM));
+            }
             self.preview_visible = false;
             self.list_height = 0;
             self.render_workspaces(frame, area);

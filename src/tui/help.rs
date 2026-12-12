@@ -63,7 +63,7 @@ impl Context {
             Self::ComputerDetails => "Computer details",
             Self::Diagnostics => "Diagnostics",
             Self::Settings => "Settings",
-            Self::Profile => "Workspace recorder profile",
+            Self::Profile => "OMP recovery profile",
             Self::RecoveryConfirmation => "Workspace confirmation",
             Self::ForgetWorkspace => "Forget local workspace confirmation",
             Self::SavedWorkspaces => "Saved workspaces",
@@ -85,7 +85,9 @@ impl Context {
             return match panel {
                 workspaces::Panel::Settings { .. } => Self::Settings,
                 workspaces::Panel::Workspaces => Self::SavedWorkspaces,
-                workspaces::Panel::Profile { .. } => Self::Profile,
+                workspaces::Panel::Profile { .. } | workspaces::Panel::ChooseProfile { .. } => {
+                    Self::Profile
+                }
                 workspaces::Panel::Confirm { .. } => Self::RecoveryConfirmation,
                 workspaces::Panel::ForgetLocal { .. } => Self::ForgetWorkspace,
             };
@@ -424,13 +426,17 @@ const SECTIONS: &[Section] = &[
             ),
             (
                 "Enter / Tab",
-                "Run the selected row's shown action: focus its terminal, attach, check again, review recovery, or open details.",
+                "Run the selected row's shown action: focus, attach, check, review exact conversation resume, choose an unrecorded conversation in OMP, or open details.",
             ),
             ("c", "Show/hide completed work."),
             ("i", "Open selected work details."),
             (
                 "x / f",
                 "Only when shown: review stopping a running saved workspace / forgetting its recovery record or local copy.",
+            ),
+            (
+                "l",
+                "Only when shown: review restoring a shell-only layout, without resuming conversations.",
             ),
             ("r", "Refresh workspace observations and rescan."),
             ("F2", "Open settings."),
@@ -488,15 +494,19 @@ const SECTIONS: &[Section] = &[
             ),
             (
                 "Type / paste / Backspace",
-                "Edit the recorder profile. Enter reviews installation; Ctrl-U is not a profile shortcut.",
+                "Edit the OMP profile (blank = default). Enter reviews recorder setup or the OMP conversation chooser; it never launches immediately.",
             ),
             (
                 "Up/Down / PageUp/PageDown / wheel",
                 "Scroll workspace action confirmations.",
             ),
             (
+                "Enter",
+                "In a recovery confirmation, launch the conversation chooser, resume recorded conversations, or restore the explicitly selected shell layout.",
+            ),
+            (
                 "y",
-                "Explicitly approve the displayed workspace action or removal of a local copy. Enter does not approve it.",
+                "Approve the displayed workspace action. Stopping, forgetting and recorder installation require y; Enter does not approve those actions.",
             ),
             (
                 "Esc / Shift-Tab / Ctrl-C",

@@ -413,6 +413,7 @@ impl Picker {
                     return None;
                 }
                 let worker = form.worker.clone();
+                let record_omp = self.state.remember_workspaces && form.starts_omp();
                 self.creation_group = self.state.groups.enabled.then(|| form.selected_group());
                 self.continuity.submitted = Some(form.submitted_origin((self.services.now)()));
                 self.stop_launcher_lookup();
@@ -421,6 +422,7 @@ impl Picker {
                 Some(Command::Create {
                     worker,
                     request,
+                    record_omp,
                     cancel,
                 })
             }

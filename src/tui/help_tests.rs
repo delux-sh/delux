@@ -247,7 +247,7 @@ fn help_opens_above_dialogs_without_accepting_or_cancelling_them() {
                 KeyCode::Down,
                 KeyCode::Enter,
             ],
-            "Workspace recorder profile",
+            "OMP recovery profile",
         ),
         (
             &[

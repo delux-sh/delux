@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -193,6 +194,44 @@ class WorkspaceTests(unittest.TestCase):
             worker.install_extension('default', extension, 'source')
         self.assertTrue((self.home / '.omp/agent/extensions/delux-workspaces.ts').exists())
         self.assertFalse(inherited.exists())
+
+    def test_prepare_recorder_is_private_owned_and_does_not_enable_recording(self):
+        extension = worker.MARKER + '\nconst source = "__DELUX_WORKSPACES_PYTHON__";\n'
+        with patch.object(worker, 'Tmux', side_effect=AssertionError('Preparation must not inspect tmux')):
+            reply = worker.execute({'action': 'prepare_omp', 'extension': extension}, 'print("record")')
+        path = Path(reply['recorder_path'])
+        self.assertEqual(path, Path(worker.root_path()) / 'recorder.ts')
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertIn('print(\\"record\\")', path.read_text())
+        self.assertFalse(reply['snapshot']['recording'])
+        self.assertFalse((self.home / '.omp').exists())
+        self.enable()
+        self.assertTrue(worker.execute({'action': 'prepare_omp', 'extension': extension}, 'updated')['snapshot']['recording'])
+        self.assertIn('"updated"', path.read_text())
+        path.write_text('// user extension\n')
+        with self.assertRaisesRegex(worker.WorkspaceError, 'unowned'):
+            worker.execute({'action': 'prepare_omp', 'extension': extension}, 'replacement')
+        self.assertEqual(path.read_text(), '// user extension\n')
+
+    def test_chooser_rejects_invalid_target_and_profile_before_tmux_access(self):
+        with worker.Store() as store:
+            store.save(self.record)
+        for pane_id, selected in [(None, ''), ([], ''), ('%1;kill-server', ''),
+                                  ('%999', ''), ('%1', None), ('%1', '../../escape')]:
+            with self.subTest(pane=pane_id, profile=selected), patch.object(worker, 'Tmux') as factory:
+                with self.assertRaises(worker.WorkspaceError):
+                    worker.execute({'action': 'choose_omp', 'record': self.record,
+                                    'pane_id': pane_id, 'profile': selected})
+                self.assertEqual(factory.return_value.mock_calls, [])
+        self.record['windows'][0]['panes'][0]['omp'] = self.session_file()
+        with worker.Store() as store:
+            store.save(self.record)
+        with patch.object(worker, 'Tmux') as factory:
+            with self.assertRaisesRegex(worker.WorkspaceError, 'already has an exact'):
+                worker.execute({'action': 'choose_omp', 'record': self.record, 'pane_id': '%1', 'profile': ''})
+            self.assertEqual(factory.return_value.mock_calls, [])
+        with worker.Store() as store:
+            self.assertEqual(store.pending_restarts(), [])
 
 
 class InspectWorkspaceTests(unittest.TestCase):
@@ -418,6 +457,8 @@ class TmuxWorkspaceTests(WorkspaceTests):
         saved = stopped['snapshot']['records'][0]
         with patch.dict(os.environ, {'LC_ALL': 'POSIX'}):
             restored = worker.execute({'action': 'restart', 'record': saved})
+        self.assertIn('Shell-only', restored['detail'])
+        self.assertIn('No OMP conversation was resumed', restored['detail'])
         self.assertEqual(self.tmux.call('show-environment', '-g', 'LC_ALL'), 'LC_ALL=POSIX')
         current = restored['snapshot']['records'][0]
         self.assertEqual(current['id'], original['id'])
@@ -496,8 +537,12 @@ class TmuxWorkspaceTests(WorkspaceTests):
         executable.write_text('#!/bin/sh\necho "fixture authentication failure" >&2\nexit 42\n')
         executable.chmod(0o700)
         with patch.dict(os.environ, {'PATH': str(binary) + os.pathsep + os.environ['PATH']}):
-            restored = worker.execute({'action': 'restart', 'record': saved})
-        record = restored['snapshot']['records'][0]
+            with self.assertRaisesRegex(worker.WorkspaceError, 'OMP exited during startup'):
+                worker.execute({'action': 'restart', 'record': saved})
+        inspected = worker.execute({'action': 'inspect'})['snapshot']
+        record = inspected['records'][0]
+        self.assertEqual(inspected['pending_restarts'], [saved['id']])
+        self.assertIn(record['session'], inspected['live'])
         pane = next(p for w in record['windows'] for p in w['panes'] if p['omp'])
         self.assertEqual(pane['directory'], value['cwd'])
         self.assertEqual(self.tmux.field(pane['id'], 'pane_dead'), '1')
@@ -506,6 +551,153 @@ class TmuxWorkspaceTests(WorkspaceTests):
         self.assertIn('fixture authentication failure', self.tmux.call('capture-pane', '-p', '-S', '-', '-t', pane['id']))
         refreshed = self.scan()['records'][0]
         self.assertIn(value, [p['omp'] for w in refreshed['windows'] for p in w['panes']])
+        self.tmux.call('kill-session', '-t', record['session']['id'])
+        with patch.object(worker.shutil, 'which', return_value='/bin/sh'):
+            with self.assertRaisesRegex(worker.WorkspaceError, 'previous restart outcome'):
+                worker.execute({'action': 'restart', 'record': record})
+
+    def test_chooser_opens_explicit_history_in_selected_pane_with_private_recorder(self):
+        binary = self.home / 'bin'
+        binary.mkdir()
+        executable = binary / 'omp'
+        receipt = self.home / 'chooser.json'
+        executable.write_text('#!' + sys.executable + '\nimport json, os, sys, time\n'
+                              + 'recorder = sys.argv[sys.argv.index("--extension") + 1]\n'
+                              + 'assert os.path.isfile(recorder)\n'
+                              + 'open(' + repr(str(receipt)) + ', "w").write(json.dumps({"argv":sys.argv[1:],"cwd":os.getcwd()}))\n'
+                              + 'time.sleep(60)\n')
+        executable.chmod(0o700)
+        extension = worker.MARKER + '\nconst source = "__DELUX_WORKSPACES_PYTHON__";\n'
+        project = self.home / 'chooser project'
+        project.mkdir()
+        original = self.scan()['records'][0]
+        saved = worker.execute({'action': 'stop', 'record': original})['snapshot']['records'][0]
+        for selected in ('', 'default', 'work'):
+            with self.subTest(profile=selected):
+                target = saved['windows'][-1]['panes'][0]
+                target['directory'] = str(project)
+                with worker.Store() as store:
+                    store.save(saved)
+                with patch.dict(os.environ, {'PATH': str(binary) + os.pathsep + os.environ['PATH'],
+                                             'OMP_PROFILE': 'inherited', 'PI_PROFILE': 'inherited'}):
+                    reply = worker.execute({'action': 'choose_omp', 'record': saved, 'pane_id': target['id'],
+                                            'profile': selected, 'extension': extension}, 'recorder source')
+                script = 'for i in 1 2 3 4 5 6 7 8 9 10; do test -s "$1" && exit 0; sleep .05; done; exit 1'
+                subprocess.run(['/bin/sh', '-c', script, 'wait-receipt', str(receipt)], check=True, timeout=2)
+                invocation = json.loads(receipt.read_text())
+                recorder = Path(worker.root_path()) / 'recorder.ts'
+                self.assertEqual(invocation['argv'], ['--profile', selected or 'default', '--resume',
+                                                      '--extension', str(recorder)])
+                self.assertEqual(invocation['cwd'], str(project))
+                self.assertIn('"recorder source"', recorder.read_text())
+                self.assertFalse((self.home / '.omp').exists())
+                self.assertIn('chooser opened', reply['detail'])
+                self.assertNotIn('conversations resumed', reply['detail'])
+                current = reply['snapshot']['records'][0]
+                self.assertEqual(reply['restored'], current['session'])
+                chosen = current['windows'][-1]['panes'][0]
+                self.assertEqual(self.tmux.field(current['session']['id'] + ':', 'pane_id'), chosen['id'])
+                self.assertTrue(all(p['omp'] is None for w in current['windows'] for p in w['panes']))
+                saved = worker.execute({'action': 'stop', 'record': current})['snapshot']['records'][0]
+                receipt.unlink()
+
+    def test_chooser_rejects_occupied_workspace_and_unowned_recorder_without_mutation(self):
+        record = self.scan()['records'][0]
+        target = record['windows'][0]['panes'][0]['id']
+        extension = worker.MARKER + '\nconst source = "__DELUX_WORKSPACES_PYTHON__";\n'
+        request = {'action': 'choose_omp', 'record': record, 'pane_id': target,
+                   'profile': '', 'extension': extension}
+        with patch.object(self.tmux, 'guarded', side_effect=AssertionError('No tmux mutation')):
+            with self.assertRaisesRegex(worker.WorkspaceError, 'still running'):
+                worker.execute(request, 'source')
+        saved = worker.execute({'action': 'stop', 'record': record})['snapshot']['records'][0]
+        recorder = Path(worker.root_path()) / 'recorder.ts'
+        recorder.write_text('// user-owned\n')
+        with patch.object(worker.shutil, 'which', return_value='/bin/sh'):
+            with self.assertRaisesRegex(worker.WorkspaceError, 'unowned'):
+                worker.execute(dict(request, record=saved), 'source')
+        self.assertEqual(self.tmux.sessions(), [])
+        with worker.Store() as store:
+            self.assertEqual(store.pending_restarts(), [])
+
+    def test_chooser_clean_early_exit_reports_failure_and_retains_runtime(self):
+        record = self.scan()['records'][0]
+        saved = worker.execute({'action': 'stop', 'record': record})['snapshot']['records'][0]
+        binary = self.home / 'bin'
+        binary.mkdir()
+        executable = binary / 'omp'
+        executable.write_text('#!/bin/sh\necho "fixture chooser could not open"\nexit 0\n')
+        executable.chmod(0o700)
+        extension = worker.MARKER + '\nconst source = "__DELUX_WORKSPACES_PYTHON__";\n'
+        with patch.dict(os.environ, {'PATH': str(binary) + os.pathsep + os.environ['PATH']}):
+            with self.assertRaisesRegex(worker.WorkspaceError, 'OMP exited during startup'):
+                worker.execute({'action': 'choose_omp', 'record': saved,
+                                'pane_id': saved['windows'][0]['panes'][0]['id'],
+                                'profile': '', 'extension': extension}, 'source')
+        inspected = worker.execute({'action': 'inspect'})['snapshot']
+        current = inspected['records'][0]
+        pane = current['windows'][0]['panes'][0]['id']
+        self.assertEqual(inspected['pending_restarts'], [saved['id']])
+        self.assertIn(current['session'], inspected['live'])
+        self.assertEqual(self.tmux.field(pane, 'pane_dead_status'), '0')
+        self.assertIn('fixture chooser could not open', self.tmux.call('capture-pane', '-p', '-S', '-', '-t', pane))
+
+    def test_chooser_normal_exit_after_startup_closes_its_pane(self):
+        record = self.scan()['records'][0]
+        saved = worker.execute({'action': 'stop', 'record': record})['snapshot']['records'][0]
+        binary = self.home / 'bin'
+        binary.mkdir()
+        executable = binary / 'omp'
+        executable.write_text('#!/bin/sh\nread -r answer\nexit 0\n')
+        executable.chmod(0o700)
+        extension = worker.MARKER + '\nconst source = "__DELUX_WORKSPACES_PYTHON__";\n'
+        with patch.dict(os.environ, {'PATH': str(binary) + os.pathsep + os.environ['PATH']}):
+            reply = worker.execute({'action': 'choose_omp', 'record': saved,
+                                    'pane_id': saved['windows'][-1]['panes'][0]['id'],
+                                    'profile': '', 'extension': extension}, 'source')
+        current = reply['snapshot']['records'][0]
+        pane = current['windows'][-1]['panes'][0]['id']
+        self.tmux.call('send-keys', '-t', pane, 'Enter')
+        deadline = time.monotonic() + 2
+        while pane in self.tmux.call('list-panes', '-s', '-t', current['session']['id'],
+                                    '-F', '#{pane_id}').splitlines():
+            self.assertLess(time.monotonic(), deadline, 'normal OMP exit left a dead pane')
+            time.sleep(0.01)
+        refreshed = self.scan()
+        self.assertEqual(refreshed['pending_restarts'], [])
+        self.assertNotIn(pane, [p['id'] for w in refreshed['records'][0]['windows'] for p in w['panes']])
+
+    def test_chooser_preserves_other_exact_conversations_and_records_selection(self):
+        self.enable()
+        exact = self.session_file()
+        self.event(exact)
+        original = self.scan()['records'][0]
+        saved = worker.execute({'action': 'stop', 'record': original})['snapshot']['records'][0]
+        binary = self.home / 'bin'
+        binary.mkdir()
+        executable = binary / 'omp'
+        executable.write_text('#!/bin/sh\nexec sleep 60\n')
+        executable.chmod(0o700)
+        extension = worker.MARKER + '\nconst source = "__DELUX_WORKSPACES_PYTHON__";\n'
+        target = saved['windows'][-1]['panes'][0]['id']
+        with patch.dict(os.environ, {'PATH': str(binary) + os.pathsep + os.environ['PATH']}):
+            reply = worker.execute({'action': 'choose_omp', 'record': saved, 'pane_id': target,
+                                    'profile': 'chosen', 'extension': extension}, 'source')
+        current = reply['snapshot']['records'][0]
+        self.assertEqual(current['windows'][0]['panes'][0]['omp'], exact)
+        self.assertIsNone(current['windows'][0]['panes'][1]['omp'])
+        self.assertIsNone(current['windows'][-1]['panes'][0]['omp'])
+        self.assertIn('Other recorded exact OMP conversations were resumed', reply['detail'])
+        self.session = current['session']
+        self.pane = current['windows'][-1]['panes'][0]['id']
+        selected_file = self.home / 'chosen.jsonl'
+        selected_file.write_text(json.dumps({'type': 'session', 'id': 'chosen-conversation'}) + '\n')
+        selected = {'session_id': 'chosen-conversation', 'session_file': str(selected_file),
+                    'profile': 'chosen', 'cwd': str(self.home)}
+        self.assertTrue(self.event(selected)['recorded'])
+        refreshed = self.scan()['records'][0]
+        self.assertEqual(refreshed['windows'][-1]['panes'][0]['omp'], selected)
+        self.assertEqual(refreshed['windows'][0]['panes'][0]['omp'], exact)
 
     def test_null_missing_and_mismatched_identity_clear_previous_sidecar(self):
         self.enable()
@@ -567,6 +759,7 @@ class TmuxWorkspaceTests(WorkspaceTests):
         executable = binary / 'omp'
         receipt = self.home / 'resume.json'
         executable.write_text('#!/usr/bin/env python3\nimport json, os, sys, time\n'
+                              + 'assert os.path.isfile(sys.argv[sys.argv.index("--extension") + 1])\n'
                               + 'open(' + repr(str(receipt)) + ', "w").write(json.dumps({"argv":sys.argv[1:],"cwd":os.getcwd()}))\n'
                               + 'time.sleep(60)\n')
         executable.chmod(0o700)
@@ -576,8 +769,9 @@ class TmuxWorkspaceTests(WorkspaceTests):
         transport = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()', request],
                                      stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
+            extension = worker.MARKER + '\nconst source = "__DELUX_WORKSPACES_PYTHON__";\n'
             with patch.dict(os.environ, {'PATH': str(binary) + os.pathsep + os.environ['PATH']}):
-                reply = worker.execute({'action': 'restart', 'record': stopped})
+                reply = worker.execute({'action': 'restart', 'record': stopped, 'extension': extension}, 'exact recorder')
         finally:
             transport.terminate()
             transport.wait(timeout=3)
@@ -586,10 +780,13 @@ class TmuxWorkspaceTests(WorkspaceTests):
         script = 'for i in 1 2 3 4 5 6 7 8 9 10; do test -f "$1" && exit 0; sleep .05; done; exit 1'
         subprocess.run(['/bin/sh', '-c', script, 'wait-receipt', str(receipt)], check=True, timeout=2)
         captured = json.loads(receipt.read_text())
-        self.assertEqual(captured['argv'], ['--profile', 'work', '--resume', value['session_file']])
+        self.assertEqual(captured['argv'], ['--profile', 'work', '--resume', value['session_file'],
+                                            '--extension', str(Path(worker.root_path()) / 'recorder.ts')])
         self.assertEqual(captured['cwd'], value['cwd'])
         self.assertNotIn('--restore', captured['argv'])
         self.assertEqual(reply['restored'], reply['snapshot']['records'][0]['session'])
+        self.assertIn('exact OMP conversations resumed', reply['detail'])
+        self.assertFalse((self.home / '.omp').exists())
 
     def test_surviving_omp_process_blocks_resume_after_tmux_disappears(self):
         self.enable()
