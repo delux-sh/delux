@@ -70,11 +70,15 @@ Saved display names live separately in the optional `names` configuration map. T
 
 The CLI also performs a bounded 1.2-second local multicast browse for `_ssh._tcp` services, retaining at most 128 hostnames and 32 endpoints per hostname; it does not scan IP ranges. Advertised names and addresses are untrusted. Unambiguous matches nominate a route for an existing computer, never a new trust identity. Unmatched advertisements become separate computers whose keys still require explicit verification. LAN discovery has no Tailscale ownership metadata; its results do not imply tailnet membership.
 
+The picker keeps unfamiliar discovered computers under collapsed **Other computers** without SSH probes. Expanding that section or explicitly opening a computer requests checks; adding a computer or successfully attaching keeps it in **Computers**. Used computers may retry transient connection resets/timeouts while the picker is open. Hidden computers are excluded from picker checks until restored; hiding never terminates remote sessions. These picker preferences do not change the explicit inventory scope of `delux list`.
+
 `ignore` excludes matching computers, including configured hosts and matching LAN service hostnames. Explicit `--host` destinations bypass discovery and `ignore`, but still resolve through configured mappings and may use explicitly configured `lan` addresses. `--local` performs neither LAN nor Tailscale discovery.
 
 ### Stored preferences
 
 Configuration defaults to `~/.config/delux/cli.json`, including on macOS. Pins live in `~/.local/state/delux/state.json`; legacy recent-attachment entries are preserved but no longer recorded or displayed. `XDG_CONFIG_HOME` and `XDG_STATE_HOME` override those base directories; `--config PATH` overrides the configuration file. Relative or empty XDG directory values are ignored, and non-UTF-8 directory roots are rejected.
+
+Picker computer usage and hidden destinations are saved in `state.json.computers.json` beside the state file, matched by computer key and exact SSH destination. A changed destination does not inherit usage or hiding from the old route.
 
 These files contain computer mappings, optional LAN addresses and session preferences, not passwords, private keys, or captured terminal output. Previews stay in memory; inventories refresh on rescan, while agent status refreshes independently.
 

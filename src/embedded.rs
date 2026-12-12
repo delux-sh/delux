@@ -274,6 +274,40 @@ struct CapturedOutput {
     bytes: Vec<u8>,
 }
 
+const ATTACHMENT_RECEIPT: &[u8] = b"\x1b]777;delux-attached\x07";
+
+#[derive(Default)]
+struct AttachmentReceipt {
+    matched: usize,
+    attached: bool,
+}
+
+impl AttachmentReceipt {
+    // The receipt has a separate tty writer. Remove it before interpreting VT
+    // escapes, even when it arrives between two halves of a tmux redraw.
+    fn process(&mut self, bytes: &[u8], mut emit: impl FnMut(&[u8])) {
+        let mut start = 0;
+        for (index, &byte) in bytes.iter().enumerate() {
+            if byte == ATTACHMENT_RECEIPT[self.matched] {
+                if self.matched == 0 {
+                    emit(&bytes[start..index]);
+                }
+                self.matched += 1;
+                start = index + 1;
+                if self.matched == ATTACHMENT_RECEIPT.len() {
+                    self.attached = true;
+                    self.matched = 0;
+                }
+            } else if self.matched != 0 {
+                emit(&ATTACHMENT_RECEIPT[..self.matched]);
+                self.matched = usize::from(byte == ATTACHMENT_RECEIPT[0]);
+                start = index + self.matched;
+            }
+        }
+        emit(&bytes[start..]);
+    }
+}
+
 // tmux 3.2 uses DCS =1s/=2s rather than DEC 2026. vt100 ignores DCS, so
 // recognize these exact markers across reads without buffering their payload.
 #[derive(Default)]
@@ -306,6 +340,7 @@ pub(crate) struct EmbeddedTerminal {
     master: Option<OwnedFd>,
     child: Option<Child>,
     parser: vt100::Parser<Replies>,
+    receipt: AttachmentReceipt,
     dcs_sync: DcsSync,
     display_dirty: bool,
     exit_status: Option<i32>,
@@ -365,6 +400,7 @@ impl EmbeddedTerminal {
             master: Some(master),
             child: Some(child),
             parser: vt100::Parser::new_with_callbacks(rows, cols, 0, Replies::default()),
+            receipt: AttachmentReceipt::default(),
             dcs_sync: DcsSync::default(),
             display_dirty: true,
             exit_status: None,
@@ -380,6 +416,11 @@ impl EmbeddedTerminal {
 
     pub(crate) fn captured_output(&self) -> &[u8] {
         self.output.as_ref().map_or(&[], |output| &output.bytes)
+    }
+
+    /// Only the post-attach tmux command emits this receipt, never SSH prompts.
+    pub(crate) fn take_attachment(&mut self) -> bool {
+        std::mem::take(&mut self.receipt.attached)
     }
 
     pub(crate) fn contents(&self) -> String {
@@ -465,16 +506,18 @@ impl EmbeddedTerminal {
             redraw.last_output = Some(Instant::now());
         }
         self.parser.callbacks_mut().captured_frame = false;
-        let mut start = 0;
-        for (index, &byte) in bytes.iter().enumerate() {
-            if let Some(enabled) = self.dcs_sync.feed(byte) {
-                self.parser.process(&bytes[start..=index]);
-                let (screen, callbacks) = self.parser.screen_and_callbacks_mut();
-                callbacks.set_synchronized(enabled, screen);
-                start = index + 1;
+        self.receipt.process(bytes, |bytes| {
+            let mut start = 0;
+            for (index, &byte) in bytes.iter().enumerate() {
+                if let Some(enabled) = self.dcs_sync.feed(byte) {
+                    self.parser.process(&bytes[start..=index]);
+                    let (screen, callbacks) = self.parser.screen_and_callbacks_mut();
+                    callbacks.set_synchronized(enabled, screen);
+                    start = index + 1;
+                }
             }
-        }
-        self.parser.process(&bytes[start..]);
+            self.parser.process(&bytes[start..]);
+        });
         self.display_dirty = true;
     }
 
@@ -957,6 +1000,76 @@ mod tests {
                 terminal.parser.screen().contents()
             );
             thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn attachment_receipt_ignores_preauth_output_and_survives_split_reads() {
+        let mut parser = vt100::Parser::new_with_callbacks(
+            3.try_into().unwrap(),
+            80.try_into().unwrap(),
+            0,
+            Replies::default(),
+        );
+        let mut receipt = AttachmentReceipt::default();
+        for bytes in [
+            b"Authenticated to box\r\nPassword: \x1b[?1049h\x1b[2J".as_slice(),
+            b"\x1b]777;delux-attached-not-really\x07",
+        ] {
+            receipt.process(bytes, |bytes| parser.process(bytes));
+        }
+        assert!(!receipt.attached);
+        for byte in b"\x1b]777;delux-attached" {
+            receipt.process(&[*byte], |bytes| parser.process(bytes));
+            assert!(!receipt.attached);
+        }
+        receipt.process(b"\x07", |bytes| parser.process(bytes));
+        assert!(receipt.attached);
+        assert!(!parser.screen().contents().contains("delux-attached"));
+        assert!(std::mem::take(&mut receipt.attached));
+        receipt.process(b"\x1b[?1049lConnection reset by peer", |bytes| {
+            parser.process(bytes)
+        });
+        assert!(!receipt.attached);
+    }
+
+    #[test]
+    fn attachment_receipt_does_not_interrupt_terminal_escapes_or_sync_markers() {
+        let output = b"\x1bP=1s\x1b\\\x1b[38;5;12mX\x1bP=2s\x1b\\";
+        for insertion in 0..=output.len() {
+            let mut bytes = output[..insertion].to_vec();
+            bytes.extend_from_slice(ATTACHMENT_RECEIPT);
+            bytes.extend_from_slice(&output[insertion..]);
+            for chunk_size in 1..=bytes.len() {
+                let mut receipt = AttachmentReceipt::default();
+                let mut parser =
+                    vt100::Parser::new(3.try_into().unwrap(), 80.try_into().unwrap(), 0);
+                let mut sync = DcsSync::default();
+                let mut frames = Vec::new();
+                for chunk in bytes.chunks(chunk_size) {
+                    receipt.process(chunk, |bytes| {
+                        frames.extend(bytes.iter().filter_map(|byte| sync.feed(*byte)));
+                        parser.process(bytes);
+                    });
+                }
+                assert!(receipt.attached);
+                assert_eq!(parser.screen().contents(), "X");
+                assert_eq!(
+                    parser.screen().cell(0, 0).unwrap().fgcolor(),
+                    vt100::Color::Idx(12)
+                );
+                assert_eq!(frames, [true, false]);
+            }
+        }
+        let bytes = b"\x1b]777;delux-attached-not-a-receipt\x07\x1b\x1b[32mY";
+        for chunk_size in 1..=bytes.len() {
+            let mut receipt = AttachmentReceipt::default();
+            let mut received = Vec::new();
+            for chunk in bytes.chunks(chunk_size) {
+                receipt.process(chunk, |bytes| received.extend_from_slice(bytes));
+            }
+            assert!(!receipt.attached);
+            assert_eq!(received, bytes);
         }
     }
 

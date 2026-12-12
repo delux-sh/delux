@@ -55,11 +55,17 @@ struct Observation {
     snapshot: Result<Snapshot, String>,
 }
 
+struct PendingRequest {
+    host: WorkspaceHost,
+    background: bool,
+    cancel: Cancel,
+}
+
 #[derive(Default)]
 pub(super) struct WorkspaceUi {
     pub panel: Option<Panel>,
     epoch: u64,
-    pending: Option<Cancel>,
+    pending: Option<PendingRequest>,
     attempts: HashMap<HostKey, Instant>,
     observations: HashMap<HostKey, Observation>,
     selected: Option<(HostKey, String)>,
@@ -76,6 +82,23 @@ pub(super) enum Decision {
 }
 
 impl WorkspaceUi {
+    pub(super) fn blocks_hiding(&self, worker: &Worker) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|request| request.host.matches(worker) && !request.background)
+    }
+
+    pub(super) fn cancel_checks_for(&mut self, worker: &Worker) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|request| request.host.matches(worker) && request.background)
+        {
+            self.pending.take().unwrap().cancel.cancel();
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+    }
+
     pub(super) fn progress(&self) -> Option<&'static str> {
         if self.opening {
             Some("Workspace request in progress. Checking the exact session before attaching.")
@@ -97,8 +120,8 @@ impl WorkspaceUi {
 
 impl Drop for WorkspaceUi {
     fn drop(&mut self) {
-        if let Some(cancel) = &self.pending {
-            cancel.cancel();
+        if let Some(request) = &self.pending {
+            request.cancel.cancel();
         }
     }
 }
@@ -216,7 +239,11 @@ impl Picker {
         }
         self.workspace_ui.epoch = self.workspace_ui.epoch.wrapping_add(1);
         let cancel = self.cancel.child();
-        self.workspace_ui.pending = Some(cancel.clone());
+        self.workspace_ui.pending = Some(PendingRequest {
+            host: WorkspaceHost::from_worker(&worker),
+            background: matches!(action, Action::Scan | Action::Inspect | Action::Disable),
+            cancel: cancel.clone(),
+        });
         self.workspace_ui
             .attempts
             .insert(key(&worker), self.clock.unwrap_or_else(Instant::now));
@@ -301,7 +328,10 @@ impl Picker {
         if epoch != self.workspace_ui.epoch {
             return None;
         }
-        self.workspace_ui.pending.take()?;
+        let pending = self.workspace_ui.pending.take()?;
+        if pending.background && self.computer_hidden(&worker) {
+            return None;
+        }
         let host = WorkspaceHost::from_worker(&worker);
         let now = self.clock.unwrap_or_else(Instant::now);
         match result {

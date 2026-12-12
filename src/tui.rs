@@ -22,6 +22,7 @@ use crate::tmux::{AgentState, AgentStatusRow, NewSession, Session};
 use crate::workers::Worker;
 
 mod attention;
+mod computers;
 mod confirmation;
 mod continuity;
 mod drawing;
@@ -31,6 +32,7 @@ mod input;
 mod layout;
 mod rename;
 mod reporting_setup;
+mod retry;
 mod runtime;
 mod shell;
 mod workspaces;
@@ -104,6 +106,7 @@ enum RowKind {
     Separator,
     ComputersHeader,
     OtherHeader,
+    ManageHidden,
     Pinned,
     /// A computer's heading above its sessions.
     ComputerHeading,
@@ -135,6 +138,7 @@ struct Row {
     entry: usize,
     session: usize,
     shortcut: Option<u8>,
+    nested: bool,
 }
 
 impl Row {
@@ -144,6 +148,7 @@ impl Row {
             entry,
             session,
             shortcut: None,
+            nested: false,
         }
     }
 }
@@ -154,6 +159,8 @@ enum Selection {
     #[default]
     None,
     Computer(String),
+    OtherComputers,
+    ManageHidden,
     SessionHistory(String),
     OrganizedSessions(String),
     Group(GroupId),
@@ -469,8 +476,11 @@ struct Picker {
     generation: u64,
     scan_cancel: Option<Cancel>,
     scanning: bool,
+    probe_policy: retry::ProbePolicy,
+    computer_ui: computers::ComputerUi,
     reorder_on_scan: bool,
     status_inflight: Option<u64>,
+    status_cancel: Option<Cancel>,
     status_refreshed: Option<Instant>,
     pending: HashSet<String>,
     frame: usize,
@@ -487,7 +497,6 @@ struct Picker {
     attention_waiting: usize,
     checks_expanded: bool,
     expanded_history: HashSet<String>,
-    organized_expanded: HashSet<String>,
     status_errors: HashMap<String, String>,
     status_pending: HashSet<String>,
     view_area: Rect,
@@ -570,8 +579,11 @@ impl Picker {
             scan_cancel: None,
             scanning: false,
             reorder_on_scan: false,
+            probe_policy: retry::ProbePolicy::default(),
+            computer_ui: computers::ComputerUi::default(),
             pending: HashSet::new(),
             status_inflight: None,
+            status_cancel: None,
             status_refreshed: None,
             frame: 0,
             entries: Vec::new(),
@@ -587,7 +599,6 @@ impl Picker {
             attention_waiting: 0,
             checks_expanded: false,
             expanded_history: HashSet::new(),
-            organized_expanded: HashSet::new(),
             status_errors: HashMap::new(),
             status_pending: HashSet::new(),
             view_area: Rect::default(),
@@ -660,12 +671,16 @@ impl Picker {
         if let Some((_, cancel)) = self.preview_inflight.take() {
             cancel.cancel();
         }
+        if let Some(cancel) = self.status_cancel.take() {
+            cancel.cancel();
+        }
         self.preview_target = None;
         let cancel = self.cancel.child();
         self.scan_cancel = Some(cancel.clone());
         self.generation += 1;
         self.status_pending.clear();
         self.status_inflight = None;
+        self.pending.clear();
         self.scanning = true;
         self.reorder_on_scan = reorder;
         Command::Discover {
@@ -798,6 +813,7 @@ impl Picker {
                 let report = match result {
                     Ok(report) => report,
                     Err(error) => {
+                        self.forget_discovery_requests();
                         self.warning = error;
                         self.continuity.scope_valid = false;
                         self.continuity.probe_targets.clear();
@@ -826,7 +842,11 @@ impl Picker {
                 self.continuity.diagnostics = report.diagnostics;
                 let mut workers = report.workers;
                 self.remember_computers(&mut workers);
-                self.pending = workers.iter().map(|worker| worker.key.clone()).collect();
+                for worker in &workers {
+                    if self.continuity.scope.explicitly_added(worker) {
+                        self.mark_computer_used(worker);
+                    }
+                }
                 let mut discovered: HashMap<&str, &Worker> = workers
                     .iter()
                     .map(|worker| (worker.key.as_str(), worker))
@@ -858,7 +878,12 @@ impl Picker {
                     };
                     if entry.worker.destination != worker.destination {
                         self.status_errors.remove(&entry.worker.key);
-                        entry.inventory = None;
+                        entry.inventory = Some(Inventory {
+                            worker: worker.clone(),
+                            sessions: Vec::new(),
+                            status: Status::NotChecked,
+                            detail: "Connection route changed. Open this computer to check it.".into(),
+                        });
                     }
                     entry.worker = worker.clone();
                     true
@@ -869,7 +894,13 @@ impl Picker {
                         .filter(|worker| discovered.contains_key(worker.key.as_str()))
                         .map(|worker| Entry {
                             worker: worker.clone(),
-                            inventory: None,
+                            inventory: Some(Inventory {
+                                worker: worker.clone(),
+                                sessions: Vec::new(),
+                                status: Status::NotChecked,
+                                detail: "Not checked. Open this computer to check for sessions."
+                                    .into(),
+                            }),
                         }),
                 );
                 for known in &self.continuity.catalog.hosts {
@@ -898,7 +929,9 @@ impl Picker {
                     if let Some(entry) = self.entries.iter().find(|entry| {
                         entry.worker.destination.as_deref() == Some(destination.as_str())
                     }) {
-                        self.selection = Selection::Computer(entry.worker.key.clone());
+                        let worker = entry.worker.clone();
+                        self.mark_computer_used(&worker);
+                        self.selection = Selection::Computer(worker.key);
                         self.filter.clear();
                         self.filtering = false;
                     } else {
@@ -908,6 +941,7 @@ impl Picker {
                         );
                     }
                 }
+                self.prepare_discovery_probes(&mut workers);
                 self.rebuild();
                 if workers.is_empty() {
                     self.scanning = false;
@@ -928,14 +962,16 @@ impl Picker {
                     return None;
                 }
                 let Some(inventory) = inventory else {
-                    for entry in &mut self.entries {
-                        if self.pending.contains(&entry.worker.key) {
-                            entry.inventory = Some(Inventory {
-                                worker: entry.worker.clone(),
+                    for index in 0..self.entries.len() {
+                        if self.pending.contains(&self.entries[index].worker.key) {
+                            let inventory = Inventory {
+                                worker: self.entries[index].worker.clone(),
                                 sessions: Vec::new(),
                                 status: Status::ProbeFailed,
                                 detail: "No inventory received from the completed check.".into(),
-                            });
+                            };
+                            self.record_probe_result(&inventory);
+                            self.entries[index].inventory = Some(inventory);
                         }
                     }
                     self.scanning = false;
@@ -963,6 +999,7 @@ impl Picker {
                     })
                 {
                     self.reconcile_shells(&inventory);
+                    self.record_probe_result(&inventory);
                     self.status_errors.remove(&inventory.worker.key);
                     self.entries[index].update_inventory(inventory, self.reorder_on_scan);
                 }
@@ -1313,6 +1350,7 @@ impl Picker {
                     return Some(self.rescan(false));
                 }
                 self.reconcile_shells(&inventory);
+                self.record_probe_result(&inventory);
                 if inventory.status == Status::Ready {
                     self.observe_work(&inventory.worker, &inventory.sessions);
                 }
@@ -1356,6 +1394,13 @@ impl Picker {
         if self.view == View::Attention {
             self.switch_view();
         }
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.worker.key == worker && !self.computer_used(&entry.worker))
+        {
+            self.computer_ui.other_expanded = true;
+        }
         self.selection = Selection::Session {
             worker: worker.to_owned(),
             session: session.to_owned(),
@@ -1374,6 +1419,7 @@ impl Picker {
         self.preview_tick(now)
             .or_else(|| self.launcher_lookup_tick())
             .or_else(|| self.workspace_tick(now))
+            .or_else(|| self.probe_tick(now))
             .or_else(|| self.status_tick(now, refreshed))
     }
 
@@ -1424,6 +1470,8 @@ impl Picker {
             .iter()
             .filter(|entry| {
                 entry.status() == Status::Ready
+                    && self.computer_used(&entry.worker)
+                    && self.can_probe(&entry.worker)
                     && (self.view == View::Attention || !entry.sessions().is_empty())
             })
             .map(|entry| entry.worker.clone())
@@ -1433,9 +1481,11 @@ impl Picker {
         }
         self.status_inflight = Some(self.generation);
         self.status_pending = workers.iter().map(|worker| worker.key.clone()).collect();
+        let cancel = self.cancel.child();
+        self.status_cancel = Some(cancel.clone());
         Some(Command::AgentStatuses {
             generation: self.generation,
-            cancel: self.cancel.child(),
+            cancel,
             workers,
         })
     }
@@ -1574,6 +1624,8 @@ impl Picker {
                 | RowKind::Pinned
                 | RowKind::AttentionSession
                 | RowKind::Computer
+                | RowKind::OtherHeader
+                | RowKind::ManageHidden
                 | RowKind::GroupHeader(_)
                 | RowKind::Reconnect { .. }
                 | RowKind::Cached(_, _)
@@ -1636,6 +1688,8 @@ impl Picker {
 
     fn selection_of(&self, row: Row) -> Selection {
         match row.kind {
+            RowKind::OtherHeader => return Selection::OtherComputers,
+            RowKind::ManageHidden => return Selection::ManageHidden,
             RowKind::Cached(index, section) => {
                 let work = &self.continuity.catalog.work[index];
                 return Selection::Cached(work.host.clone(), work.id.clone(), section);
@@ -1815,6 +1869,9 @@ impl Picker {
     }
 
     fn rebuild(&mut self) {
+        let hidden = &self.state.computers.hidden;
+        self.entries
+            .retain(|entry| !hidden.iter().any(|host| host.matches(&entry.worker)));
         self.clear_disabled_groups();
         self.update_attention_order();
         if self.view == View::Attention {
@@ -1867,17 +1924,12 @@ impl Picker {
             }
             _ => None,
         };
-        // Keep discovery/rescan order within each section. Only availability
-        // moves a computer across the divider during background updates.
+        // Usage, not reachability, determines the section. Background checks
+        // never promote an unfamiliar discovered computer.
         for other in [false, true] {
             let mut heading_added = false;
             for (i, entry) in self.entries.iter().enumerate() {
-                let available = match entry.status() {
-                    Status::Ready => true,
-                    Status::Scanning => entry.worker.online != Some(false),
-                    _ => false,
-                };
-                if other == available {
+                if other == self.computer_used(&entry.worker) {
                     continue;
                 }
                 let worker_match = query.is_empty()
@@ -1927,6 +1979,9 @@ impl Picker {
                     self.rows.push(Row::new(kind, i, 0));
                     heading_added = true;
                 }
+                if other && !self.computer_ui.other_expanded && query.is_empty() {
+                    continue;
+                }
                 let kind = if sessions.is_empty() {
                     RowKind::Computer
                 } else {
@@ -1939,7 +1994,10 @@ impl Picker {
                             && groups.group_for(&entry.worker.key, &session.name).is_some())
                 };
                 let mut organized_count = 0;
-                let mut expanded = self.organized_expanded.contains(&entry.worker.key);
+                let mut expanded = self
+                    .computer_ui
+                    .organized_expanded
+                    .contains(&entry.worker.key);
                 for j in visible {
                     if query.is_empty() && organized(&sessions[j]) {
                         organized_count += 1;
@@ -1958,7 +2016,9 @@ impl Picker {
                                     && work.runtime.created == session.created
                             }))
                         {
-                            self.organized_expanded.insert(entry.worker.key.clone());
+                            self.computer_ui
+                                .organized_expanded
+                                .insert(entry.worker.key.clone());
                             expanded = true;
                         }
                     } else {
@@ -1977,7 +2037,10 @@ impl Picker {
                                 .iter()
                                 .enumerate()
                                 .filter(|(_, session)| organized(session))
-                                .map(|(j, _)| Row::new(RowKind::Session, i, j)),
+                                .map(|(j, _)| Row {
+                                    nested: true,
+                                    ..Row::new(RowKind::Session, i, j)
+                                }),
                         );
                     }
                 }
@@ -2007,11 +2070,20 @@ impl Picker {
                 }
             }
         }
+        if query.is_empty() && !self.state.computers.hidden.is_empty() {
+            if !self.rows.is_empty() {
+                self.rows.push(Row::new(RowKind::Separator, 0, 0));
+            }
+            self.rows.push(Row::new(RowKind::ManageHidden, 0, 0));
+        }
         if self.restore_work_selection() {
             return;
         }
         for (i, row) in self.rows.iter().copied().enumerate() {
-            if Self::selectable(row) && self.selection_of(row) == self.selection {
+            if Self::selectable(row)
+                && !(self.filtering && !query.is_empty() && row.kind == RowKind::OtherHeader)
+                && self.selection_of(row) == self.selection
+            {
                 self.cursor = Some(i);
                 return;
             }
@@ -2028,6 +2100,11 @@ impl Picker {
         }
         let retained = match &self.selection {
             Selection::None => true,
+            Selection::OtherComputers => self
+                .entries
+                .iter()
+                .any(|entry| !self.computer_used(&entry.worker)),
+            Selection::ManageHidden => !self.state.computers.hidden.is_empty(),
             Selection::Computer(worker)
             | Selection::SessionHistory(worker)
             | Selection::OrganizedSessions(worker) => {
@@ -2070,6 +2147,7 @@ impl Picker {
                         row.kind,
                         RowKind::CreateSession | RowKind::CreateGroupSession(_)
                     )
+                    && (row.kind != RowKind::OtherHeader || query.is_empty())
                     && (row.kind != RowKind::CreateGroup || self.entries.is_empty())
             });
             if self.selection == Selection::None
@@ -2086,12 +2164,17 @@ impl Picker {
     fn activate(&mut self) -> Option<Command> {
         let row = self.current_row()?;
         match row.kind {
+            RowKind::OtherHeader => return self.toggle_other_computers(),
             RowKind::OrganizedSessions(_) => {
                 let worker = &self.entries[row.entry].worker.key;
-                if !self.organized_expanded.remove(worker) {
-                    self.organized_expanded.insert(worker.clone());
+                if !self.computer_ui.organized_expanded.remove(worker) {
+                    self.computer_ui.organized_expanded.insert(worker.clone());
                 }
                 self.rebuild();
+                return None;
+            }
+            RowKind::ManageHidden => {
+                self.open_hidden_computers();
                 return None;
             }
             RowKind::SessionHistory(_) => {
@@ -2151,7 +2234,10 @@ impl Picker {
                     self.terminal_focused = true;
                     return None;
                 }
-                if self.scanning || entry.status() == Status::Scanning {
+                if entry.status() == Status::Scanning
+                    || (self.scanning
+                        && matches!(entry.status(), Status::AuthRequired | Status::HostTrust))
+                {
                     self.notice = format!("Still probing {}…", display(&worker.name, 80));
                     return None;
                 }
@@ -2159,11 +2245,12 @@ impl Picker {
                     self.notice = "Computer is ready. Refresh to see its current sessions.".into();
                     return None;
                 }
-                if worker.destination.is_some() {
+                if matches!(entry.status(), Status::AuthRequired | Status::HostTrust)
+                    && worker.destination.is_some()
+                {
                     return self.start_user_input(true);
                 }
-                self.notice = "Rescanning this computer; saved sessions may have ended.".into();
-                return Some(self.rescan(false));
+                return self.retry_computers(vec![worker]);
             }
             _ => {}
         }
@@ -2199,7 +2286,7 @@ impl Picker {
             return None;
         }
         if self.status_errors.contains_key(&worker.key) {
-            return Some(self.rescan(false));
+            return self.retry_computers(vec![worker]);
         }
         let name = display(&worker.name, 80);
         match entry.status() {
@@ -2207,16 +2294,14 @@ impl Picker {
             Status::Ready => {
                 return self.start_creation();
             }
-            _ if worker.destination.is_some() => {
+            Status::AuthRequired | Status::HostTrust if worker.destination.is_some() => {
+                if self.scanning {
+                    self.notice = format!("Still probing {name}…");
+                    return None;
+                }
                 return self.start_user_input(true);
             }
-            _ => {
-                let detail = entry
-                    .inventory
-                    .as_ref()
-                    .map_or("", |inventory| first_line(&inventory.detail));
-                self.notice = format!("{name}: {}", display(detail, 300));
-            }
+            _ => return self.retry_computers(vec![worker]),
         }
         None
     }
@@ -2279,13 +2364,4 @@ fn diagnostic_lines(text: &str) -> (Vec<&str>, Vec<&str>) {
         .map(str::trim_end)
         .filter(|line| !line.trim().is_empty())
         .partition(|line| !is_ssh_banner(line.trim_start()))
-}
-
-/// The line that best explains a failure: the first message, else a banner.
-fn first_line(text: &str) -> &str {
-    let (messages, banners) = diagnostic_lines(text);
-    messages
-        .first()
-        .or(banners.first())
-        .map_or("", |line| line.trim())
 }

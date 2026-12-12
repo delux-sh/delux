@@ -640,7 +640,16 @@ pub fn attach_script(session: &Session, embedded: bool) -> Result<String, String
     validate_session(session)?;
     let condition = identity_condition(session);
     let target = format!("{}:", session.id);
-    let action = format!("attach-session -t {}", shell_quote(&session.id));
+    let mut action = format!("attach-session -t {}", shell_quote(&session.id));
+    if embedded {
+        // An attach error aborts this command queue before the receipt. Emit to
+        // this client's tty, not display-message (which becomes a pane message
+        // after attachment). OSC is consumed by Delux without rendering text.
+        action.push_str(" ; run-shell ");
+        action.push_str(&shell_quote(
+            "printf '\\033]777;delux-attached\\007' > #{q:client_tty}",
+        ));
+    }
     let stale = format!(
         "display-message -p 'DELUX_STALE: selected session changed' ; run-shell 'exit {SESSION_CHANGED}'"
     );
@@ -2491,6 +2500,10 @@ esac
         }
 
         fn start_client(&self, session: &Session) -> Client {
+            self.start_client_script(&attach_script(session, true).unwrap())
+        }
+
+        fn start_client_script(&self, script: &str) -> Client {
             let (master, slave) = open_pty(24, 80);
             let mut tty = [0 as libc::c_char; 1024];
             // SAFETY: slave is a valid fd and tty is writable for the given length.
@@ -2515,7 +2528,7 @@ esac
             let slave = File::from(slave);
             let mut command = Command::new("/bin/sh");
             command
-                .args(["-c", &attach_script(session, true).unwrap()])
+                .args(["-c", script])
                 .env_clear()
                 .envs(&self.env)
                 .stdin(slave.try_clone().unwrap())
@@ -2542,13 +2555,29 @@ esac
             });
             let stopped = Arc::new(AtomicBool::new(false));
             let done = stopped.clone();
+            let attached = Arc::new(AtomicBool::new(false));
+            let receipt = attached.clone();
             let reader = thread::spawn(move || {
                 let mut master = File::from(master);
                 let mut buffer = [0; 8192];
+                let marker = b"\x1b]777;delux-attached\x07";
+                let mut matched = 0;
                 while !done.load(Ordering::Relaxed) {
                     match master.read(&mut buffer) {
                         Ok(0) => break,
-                        Ok(_) => (),
+                        Ok(count) => {
+                            for &byte in &buffer[..count] {
+                                if byte == marker[matched] {
+                                    matched += 1;
+                                    if matched == marker.len() {
+                                        receipt.store(true, Ordering::Relaxed);
+                                        matched = 0;
+                                    }
+                                } else {
+                                    matched = usize::from(byte == marker[0]);
+                                }
+                            }
+                        }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(5))
                         }
@@ -2564,6 +2593,7 @@ esac
                 cancel,
                 watchdog: Some(watchdog),
                 stopped,
+                attached,
                 reader: Some(reader),
             }
         }
@@ -2595,10 +2625,24 @@ esac
         cancel: mpsc::Sender<()>,
         watchdog: Option<thread::JoinHandle<()>>,
         stopped: Arc<AtomicBool>,
+        attached: Arc<AtomicBool>,
         reader: Option<thread::JoinHandle<()>>,
     }
 
     impl Client {
+        fn wait_attachment_receipt(&mut self) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !self.attached.load(Ordering::Relaxed) {
+                assert!(
+                    self.poll().is_none(),
+                    "client exited before attachment receipt"
+                );
+                assert!(Instant::now() < deadline, "missing attachment receipt");
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(self.poll().is_none(), "receipt must arrive while attached");
+        }
+
         fn poll(&mut self) -> Option<ExitStatus> {
             if self.status.is_none() {
                 self.status = self.child.try_wait().unwrap();
@@ -3227,6 +3271,41 @@ esac
     }
 
     #[test]
+    fn live_failed_attachment_never_emits_receipt() {
+        let _env = env_read();
+        let Some(f) = Fixture::new() else {
+            return;
+        };
+        let session = f.session();
+        // A live identity passes the guard, but opening an unsupported terminal
+        // fails inside attach-session. The following command must not run.
+        let script = format!(
+            "TERM=delux-no-such-terminal; export TERM\n{}",
+            attach_script(&session, true).unwrap()
+        );
+        let mut client = f.start_client_script(&script);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = client.poll() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "failed attach did not exit");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(!status.success());
+        while !client.reader.as_ref().unwrap().is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "failed attach kept its terminal open"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        client.reader.take().unwrap().join().unwrap();
+        assert!(!client.attached.load(Ordering::Relaxed));
+        assert_eq!(f.session().attached, 0);
+    }
+
+    #[test]
     fn live_sessions_support_preview_attachment_and_identity_guards() {
         let _env = env_read();
         let Some(f) = Fixture::new() else {
@@ -3262,8 +3341,10 @@ esac
         assert_eq!(renamed.name, name);
         let mut first = f.start_client(&original);
         f.wait_attached(1);
+        first.wait_attachment_receipt();
         let mut second = f.start_client(&original);
         f.wait_attached(2);
+        second.wait_attachment_receipt();
         assert!(first.poll().is_none(), "second attachment detached first");
         f.detach(&mut second);
         f.wait_attached(1);

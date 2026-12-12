@@ -152,7 +152,7 @@ pub fn status(status: Status) -> Style {
     match status {
         Status::Ready => success(),
         Status::AuthRequired | Status::HostTrust => warning(),
-        Status::Scanning => muted(),
+        Status::Scanning | Status::NotChecked => muted(),
         Status::MissingTmux | Status::MissingTools | Status::ProbeFailed | Status::Unreachable => {
             error()
         }

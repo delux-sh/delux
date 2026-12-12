@@ -110,14 +110,20 @@ Press `s` in Attention to **Set up reporting**. Delux checks native support and 
 | `p` | Cycle the session tint |
 | `u` | Set the SSH user |
 | `a` | Add a computer by SSH destination or alias |
-| `r` | Rescan |
+| `h` | Hide the selected computer; keep its sessions and saved work |
+| `H` | Manage hidden computers and restore one |
+| `r` | Rediscover computers and recheck visible computers |
 | `q` | Quit |
 
-The **Browse** sidebar is one list, ordered **Needs input**, **Pinned sessions**, **Groups** when enabled, then **Computers** and **Other computers**. Enabled Groups ends with a **+ New group…** action, including when no groups exist. Unavailable computers remain accessible under Other computers for sign-in, host-key, missing-tool, and connection failures. Nonempty sections have one blank line between them. Status and pin indicators occupy separate columns. Filtering searches computers, sessions, and enabled groups, including the inline queue. A selected session is remembered across a failed probe and restored if it returns.
+The **Browse** sidebar is one list, ordered **Needs input**, **Pinned sessions**, **Groups** when enabled, then **Computers** and **Other computers**. Enabled Groups ends with a **+ New group…** action, including when no groups exist. **Computers** contains the local computer, explicitly added computers, and computers where you successfully attached to a session. They stay here even when unavailable. A successful background check alone never promotes a discovered computer.
 
-Computers already reported offline start in **Other computers**, before probing finishes. A successful probe moves them into **Computers** even if Tailscale still reports them offline.
+Under each computer, live sessions already in Pins or enabled Groups sit behind **▸ Grouped / pinned (N)**, collapsed when the picker opens. Enter or click expands that computer's copies; a session that is both grouped and pinned counts once. Ordinary sessions and **+ New session…** stay visible. Search shows matching sessions directly without changing the disclosure. Disabling Groups returns grouped-only sessions to the ordinary list; pinned sessions remain behind it. Expansion lasts for the current picker. If you pin or group the selected computer row, its disclosure opens to keep that session selected.
 
-Under each computer, live sessions already in **Pinned sessions** or enabled Groups sit behind **▸ Grouped / pinned (N)**, collapsed when the picker opens. Enter or click expands that computer's copies; a session that is both grouped and pinned counts once. Ordinary sessions and **+ New session…** stay visible. Search shows matching sessions directly without changing the disclosure. Disabling Groups returns grouped-only sessions to the ordinary list; pinned sessions remain behind it. Expansion lasts for the current picker. If you pin or group the selected computer row, its disclosure opens to keep that session selected.
+**Other computers** is collapsed by default. It contains unfamiliar discovered computers, including Tailscale peers; network membership does not mean you want to use them. Discovery lists their names without checking SSH. Enter expands the section and checks computers that are not ready. Filtering reveals matching computers without checking them; Enter on one checks it. Live sessions may also appear in Groups or Pins. Filtering searches computers, sessions, and enabled groups, including the inline queue. A selected session is remembered across a failed probe and restored if it returns.
+
+Press `h` on a computer or session to hide its computer throughout the picker and stop its checks. This does not end sessions or delete pins, groups, or saved work. Local computers and computers with an active terminal or companion shell cannot be hidden. Use **Manage hidden computers** or `H` to restore one; restoration checks only that computer and still respects configuration exclusions.
+
+Press `r` to rediscover and recheck visible, non-hidden computers. Opening a failed computer retries once; authentication and host-key failures offer interactive sign-in instead. Used computers with connection resets or timeouts retry after 5 seconds, then 30 seconds, then every 2 minutes while the picker is open. Authentication, host-key, missing-tool, and other failures wait for explicit action. Unfamiliar computers never retry automatically.
 
 The machine running Delux appears under its operating-system hostname, with a trailing `.local` suffix omitted. Its CLI/configuration identifier remains `local`, so existing pins and mappings keep working. The plain-text `delux list` heading includes both, for example `laptop — local`; use `local` with `delux attach`.
 

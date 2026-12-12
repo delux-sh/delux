@@ -566,12 +566,15 @@ impl Picker {
                     ),
                     Line::styled("Saved names, not confirmed live sessions.", theme::muted()),
                     Line::styled(
-                        if entry.status() == Status::Scanning || self.scanning {
+                        if entry.status() == Status::Scanning || self.pending.contains(&worker.key)
+                        {
                             "Probing this computer; wait for results."
-                        } else if worker.destination.is_some() {
+                        } else if worker.destination.is_some()
+                            && matches!(entry.status(), Status::AuthRequired | Status::HostTrust)
+                        {
                             "Enter/Tab: sign in and check. Sessions may have ended."
                         } else {
-                            "Enter/Tab: rescan. Sessions may have ended."
+                            "Enter/Tab: retry this computer. Sessions may have ended."
                         },
                         theme::muted(),
                     ),

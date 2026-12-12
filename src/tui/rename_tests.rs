@@ -99,6 +99,7 @@ fn rename_is_offered_only_on_live_session_rows() {
     let local = worker("box", "box");
     let offline = remote("far", "far", "alice@far");
     let mut state = pinned_grouped_state(true);
+    state.computers = computers::used_state(std::slice::from_ref(&offline)).computers;
     state.pins.push(Pin {
         worker: "far".into(),
         session: "remembered".into(),
@@ -430,7 +431,7 @@ fn rename_keeps_other_sessions_eligible_for_reconnect_after_the_host_goes_offlin
     let computer = remote("box", "box", "alice@box");
     let original = session("$0", "work");
     let other = session("$1", "other");
-    let mut state = State::default();
+    let mut state = computers::used_state(std::slice::from_ref(&computer));
     state.groups.apply(GroupChange::SetEnabled(true)).unwrap();
     let sessions = ["work", "other"].map(|name| SessionKey {
         worker: computer.key.clone(),

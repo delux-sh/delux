@@ -29,6 +29,7 @@ pub enum Status {
     Ready,
     #[serde(rename = "probing")]
     Scanning,
+    NotChecked,
     MissingTmux,
     MissingTools,
     ProbeFailed,
@@ -42,6 +43,7 @@ impl std::fmt::Display for Status {
         formatter.write_str(match self {
             Self::Ready => "ready",
             Self::Scanning => "probing",
+            Self::NotChecked => "not-checked",
             Self::MissingTmux => "missing-tmux",
             Self::MissingTools => "missing-tools",
             Self::ProbeFailed => "probe-failed",
@@ -310,6 +312,7 @@ pub fn failure(code: i32, stderr: &str) -> (Status, String) {
     } else if [
         "connection timed out",
         "connection refused",
+        "connection reset",
         "no route to host",
         "could not resolve hostname",
         "network is unreachable",
@@ -1483,6 +1486,10 @@ Host *
             ("Authentication failed", Status::AuthRequired),
             ("Connection timed out", Status::Unreachable),
             ("Connection refused", Status::Unreachable),
+            (
+                "kex_exchange_identification: read: Connection reset by peer",
+                Status::Unreachable,
+            ),
             ("No route to host", Status::Unreachable),
             ("Could not resolve hostname", Status::Unreachable),
             ("Network is unreachable", Status::Unreachable),

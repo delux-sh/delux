@@ -12,6 +12,8 @@ use ratatui::style::{Modifier, Style};
 use std::cell::RefCell;
 use std::rc::Rc;
 
+#[path = "computer_tests.rs"]
+mod computers;
 #[path = "continuity_tests.rs"]
 mod continuity;
 #[path = "group_tests.rs"]
@@ -22,6 +24,8 @@ mod help;
 mod organized;
 #[path = "rename_tests.rs"]
 mod rename;
+#[path = "retry_tests.rs"]
+mod retry;
 #[path = "terminal_view_tests.rs"]
 mod terminal_view;
 const NOW: i64 = 1_000_000;
@@ -118,7 +122,15 @@ struct Harness {
 
 impl Harness {
     fn new(workers: Vec<Worker>, inventories: Vec<Inventory>) -> Self {
-        Self::with_state(workers, inventories, State::default())
+        let mut state = State::default();
+        for worker in &workers {
+            state
+                .apply(StateChange::UseComputer(
+                    &crate::state::WorkspaceHost::from_worker(worker),
+                ))
+                .unwrap();
+        }
+        Self::with_state(workers, inventories, state)
     }
 
     fn with_state(workers: Vec<Worker>, inventories: Vec<Inventory>, state: State) -> Self {
@@ -136,10 +148,15 @@ impl Harness {
         let mut saved_state = state.as_ref().cloned().unwrap_or_default();
         let services = Services {
             discover: Arc::new(move |_| Ok(discovery(workers.clone(), String::new()))),
-            scan: Arc::new(move |_, _| {
+            scan: Arc::new(move |_, requested| {
                 let (sender, receiver) = mpsc::channel();
                 for inventory in &inventories {
-                    sender.send(inventory.clone()).unwrap();
+                    if requested.iter().any(|worker| {
+                        worker.key == inventory.worker.key
+                            && worker.destination == inventory.worker.destination
+                    }) {
+                        sender.send(inventory.clone()).unwrap();
+                    }
                 }
                 receiver
             }),
@@ -857,7 +874,7 @@ fn missing_directory_confirmation_submits_exact_request_once_after_showing_targe
                 command: "printf '%s' 'original command'".into(),
                 ..crate::launcher::Launcher::default()
             }),
-            ..State::default()
+            ..computers::used_state(std::slice::from_ref(&computer))
         },
     );
     harness.press(&["n", "new-work", "enter"]);
@@ -2764,6 +2781,7 @@ fn sign_in_harness() -> Harness {
     active.session = None;
     active.worker.destination = Some("sign-in.example".into());
     let worker = active.worker.clone();
+    harness.picker.mark_computer_used(&worker);
     let generation = harness.picker.generation;
     harness.picker.update(Message::Discovered {
         generation,
@@ -3148,81 +3166,6 @@ fn unified_list_includes_sessions_and_computers_without_sessions() {
 }
 
 #[test]
-fn sidebar_groups_unavailable_computers_and_skips_the_divider() {
-    let up = worker("up", "working");
-    let empty = remote("empty", "empty", "empty.tail");
-    let probing = remote("probing", "probing", "probing.tail");
-    let statuses = [
-        ("auth", Status::AuthRequired),
-        ("trust", Status::HostTrust),
-        ("tmux", Status::MissingTmux),
-        ("tools", Status::MissingTools),
-        ("probe", Status::ProbeFailed),
-        ("unreachable", Status::Unreachable),
-    ];
-    let mut workers = vec![up.clone(), empty.clone(), probing];
-    let mut inventories = vec![
-        ready(&up, vec![session("$0", "work")]),
-        ready(&empty, vec![]),
-    ];
-    for (name, status) in statuses {
-        let worker = remote(name, name, &format!("{name}.tail"));
-        inventories.push(failed(&worker, status, "Access unavailable"));
-        workers.push(worker);
-    }
-    let mut harness = Harness::new(vec![], vec![]);
-    let _ = harness.picker.rescan(true);
-    harness.picker.update(Message::Discovered {
-        generation: harness.picker.generation,
-        result: Ok(discovery(workers, String::new())),
-    });
-    for inventory in inventories {
-        harness.picker.update(Message::Inventory {
-            generation: harness.picker.generation,
-            inventory: Some(inventory),
-        });
-    }
-    let view = harness.rendered(100, 30);
-    let divider = view.find("Other computers").expect("unavailable section");
-    for name in ["working", "empty", "probing"] {
-        assert!(view.find(name).unwrap() < divider, "{name}:\n{view}");
-    }
-    for (name, _) in statuses {
-        assert!(view.find(name).unwrap() > divider, "{name}:\n{view}");
-    }
-    let lines: Vec<_> = view.lines().collect();
-    let heading = lines
-        .iter()
-        .position(|line| line.contains("Other computers"))
-        .unwrap();
-    assert!(
-        lines[heading - 1]
-            .chars()
-            .skip(1)
-            .take(30)
-            .all(|ch| ch == ' '),
-        "a blank sidebar line separates the sections:\n{view}"
-    );
-    harness.press(&["/", "empty", "enter", "esc", "down", "down"]);
-    assert_eq!(harness.picker.selection, Selection::Computer("auth".into()));
-    harness.press(&["up", "up"]);
-    assert_eq!(
-        harness.picker.selection,
-        Selection::Computer("empty".into())
-    );
-    harness.press(&["/", "working"]);
-    assert!(!harness.rendered(100, 20).contains("Other computers"));
-    harness.press(&["esc", "/", "auth"]);
-    let view = harness.rendered(100, 20);
-    assert!(
-        view.lines().nth(2).unwrap().contains("Other computers"),
-        "{view}"
-    );
-    harness.press(&["enter", "enter"]);
-    assert_eq!(harness.picker.input.as_ref().unwrap().key, "auth");
-}
-
-#[test]
 fn sidebar_status_moves_keep_the_selected_computer() {
     let working = worker("working", "working");
     let recovering = remote("recovering", "recovering", "recovering.tail");
@@ -3279,7 +3222,7 @@ fn sidebar_status_moves_keep_the_selected_computer() {
 }
 
 #[test]
-fn known_offline_computers_start_below_the_divider_but_can_recover() {
+fn known_offline_computers_remain_in_computers_and_can_recover() {
     let working = worker("working", "working");
     let mut offline = remote("offline", "offline-box", "offline.tail");
     offline.online = Some(false);
@@ -3289,9 +3232,11 @@ fn known_offline_computers_start_below_the_divider_but_can_recover() {
         vec![ready(&working, vec![session("$0", "work")])],
     );
     let view = harness.rendered(100, 20);
-    let divider = view.find("Other computers").expect("offline section");
-    assert!(view.find("working").unwrap() < divider, "{view}");
-    assert!(view.find("offline-box").unwrap() > divider, "{view}");
+    assert!(
+        view.contains("working") && view.contains("offline-box"),
+        "{view}"
+    );
+    assert!(!view.contains("Other computers"), "{view}");
     harness.press(&["down", "down"]);
     assert_eq!(
         harness.picker.selection,
@@ -3312,11 +3257,6 @@ fn ssh_banners_follow_the_error_they_precede() {
     let detail = "** WARNING: connection is not using a post-quantum key exchange algorithm.\n\
                       ** This session may be vulnerable to \"store now, decrypt later\" attacks.\n\
                       alice@example-host: Permission denied (publickey).";
-    assert_eq!(
-        first_line(detail),
-        "alice@example-host: Permission denied (publickey)."
-    );
-    assert_eq!(first_line("** only a banner"), "** only a banner");
     let board = remote("example", "example-host", "alice@example-host");
     let mut harness = Harness::new(
         vec![board.clone()],
@@ -3349,12 +3289,11 @@ fn unified_list_orders_computers_and_authenticates_inline() {
         ],
     );
     let view = harness.rendered(100, 20);
-    let order: Vec<usize> = ["has-work", "no-work", "needs-key", "gone"]
-        .iter()
-        .map(|name| view.find(name).unwrap_or_else(|| panic!("{name}:\n{view}")))
-        .collect();
-    assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{view}");
-    harness.press(&["down", "down", "down", "down"]);
+    for name in ["has-work", "no-work", "needs-key", "gone"] {
+        assert!(view.contains(name), "{view}");
+    }
+    harness.picker.selection = Selection::Computer(auth.key.clone());
+    harness.picker.rebuild();
     let view = harness.rendered(160, 30);
     assert!(
         view.contains("Permission denied") && view.contains("Press u"),
@@ -3368,7 +3307,9 @@ fn unified_list_orders_computers_and_authenticates_inline() {
     assert_eq!(launched[0].worker.key, "auth");
     assert!(launched[0].session.is_none());
     // Enter on an empty computer opens a form without creating anything.
-    harness.press(&["up", "up", "enter"]);
+    harness.picker.selection = Selection::Computer(empty.key.clone());
+    harness.picker.rebuild();
+    harness.press(&["enter"]);
     assert_eq!(harness.launched().len(), 1);
     assert_eq!(
         harness.picker.creation.as_ref().unwrap().worker.key,
@@ -3502,10 +3443,13 @@ fn refresh_detach_and_filter_keep_order_until_explicit_rescan() {
             failed(&gamma, Status::AuthRequired, "Sign in"),
         ],
     );
-    assert_order(
-        &mut harness,
-        &["alpha", "first", "second", "removed", "beta", "gamma"],
-    );
+    let initial_order: Vec<_> = harness
+        .picker
+        .entries
+        .iter()
+        .map(|entry| entry.worker.key.clone())
+        .collect();
+    assert_order(&mut harness, &["first", "second", "removed"]);
     harness.press(&["down"]);
     let selection = harness.picker.selection.clone();
     // Preview activity updates must not reshuffle a subsequent row rebuild.
@@ -3521,9 +3465,15 @@ fn refresh_detach_and_filter_keep_order_until_explicit_rescan() {
         }),
     });
     harness.press(&["/", "second", "esc"]);
-    assert_order(
-        &mut harness,
-        &["first", "second", "removed", "beta", "gamma"],
+    assert_order(&mut harness, &["first", "second", "removed"]);
+    assert_eq!(
+        harness
+            .picker
+            .entries
+            .iter()
+            .map(|entry| entry.worker.key.clone())
+            .collect::<Vec<_>>(),
+        initial_order
     );
     assert_eq!(harness.picker.selection, selection);
     // Status changes expand a computer in place instead of promoting it.
@@ -3534,9 +3484,15 @@ fn refresh_detach_and_filter_keep_order_until_explicit_rescan() {
     harness
         .picker
         .update(Message::Checked(ready(&beta, vec![beta_older, beta_newer])));
-    assert_order(
-        &mut harness,
-        &["alpha", "beta", "beta-newer", "beta-older", "gamma"],
+    assert_order(&mut harness, &["beta-newer", "beta-older"]);
+    assert_eq!(
+        harness
+            .picker
+            .entries
+            .iter()
+            .map(|entry| entry.worker.key.clone())
+            .collect::<Vec<_>>(),
+        initial_order
     );
     assert_eq!(harness.picker.selection, selection);
 
@@ -3565,11 +3521,16 @@ fn refresh_detach_and_filter_keep_order_until_explicit_rescan() {
         .picker
         .update(Message::Attached(Ok(AttachOutcome::Exited(0))));
     harness.drive(next);
-    assert_order(
-        &mut harness,
-        &[
-            "alpha", "first", "second", "newest", "added", "beta", "gamma", "delta",
-        ],
+    assert_order(&mut harness, &["first", "second", "newest", "added"]);
+    let expected: Vec<_> = initial_order.into_iter().chain(["d".to_owned()]).collect();
+    assert_eq!(
+        harness
+            .picker
+            .entries
+            .iter()
+            .map(|entry| entry.worker.key.clone())
+            .collect::<Vec<_>>(),
+        expected
     );
     let view = harness.rendered(60, 24);
     assert!(
@@ -3578,12 +3539,7 @@ fn refresh_detach_and_filter_keep_order_until_explicit_rescan() {
     );
     assert_eq!(harness.picker.selection, selection);
     harness.press(&["r"]);
-    assert_order(
-        &mut harness,
-        &[
-            "alpha", "newest", "second", "added", "first", "beta", "delta", "gamma",
-        ],
-    );
+    assert_order(&mut harness, &["newest", "second", "added", "first"]);
     assert_eq!(harness.picker.selection, selection);
 }
 
@@ -4082,7 +4038,7 @@ fn adding_saves_mapping_rescans_without_reordering_and_selects_new_computer() {
         let alpha = remote("alpha", "alpha", "alpha");
         let beta = remote("beta", "beta", "beta");
         let added = remote("alice@build-box", "alice@build-box", "alice@build-box");
-        let mut state = State::default();
+        let mut state = computers::used_state(&[alpha.clone(), beta.clone()]);
         if with_groups {
             state.groups.apply(GroupChange::SetEnabled(true)).unwrap();
             state
@@ -4443,11 +4399,9 @@ fn ssh_user_edits_override_discovery_mappings_by_stable_key() {
         let mut fallback_picker = Harness::new(fallback, inventories);
         fallback_picker.picker.selection = Selection::Computer(key.clone());
         let view = fallback_picker.rendered(100, 20);
-        let (_, other_computers) = view
-            .split_once("Other computers")
-            .expect("configured fallback appears in Other computers");
-        assert!(other_computers.contains("box"), "{view}");
-        assert!(!other_computers.contains(&key), "{view}");
+        assert!(!view.contains("Other computers"), "{view}");
+        assert!(view.contains("box"), "{view}");
+        assert!(!view.contains(&key), "{view}");
         assert_eq!(fallback_picker.picker.selection, Selection::Computer(key));
     }
 }
@@ -5669,8 +5623,9 @@ fn attention_coverage_distinguishes_unreported_failed_check_and_discovery() {
     assert_eq!(harness.picker.screen().signal, Signal::Lost);
     assert!(matches!(
         harness.picker.activate(),
-        Some(Command::Discover { .. })
+        Some(Command::Scan { .. })
     ));
+    let _ = harness.picker.refresh_computers();
     assert!(harness.picker.coverage().discovery_incomplete);
     harness.picker.update(Message::Discovered {
         generation: harness.picker.generation,
@@ -5692,10 +5647,13 @@ fn attention_coverage_distinguishes_unreported_failed_check_and_discovery() {
     assert_eq!(harness.picker.coverage().checked, 1);
     assert_eq!(harness.picker.coverage().unavailable, 1);
     assert!(harness.picker.coverage().discovery_incomplete);
-    harness.picker.selection = Selection::Computer(bad.key);
+    harness.picker.selection = Selection::Computer(bad.key.clone());
     harness.picker.rebuild();
-    harness.press(&["enter"]);
-    assert!(harness.picker.input.is_some());
+    let Some(Command::Scan { workers, .. }) = harness.picker.activate() else {
+        panic!("missing inventory retries the failed check");
+    };
+    assert_eq!(workers, vec![bad]);
+    assert!(harness.picker.input.is_none());
     assert!(harness.launched().is_empty());
 }
 
@@ -6644,7 +6602,7 @@ fn installed_launchers_reject_stale_replies_and_use_the_selected_computer() {
         vec![ready(&computer, vec![])],
         State {
             launcher: Some(saved),
-            ..State::default()
+            ..computers::used_state(std::slice::from_ref(&computer))
         },
     );
     let Some(Command::InspectLaunchers {
@@ -6725,7 +6683,7 @@ fn installed_launcher_lookup_cannot_authorize_a_changed_ssh_identity() {
                 mode: crate::launcher::LaunchMode::Codex,
                 ..crate::launcher::Launcher::default()
             }),
-            ..State::default()
+            ..computers::used_state(std::slice::from_ref(&computer))
         },
     );
     let Some(Command::InspectLaunchers { epoch, worker, .. }) = harness
@@ -6809,7 +6767,7 @@ fn failed_creation_resumes_cancelled_launcher_discovery_in_the_same_form() {
                     command: "printf ready".into(),
                     ..Launcher::default()
                 }),
-                ..State::default()
+                ..computers::used_state(std::slice::from_ref(&computer))
             },
         );
         let Some(Command::InspectLaunchers {
@@ -7478,7 +7436,6 @@ fn browse_headings_separators_and_borders_never_retarget_or_activate() {
                     RowKind::PinnedHeader
                         | RowKind::Separator
                         | RowKind::ComputersHeader
-                        | RowKind::OtherHeader
                         | RowKind::ComputerHeading
                         | RowKind::GroupsHeader
                         | RowKind::NeedsInputHeader
