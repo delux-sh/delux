@@ -7822,7 +7822,7 @@ fn deliver_workspace_scan(harness: &mut Harness, live: bool) {
         panic!("expected workspace scan");
     };
     assert!(matches!(action, crate::workspaces::Action::Scan));
-    let record = saved_workspace_fixture().record;
+    let record = harness.picker.state.workspaces[0].record.clone();
     let result = crate::workspaces::Reply {
         snapshot: crate::workspaces::Snapshot {
             live: if live {
@@ -7835,6 +7835,7 @@ fn deliver_workspace_scan(harness: &mut Harness, live: bool) {
             pending_restarts: vec![],
         },
         restored: None,
+        recorder_path: None,
         detail: String::new(),
     };
     assert!(
@@ -7906,15 +7907,20 @@ fn workspace_missing_requires_confirmation_and_unknown_never_restarts() {
     ));
     assert!(harness.picker.workspace_ui.panel.is_none());
     harness.press(&["enter", "enter"]);
-    assert!(harness.rendered(110, 25).contains("Cancel is default"));
+    assert!(
+        harness
+            .rendered(110, 25)
+            .contains("Enter choose conversation")
+    );
     let Some(Command::Workspace { action, .. }) = harness
         .picker
         .key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
     else {
-        panic!("explicit confirmation should restart");
+        panic!("explicit confirmation should open the chooser");
     };
     assert!(
-        matches!(action, crate::workspaces::Action::Restart(record) if record.id == "a".repeat(64))
+        matches!(action, crate::workspaces::Action::ChooseOmp { record, pane_id, profile }
+            if record.id == "a".repeat(64) && pane_id == "%0" && profile.is_empty())
     );
 }
 
@@ -7988,6 +7994,7 @@ fn workspace_disable_keeps_records_and_retries_remote_shutdown_after_restart() {
                 pending_restarts: vec![],
             },
             restored: None,
+            recorder_path: None,
             detail: String::new(),
         }),
     });

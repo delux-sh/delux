@@ -446,6 +446,7 @@ enum Command {
     Create {
         worker: Worker,
         request: NewSession,
+        record_omp: bool,
         cancel: Cancel,
     },
     End {

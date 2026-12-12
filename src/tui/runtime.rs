@@ -403,12 +403,38 @@ fn execute_command(
         }
         Command::Create {
             worker,
-            request,
+            mut request,
+            record_omp,
             cancel,
         } => {
             let sender = sender.clone();
             std::thread::spawn(move || {
-                let result = crate::app::create_session(&cancel, &worker, &request);
+                let result = (|| {
+                    if record_omp {
+                        let preparation = crate::workspaces::execute(
+                            &cancel,
+                            &worker,
+                            &crate::workspaces::Action::PrepareOmp,
+                        )
+                        .and_then(|reply| {
+                            reply.recorder_path.ok_or_else(|| {
+                                "Recorder preparation returned no extension path.".into()
+                            })
+                        })
+                        .map_err(|detail| crate::app::CreateError::Failed {
+                            status: crate::app::failure(1, &detail).0,
+                            detail: format!(
+                                "Conversation recording could not be prepared: {detail} No session was created."
+                            ),
+                            uncertain: false,
+                        })?;
+                        request.command.push_str(" --extension ");
+                        request
+                            .command
+                            .push_str(&crate::tmux::shell_quote(&preparation));
+                    }
+                    crate::app::create_session(&cancel, &worker, &request)
+                })();
                 // Even cancelled requests must settle: their remote mutation
                 // may have completed before SSH was interrupted.
                 let _ = sender.send(Message::Created { worker, result });

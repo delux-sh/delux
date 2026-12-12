@@ -74,15 +74,25 @@ pub(crate) enum Action {
     Inspect,
     Disable,
     Restart(Record),
+    ChooseOmp {
+        record: Record,
+        pane_id: String,
+        profile: String,
+    },
     Stop(Record),
     Forget(String),
-    InstallOmp { profile: String },
+    PrepareOmp,
+    InstallOmp {
+        profile: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Reply {
     pub snapshot: Snapshot,
     pub restored: Option<Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorder_path: Option<String>,
     pub detail: String,
 }
 
@@ -202,9 +212,48 @@ pub(crate) fn execute(cancel: &Cancel, worker: &Worker, action: &Action) -> Resu
         Action::Scan => serde_json::json!({"action": "scan"}),
         Action::Inspect => serde_json::json!({"action": "inspect"}),
         Action::Disable => serde_json::json!({"action": "disable"}),
-        Action::Restart(record) | Action::Stop(record) => {
+        Action::PrepareOmp => serde_json::json!({
+            "action": "prepare_omp",
+            "extension": include_str!("../adapters/pi/delux-workspaces.ts"),
+        }),
+        Action::Restart(record) => {
             record.validate()?;
-            serde_json::json!({"action": if matches!(action, Action::Restart(_)) { "restart" } else { "stop" }, "record": record})
+            serde_json::json!({
+                "action": "restart", "record": record,
+                "extension": include_str!("../adapters/pi/delux-workspaces.ts"),
+            })
+        }
+        Action::ChooseOmp {
+            record,
+            pane_id,
+            profile,
+        } => {
+            record.validate()?;
+            if !record
+                .windows
+                .iter()
+                .flat_map(|window| &window.panes)
+                .any(|pane| pane.id == *pane_id && pane.omp.is_none())
+            {
+                return Err(
+                    "Choose an unrecorded pane; exact conversations cannot be replaced.".into(),
+                );
+            }
+            let launcher = crate::launcher::Launcher {
+                mode: crate::launcher::LaunchMode::ResumeOmp,
+                profile: profile.clone(),
+                command: String::new(),
+            };
+            launcher.validate()?;
+            serde_json::json!({
+                "action": "choose_omp", "record": record, "pane_id": pane_id,
+                "profile": profile.trim(),
+                "extension": include_str!("../adapters/pi/delux-workspaces.ts"),
+            })
+        }
+        Action::Stop(record) => {
+            record.validate()?;
+            serde_json::json!({"action": "stop", "record": record})
         }
         Action::Forget(id) => {
             if !workspace_id(id) {
@@ -281,9 +330,19 @@ pub(crate) fn execute(cancel: &Cancel, worker: &Worker, action: &Action) -> Resu
             return Err(malformed());
         }
     }
+    if matches!(action, Action::PrepareOmp) != reply.recorder_path.is_some()
+        || reply
+            .recorder_path
+            .as_deref()
+            .is_some_and(|value| !path(value))
+    {
+        return Err(malformed());
+    }
     if let Some(identity) = &reply.restored {
         identity.validate()?;
-        if !matches!(action, Action::Restart(_)) || !reply.snapshot.live.contains(identity) {
+        if !matches!(action, Action::Restart(_) | Action::ChooseOmp { .. })
+            || !reply.snapshot.live.contains(identity)
+        {
             return Err(malformed());
         }
     }

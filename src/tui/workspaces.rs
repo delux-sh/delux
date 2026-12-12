@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::text::Line;
-use ratatui::widgets::{Block, Paragraph, Wrap};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 
 use super::{Command, Picker};
 use crate::app::{Inventory, Status};
@@ -31,6 +31,11 @@ pub(super) enum Panel {
     Workspaces,
     Profile {
         worker: Worker,
+        text: String,
+    },
+    ChooseProfile {
+        saved: SavedWorkspace,
+        pane_id: String,
         text: String,
     },
     Confirm {
@@ -179,13 +184,15 @@ impl Picker {
         {
             return None;
         }
-        if let Action::Restart(record) | Action::Stop(record) = &action {
+        if let Action::Restart(record) | Action::ChooseOmp { record, .. } | Action::Stop(record) =
+            &action
+        {
             let saved = self
                 .state
                 .workspaces
                 .iter()
                 .find(|saved| saved.host.matches(&worker) && saved.record == *record);
-            let required = if matches!(action, Action::Restart(_)) {
+            let required = if matches!(action, Action::Restart(_) | Action::ChooseOmp { .. }) {
                 Decision::Review
             } else {
                 Decision::Running
@@ -230,7 +237,12 @@ impl Picker {
             || self.ending_pending.is_some()
             || matches!(
                 self.workspace_ui.panel,
-                Some(Panel::Confirm { .. } | Panel::ForgetLocal { .. } | Panel::Profile { .. })
+                Some(
+                    Panel::Confirm { .. }
+                        | Panel::ForgetLocal { .. }
+                        | Panel::Profile { .. }
+                        | Panel::ChooseProfile { .. }
+                )
             )
         {
             return None;
@@ -360,7 +372,7 @@ impl Picker {
                     }
                     return Some(self.rescan(false));
                 }
-                if matches!(action, Action::Restart(_))
+                if matches!(action, Action::Restart(_) | Action::ChooseOmp { .. })
                     && matches!(self.workspace_ui.panel, Some(Panel::Workspaces))
                     && let Some(identity) = reply.restored
                 {
@@ -494,7 +506,9 @@ impl Picker {
                     cursor: 2,
                     computer: Some(key(&worker)),
                 }),
-                Panel::Confirm { .. } | Panel::ForgetLocal { .. } => Some(Panel::Workspaces),
+                Panel::Confirm { .. } | Panel::ForgetLocal { .. } | Panel::ChooseProfile { .. } => {
+                    Some(Panel::Workspaces)
+                }
                 _ => None,
             };
             if matches!(self.workspace_ui.panel, Some(Panel::Workspaces)) {
@@ -621,6 +635,66 @@ impl Picker {
                 }
                 self.workspace_ui.panel = Some(Panel::Profile { worker, text });
             }
+            Panel::ChooseProfile {
+                saved,
+                pane_id,
+                mut text,
+            } => {
+                match event.code {
+                    KeyCode::Backspace => {
+                        text.pop();
+                    }
+                    KeyCode::Char(ch) if !ch.is_control() && text.len() < 64 => text.push(ch),
+                    KeyCode::Enter => {
+                        let launcher = crate::launcher::Launcher {
+                            mode: crate::launcher::LaunchMode::ResumeOmp,
+                            profile: text.clone(),
+                            command: String::new(),
+                        };
+                        if let Err(error) = launcher.validate() {
+                            self.workspace_ui.message = error;
+                            return None;
+                        }
+                        let profile = text.trim().to_owned();
+                        let pane = saved
+                            .record
+                            .windows
+                            .iter()
+                            .flat_map(|window| &window.panes)
+                            .find(|pane| pane.id == pane_id && pane.omp.is_none())?;
+                        let description = format!(
+                            "Choose conversation for {} on {}?\nNo exact OMP identity was recorded. Delux cannot infer the old conversation.\nLaunch omp --resume in saved pane {} at {} with profile {}. You choose the conversation in OMP; nothing is selected automatically.\nPrepare Delux's private recorder and load it for this launch so the chosen conversation can be captured; global profile extensions are unchanged. Recreate the saved layout; other panes open shells only. No process memory or arbitrary commands are restored. No automatic retry.",
+                            display(&saved.record.name, 100),
+                            display(&saved.host.name, 100),
+                            pane.id,
+                            display(&pane.directory, 4096),
+                            if profile.is_empty() {
+                                "default"
+                            } else {
+                                &profile
+                            },
+                        );
+                        self.workspace_ui.scroll = 0;
+                        self.workspace_ui.message.clear();
+                        self.workspace_ui.panel = Some(Panel::Confirm {
+                            worker: saved.host.worker(),
+                            action: Action::ChooseOmp {
+                                record: saved.record,
+                                pane_id,
+                                profile,
+                            },
+                            description,
+                        });
+                        return None;
+                    }
+                    _ => {}
+                }
+                self.workspace_ui.panel = Some(Panel::ChooseProfile {
+                    saved,
+                    pane_id,
+                    text,
+                });
+            }
             Panel::Confirm { worker, action, .. } => {
                 self.workspace_ui.scroll = match event.code {
                     KeyCode::Up => self.workspace_ui.scroll.saturating_sub(1),
@@ -629,8 +703,10 @@ impl Picker {
                     KeyCode::PageDown => self.workspace_ui.scroll.saturating_add(10),
                     _ => self.workspace_ui.scroll,
                 };
-                // Enter never approves a destructive/remote action accidentally.
-                if event.code == KeyCode::Char('y') && self.workspace_ui.pending.is_none() {
+                let recovery = matches!(action, Action::Restart(_) | Action::ChooseOmp { .. });
+                if (event.code == KeyCode::Char('y') || (recovery && event.code == KeyCode::Enter))
+                    && self.workspace_ui.pending.is_none()
+                {
                     let computer =
                         matches!(&action, Action::InstallOmp { .. }).then(|| key(&worker));
                     let command = self.workspace_command(worker, action.clone());
@@ -666,7 +742,11 @@ impl Picker {
             }
             Panel::Workspaces => {
                 match event.code {
-                    KeyCode::Enter | KeyCode::Tab | KeyCode::Char('f') | KeyCode::Char('x') => {
+                    KeyCode::Enter
+                    | KeyCode::Tab
+                    | KeyCode::Char('l')
+                    | KeyCode::Char('f')
+                    | KeyCode::Char('x') => {
                         if self.workspace_ui.progress().is_some() {
                             return None;
                         }
@@ -725,10 +805,29 @@ impl Picker {
                                 let panes = saved.record.windows.iter().flat_map(|w| &w.panes);
                                 let total = panes.clone().count();
                                 let omp = panes.filter(|p| p.omp.is_some()).count();
-                                let mut description = format!("Restart {} on {}?\nRecreate {} windows and {total} panes; resume {omp} recorded OMP conversations. Other panes open shells in their saved directories; arbitrary commands and unsaved process memory are NOT restored. Existing name/conversation conflicts or missing history will stop recovery. No automatic retry.", display(&saved.record.name, 100), display(&worker.name, 100), saved.record.windows.len());
-                                if omp == 0 {
-                                    description.push_str("\nLayout only: shells only. No agent conversations will resume.");
+                                if omp == 0 && event.code != KeyCode::Char('l') {
+                                    let pane = saved.record.windows.iter().find(|window| window.active)?
+                                        .panes.iter().find(|pane| pane.active && pane.omp.is_none())?;
+                                    let text = self.continuity.catalog.work.iter()
+                                        .find(|work| work.host.matches(&worker)
+                                            && self.saved_work(work).is_some_and(|current| current == &saved))
+                                        .and_then(|work| work.origin.as_ref())
+                                        .filter(|origin| matches!(origin.mode.as_str(), "OMP" | "Resume OMP" | "Resume OMP…"))
+                                        .map_or_else(String::new, |origin| origin.profile.clone());
+                                    self.workspace_ui.message.clear();
+                                    self.workspace_ui.panel = Some(Panel::ChooseProfile {
+                                        pane_id: pane.id.clone(), saved, text,
+                                    });
+                                    return None;
                                 }
+                                if omp != 0 && event.code == KeyCode::Char('l') {
+                                    return None;
+                                }
+                                let mut description = if omp == 0 {
+                                    format!("Restore shell layout for {} on {}?\nRecreate {} windows and {total} panes in saved directories. Shells only: no agent conversations will resume. No process memory or arbitrary commands are restored. No automatic retry.", display(&saved.record.name, 100), display(&worker.name, 100), saved.record.windows.len())
+                                } else {
+                                    format!("Resume conversation(s) for {} on {}?\nRecreate {} windows and {total} panes; resume {omp} recorded OMP conversations by exact identity and captured profile. Prepare and load Delux's private recorder for these launches; global profile extensions are unchanged. Other panes open shells in their saved directories; arbitrary commands and unsaved process memory are NOT restored. Existing name/conversation conflicts or missing history will stop recovery. No automatic retry.", display(&saved.record.name, 100), display(&worker.name, 100), saved.record.windows.len())
+                                };
                                 for pane in saved.record.windows.iter().flat_map(|window| &window.panes) {
                                     if let Some(omp) = &pane.omp {
                                         description.push_str(&format!("\nPane {}: conversation {}\nFile: {}\nProfile: {}\nCwd: {}",
@@ -736,6 +835,7 @@ impl Picker {
                                     }
                                 }
                                 self.workspace_ui.scroll = 0;
+                                self.workspace_ui.message.clear();
                                 self.workspace_ui.panel = Some(Panel::Confirm { worker, action: Action::Restart(saved.record), description });
                             }
                             _ => self.workspace_ui.message = "Cannot prove this session stopped. Reconnect the computer and press r; no restart was sent.".into(),
@@ -750,7 +850,10 @@ impl Picker {
     }
 
     pub(super) fn workspace_paste(&mut self, text: &str) {
-        if let Some(Panel::Profile { text: profile, .. }) = &mut self.workspace_ui.panel {
+        if let Some(
+            Panel::Profile { text: profile, .. } | Panel::ChooseProfile { text: profile, .. },
+        ) = &mut self.workspace_ui.panel
+        {
             profile.extend(
                 text.chars()
                     .filter(|c| c.is_ascii_alphanumeric() || "._-".contains(*c))
@@ -774,6 +877,98 @@ impl Picker {
             return;
         }
         let panel = self.workspace_ui.panel.as_ref().expect("workspace panel");
+        if let Panel::Confirm {
+            action: action @ (Action::Restart(_) | Action::ChooseOmp { .. }),
+            description,
+            ..
+        } = panel
+        {
+            let (title, confirm) = match action {
+                Action::ChooseOmp { .. } => {
+                    (" Choose conversation ", " Enter choose conversation ")
+                }
+                Action::Restart(record)
+                    if record
+                        .windows
+                        .iter()
+                        .flat_map(|window| &window.panes)
+                        .any(|pane| pane.omp.is_some()) =>
+                {
+                    (" Resume conversations ", " Enter resume ")
+                }
+                _ => (" Restore shell layout ", " Enter restore shells "),
+            };
+            let width = area
+                .width
+                .saturating_sub(if area.width >= 24 { 4 } else { 0 })
+                .min(88);
+            let content_width = width.saturating_sub(4);
+            let paragraph = Paragraph::new(
+                description
+                    .lines()
+                    .map(|line| Line::raw(display(line, 65536)))
+                    .collect::<Vec<_>>(),
+            )
+            .wrap(Wrap { trim: false });
+            let status = Paragraph::new(self.workspace_ui.message.as_str())
+                .style(theme::warning())
+                .wrap(Wrap { trim: false });
+            let status_height = if self.workspace_ui.message.is_empty() {
+                0
+            } else {
+                status.line_count(content_width)
+            };
+            let mut actions = vec![Line::from(Span::styled(confirm, self.tint.selected()))];
+            if confirm.len() + "  Esc cancel".len() <= usize::from(content_width) {
+                actions[0].spans.push(Span::raw("  Esc cancel"));
+            } else {
+                actions.push(Line::raw("Esc cancel"));
+            }
+            actions.push(Line::styled("↑↓/PgUp/PgDn scroll", theme::muted()));
+            let footer = Paragraph::new(actions).wrap(Wrap { trim: false });
+            let footer_height = footer.line_count(content_width);
+            let status_gap = usize::from(status_height > 0);
+            let height = (paragraph.line_count(content_width)
+                + status_height
+                + footer_height
+                + 3
+                + status_gap)
+                .min(usize::from(
+                    area.height
+                        .saturating_sub(if area.height >= 12 { 4 } else { 0 }),
+                )) as u16;
+            let popup = Rect::new(
+                area.x + (area.width - width) / 2,
+                area.y + (area.height - height) / 2,
+                width,
+                height,
+            );
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .title(title)
+                .border_style(self.tint.accent())
+                .padding(ratatui::widgets::Padding::horizontal(1));
+            let inner = block.inner(popup);
+            let [content, _, message, _, actions] = Layout::vertical([
+                Constraint::Min(0),
+                Constraint::Length(1),
+                Constraint::Length(status_height as u16),
+                Constraint::Length(status_gap as u16),
+                Constraint::Length(footer_height as u16),
+            ])
+            .areas(inner);
+            let max = paragraph
+                .line_count(content.width)
+                .saturating_sub(content.height as usize)
+                .min(u16::MAX as usize) as u16;
+            self.workspace_ui.scroll = self.workspace_ui.scroll.min(max);
+            frame.render_widget(Clear, popup);
+            frame.render_widget(block, popup);
+            frame.render_widget(paragraph.scroll((self.workspace_ui.scroll, 0)), content);
+            frame.render_widget(status, message);
+            frame.render_widget(footer, actions);
+            return;
+        }
         let title = if matches!(panel, Panel::Settings { .. }) {
             " Settings · Experimental "
         } else {
@@ -845,7 +1040,7 @@ impl Picker {
                         "Default off. Remembers discovered tmux sessions and directories on each computer (Python 3 required).",
                     ),
                     Line::raw(
-                        "No automatic restart or command replay. OMP recovery requires explicit extension installation per profile.",
+                        "No automatic restart or command replay. Recorded OMP launches and explicit recovery load a private recorder without changing global profile extensions.",
                     ),
                     Line::raw(
                         "Reinstall existing OMP recorders explicitly to preserve restored lineage with older installations.",
@@ -872,9 +1067,31 @@ impl Picker {
                 frame.render_widget(Paragraph::new(format!("OMP recovery on {}\nProfile (blank = default): {text}▏\n\nEnter reviews the installation; nothing is installed yet.", display(&worker.name, 100))).wrap(Wrap { trim: false }), content);
                 "Type profile · Enter review · Esc cancel"
             }
+            Panel::ChooseProfile {
+                saved,
+                pane_id,
+                text,
+            } => {
+                let directory = saved
+                    .record
+                    .windows
+                    .iter()
+                    .flat_map(|window| &window.panes)
+                    .find(|pane| pane.id == *pane_id)
+                    .map_or("", |pane| pane.directory.as_str());
+                frame.render_widget(Paragraph::new(format!(
+                    "Choose conversation · {}\nComputer: {}\nSaved directory: {}\n\nConversation identity not recorded; Delux cannot guess it.\nOMP profile (blank = default): {text}▏\n\nUse the profile that holds your conversation history. Enter reviews launching OMP's --resume chooser and setting up recording. Nothing launches yet.",
+                    display(&saved.record.name, 100), display(&saved.host.name, 100),
+                    display(directory, 4096),
+                )).wrap(Wrap { trim: false }), content);
+                "Type profile · Enter review · Esc cancel"
+            }
             Panel::Confirm { description, .. } | Panel::ForgetLocal { description, .. } => {
-                let paragraph =
-                    Paragraph::new(display(description, 65536)).wrap(Wrap { trim: false });
+                let lines: Vec<_> = description
+                    .lines()
+                    .map(|line| Line::raw(display(line, 65536)))
+                    .collect();
+                let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
                 let max = paragraph
                     .line_count(content.width)
                     .saturating_sub(content.height as usize)

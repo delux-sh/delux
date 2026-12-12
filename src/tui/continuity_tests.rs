@@ -231,13 +231,14 @@ fn continuity_read_only_inspect_and_confirmation_recheck_pending_and_freshness()
                 pending_restarts: vec![],
             },
             restored: None,
+            recorder_path: None,
             detail: String::new(),
         }),
     });
-    harness.press(&["w", "enter"]);
+    harness.press(&["w", "enter", "enter"]);
     let view = harness.rendered(80, 24);
     assert!(
-        view.contains("Restart work") && view.contains("Cancel is default"),
+        view.contains("Choose conversation") && view.contains("Enter choose conversation"),
         "{view}"
     );
     harness.picker.clock = Some(Instant::now() + Duration::from_secs(30));
@@ -277,6 +278,7 @@ fn continuity_pending_restart_never_replays_even_when_runtime_is_absent() {
                 pending_restarts: vec![saved.record.id.clone()],
             },
             restored: None,
+            recorder_path: None,
             detail: String::new(),
         }),
     });
@@ -437,8 +439,12 @@ fn continuity_confirmation_reloads_scope_after_config_edit() {
         ..Default::default()
     });
     deliver_workspace_scan(&mut harness, false);
-    harness.press(&["w", "enter"]);
-    assert!(harness.rendered(80, 24).contains("Cancel is default"));
+    harness.press(&["w", "enter", "enter"]);
+    assert!(
+        harness
+            .rendered(80, 24)
+            .contains("Enter choose conversation")
+    );
     std::fs::write(&config, b"{\"hosts\":{},\"ignore\":[\"box\"]}").unwrap();
     assert!(
         harness
@@ -706,6 +712,7 @@ fn continuity_workspace_binding_rebuilds_cached_rows_and_preserves_exact_selecti
                             pending_restarts: vec![],
                         },
                         restored: None,
+                        recorder_path: None,
                         detail: String::new(),
                     }),
                 })
@@ -1059,7 +1066,7 @@ fn continuity_pending_inspect_reports_completion_before_explicit_exact_attach() 
     assert!(matches!(action, Action::Inspect));
     let pending = harness.rendered(80, 24);
     assert!(!pending.contains("Enter attach"), "{pending}");
-    assert!(!pending.contains("Enter review recovery"), "{pending}");
+    assert!(!pending.contains("Enter choose conversation"), "{pending}");
     assert!(!pending.contains("x stop"), "{pending}");
     assert!(!pending.contains("f forget"), "{pending}");
     assert!(pending.contains("Esc back"), "{pending}");
@@ -1090,6 +1097,7 @@ fn continuity_pending_inspect_reports_completion_before_explicit_exact_attach() 
                         pending_restarts: vec![],
                     },
                     restored: None,
+                    recorder_path: None,
                     detail: String::new(),
                 }),
             })
@@ -1180,7 +1188,12 @@ fn continuity_pending_resume_keeps_workspace_errors_visible() {
 fn continuity_pending_restart_is_not_overridden_by_more_resume_actions() {
     let mut harness = workspace_harness();
     deliver_workspace_scan(&mut harness, false);
-    harness.press(&["w", "enter"]);
+    harness.press(&["w", "l"]);
+    let review = harness.rendered(110, 30);
+    assert!(review.contains("Restore shell layout"), "{review}");
+    assert!(review.contains("Shells only"), "{review}");
+    assert!(review.contains("Enter restore shells"), "{review}");
+    assert!(!review.contains("\\n"), "{review}");
     let Some(Command::Workspace {
         epoch,
         worker,
@@ -1188,7 +1201,7 @@ fn continuity_pending_restart_is_not_overridden_by_more_resume_actions() {
         ..
     }) = harness
         .picker
-        .key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+        .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
     else {
         panic!("explicitly confirmed restart");
     };
@@ -1203,7 +1216,7 @@ fn continuity_pending_restart_is_not_overridden_by_more_resume_actions() {
     }
     let pending = harness.rendered(80, 24);
     assert!(pending.contains("request in progress"), "{pending}");
-    assert!(!pending.contains("Enter review recovery"), "{pending}");
+    assert!(!pending.contains("Enter choose conversation"), "{pending}");
     assert!(!pending.contains("x stop"), "{pending}");
     assert!(!pending.contains("f forget"), "{pending}");
     let mut record = saved_workspace_fixture().record;
@@ -1226,6 +1239,7 @@ fn continuity_pending_restart_is_not_overridden_by_more_resume_actions() {
                 pending_restarts: vec![],
             },
             restored: Some(restored.clone()),
+            recorder_path: None,
             detail: "Restored explicitly requested workspace".into(),
         }),
     }) else {
@@ -1472,16 +1486,15 @@ fn cached_history_saved_payload_enters_recovery_review_without_restarting() {
     harness.select_history("box");
     harness.press(&["enter", "down"]);
     let browse = harness.rendered(180, 40);
-    assert!(browse.contains("enter review recovery"), "{browse}");
+    assert!(browse.contains("enter choose conversation"), "{browse}");
     assert!(!browse.contains("end session"), "{browse}");
-    harness.press(&["enter"]);
+    harness.press(&["enter", "enter"]);
     let review = harness.rendered(180, 40);
     assert!(
-        review.contains("Restart work") && review.contains("Cancel is default"),
+        review.contains("Choose conversation") && review.contains("Enter choose conversation"),
         "{review}"
     );
     assert!(harness.launched().is_empty());
-    harness.press(&["enter"]);
     assert!(harness.picker.workspace_ui.progress().is_none());
     harness.press(&["esc"]);
     assert!(harness.launched().is_empty());
@@ -1551,7 +1564,12 @@ fn continuity_observation_actions_follow_live_and_cached_availability() {
     let running = harness.rendered(80, 24);
     assert!(running.contains("Enter attach"), "{running}");
     assert!(running.contains("Esc back"), "{running}");
-    for text in ["x stop", "f forget", "review recovery"] {
+    for text in [
+        "x stop",
+        "f forget",
+        "choose conversation",
+        "resume conversation(s)",
+    ] {
         assert!(!running.contains(text), "{running}");
     }
     harness.press(&["x", "f", "enter"]);
@@ -1561,7 +1579,13 @@ fn continuity_observation_actions_follow_live_and_cached_availability() {
     let cached = harness.rendered(80, 24);
     assert!(cached.contains("Enter details"), "{cached}");
     assert!(cached.contains("r refresh"), "{cached}");
-    for text in ["Enter attach", "x stop", "f forget", "review recovery"] {
+    for text in [
+        "Enter attach",
+        "x stop",
+        "f forget",
+        "choose conversation",
+        "resume conversation(s)",
+    ] {
         assert!(!cached.contains(text), "{cached}");
     }
     harness.press(&["enter"]);
@@ -1578,18 +1602,22 @@ fn continuity_saved_actions_match_proof_and_forget_confirmation() {
     let unknown = harness.rendered(80, 24);
     assert!(unknown.contains("Enter details"), "{unknown}");
     assert!(unknown.contains("f forget record"), "{unknown}");
-    assert!(!unknown.contains("review recovery"), "{unknown}");
+    assert!(!unknown.contains("Enter choose conversation"), "{unknown}");
     assert!(!unknown.contains("x stop"), "{unknown}");
     harness.press(&["x", "enter"]);
     assert!(harness.rendered(100, 30).contains("Press r to refresh"));
     harness.press(&["esc"]);
     deliver_workspace_scan(&mut harness, false);
     let missing = harness.rendered(80, 24);
-    assert!(missing.contains("Enter review recovery"), "{missing}");
+    assert!(missing.contains("Enter choose conversation"), "{missing}");
     assert!(missing.contains("Esc back"), "{missing}");
     assert!(!missing.contains("x stop"), "{missing}");
-    harness.press(&["enter"]);
-    assert!(harness.rendered(80, 24).contains("Cancel is default"));
+    harness.press(&["enter", "enter"]);
+    assert!(
+        harness
+            .rendered(80, 24)
+            .contains("Enter choose conversation")
+    );
     harness.press(&["esc", "f"]);
     assert!(matches!(
         &harness.picker.workspace_ui.panel,
@@ -1602,7 +1630,7 @@ fn continuity_saved_actions_match_proof_and_forget_confirmation() {
     harness.picker.clock = Some(Instant::now() + Duration::from_secs(16));
     let expired = harness.rendered(80, 24);
     assert!(expired.contains("Enter details"), "{expired}");
-    assert!(!expired.contains("review recovery"), "{expired}");
+    assert!(!expired.contains("Enter choose conversation"), "{expired}");
     harness.picker.entries.clear();
     let unavailable = harness.rendered(80, 24);
     assert!(unavailable.contains("f forget local copy"), "{unavailable}");
@@ -1663,7 +1691,7 @@ fn cached_saved_work_without_recovery_proof_opens_details_and_returns_to_browse(
     harness.press(&["enter", "down"]);
     let browse = harness.rendered(120, 40);
     assert!(browse.contains("enter details"), "{browse}");
-    assert!(!browse.contains("review recovery"), "{browse}");
+    assert!(!browse.contains("enter choose conversation"), "{browse}");
     harness.press(&["enter"]);
     let details = harness.rendered(120, 40);
     assert!(details.contains("Work: work"), "{details}");
@@ -1683,7 +1711,13 @@ fn continuity_orphaned_workspace_metadata_cannot_offer_record_operations() {
     harness.press(&["w"]);
     let resume = harness.rendered(80, 24);
     assert!(resume.contains("Enter details"), "{resume}");
-    for text in ["Enter attach", "review recovery", "x stop", "f forget"] {
+    for text in [
+        "Enter attach",
+        "choose conversation",
+        "resume conversation(s)",
+        "x stop",
+        "f forget",
+    ] {
         assert!(!resume.contains(text), "{resume}");
     }
     harness.press(&["x", "f", "enter"]);
@@ -1718,5 +1752,294 @@ fn continuity_attach_rechecks_config_without_reading_it_for_action_hints() {
             .is_none()
     );
     assert!(harness.rendered(80, 24).contains("configuration changed"));
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn continuity_unrecorded_omp_uses_only_known_origin_profile_and_saved_active_directory() {
+    for mode in ["OMP", "Resume OMP…"] {
+        let computer = worker("box", "box");
+        let mut saved = saved_workspace_fixture();
+        saved.record.windows[0].panes[0].active = false;
+        saved.record.windows[0].panes.push(crate::workspaces::Pane {
+            id: "%3".into(),
+            directory: "/projects/saved active".into(),
+            active: true,
+            omp: None,
+        });
+        let mut harness = Harness::with_state(
+            vec![computer.clone()],
+            vec![ready(&computer, vec![])],
+            State {
+                remember_workspaces: true,
+                workspaces: vec![saved.clone()],
+                ..Default::default()
+            },
+        );
+        deliver_workspace_scan(&mut harness, false);
+        harness.picker.save_continuity(Change::Origin {
+            host: &saved.host,
+            runtime: &saved.record.session,
+            origin: &crate::continuity::Origin {
+                mode: mode.into(),
+                profile: "history".into(),
+                directory: "/not/the/saved/directory".into(),
+                submitted: NOW,
+            },
+        });
+        harness.press(&["w"]);
+        let rows = harness.rendered(110, 30);
+        assert!(rows.contains("OMP conversation not recorded"), "{rows}");
+        assert!(rows.contains("Enter choose conversation"), "{rows}");
+        harness.press(&["enter"]);
+        let profile = harness.rendered(110, 30);
+        assert!(profile.contains("default): history"), "{profile}");
+        assert!(profile.contains("/projects/saved active"), "{profile}");
+        assert!(!profile.contains("/not/the/saved/directory"), "{profile}");
+        harness.press(&["enter"]);
+        assert!(harness.picker.workspace_ui.progress().is_none());
+        let Some(Command::Workspace {
+            worker,
+            action:
+                Action::ChooseOmp {
+                    record,
+                    pane_id,
+                    profile,
+                },
+            ..
+        }) = harness
+            .picker
+            .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        else {
+            panic!("explicitly confirmed chooser");
+        };
+        assert_eq!(worker, computer);
+        assert_eq!(record, saved.record);
+        assert_eq!(pane_id, "%3");
+        assert_eq!(profile, "history");
+    }
+}
+
+#[test]
+fn continuity_missing_identity_does_not_inherit_launcher_defaults_and_can_cancel() {
+    for program in ["omp", "", "zsh"] {
+        let mut harness = workspace_harness();
+        deliver_workspace_scan(&mut harness, false);
+        harness.picker.continuity.catalog.work[0].program = program.into();
+        harness.picker.state.launcher = Some(crate::launcher::Launcher {
+            mode: crate::launcher::LaunchMode::Omp,
+            profile: "unrelated-default".into(),
+            command: String::new(),
+        });
+        harness.press(&["w"]);
+        let rows = harness.rendered(110, 30);
+        assert!(
+            rows.contains(if program == "omp" {
+                "OMP conversation not recorded"
+            } else {
+                "Shell-only record; conversations not recorded"
+            }),
+            "{rows}"
+        );
+        harness.press(&["enter"]);
+        assert!(matches!(
+            &harness.picker.workspace_ui.panel,
+            Some(super::super::workspaces::Panel::ChooseProfile { text, .. }) if text.is_empty()
+        ));
+        harness.press(&["esc"]);
+        assert!(harness.picker.workspace_ui.panel.is_none());
+        assert!(harness.picker.workspace_ui.progress().is_none());
+        harness.press(&["enter", "history", "enter"]);
+        assert!(matches!(
+            &harness.picker.workspace_ui.panel,
+            Some(super::super::workspaces::Panel::Confirm {
+                action: Action::ChooseOmp { profile, .. }, ..
+            }) if profile == "history"
+        ));
+        harness.press(&["esc"]);
+        assert!(harness.picker.workspace_ui.panel.is_none());
+        assert!(harness.picker.workspace_ui.progress().is_none());
+        assert!(harness.launched().is_empty());
+    }
+}
+
+#[test]
+fn continuity_chooser_rejects_invalid_profile_and_accepts_pasted_profile() {
+    let mut harness = workspace_harness();
+    deliver_workspace_scan(&mut harness, false);
+    harness.press(&["w", "enter", "Bad", "enter"]);
+    assert!(matches!(
+        harness.picker.workspace_ui.panel,
+        Some(super::super::workspaces::Panel::ChooseProfile { .. })
+    ));
+    assert!(harness.rendered(110, 30).contains("OMP profile must"));
+    harness.press(&["backspace", "backspace", "backspace"]);
+    harness.picker.workspace_paste("research");
+    harness.press(&["enter"]);
+    let Some(Command::Workspace {
+        action: Action::ChooseOmp { profile, .. },
+        ..
+    }) = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+    else {
+        panic!("valid edited profile should launch only after confirmation");
+    };
+    assert_eq!(profile, "research");
+}
+
+#[test]
+fn continuity_chooser_confirmation_rechecks_stale_offline_changed_record_and_route() {
+    for guard in 0..4 {
+        let mut harness = workspace_harness();
+        deliver_workspace_scan(&mut harness, false);
+        harness.press(&["w", "enter", "enter"]);
+        match guard {
+            0 => harness.picker.clock = Some(Instant::now() + Duration::from_secs(30)),
+            1 => harness.picker.entries.clear(),
+            2 => harness.picker.state.workspaces[0].record.updated += 1,
+            _ => harness.picker.entries[0].worker.destination = Some("other@box".into()),
+        }
+        assert!(
+            harness
+                .picker
+                .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                .is_none()
+        );
+        assert!(harness.picker.workspace_ui.progress().is_none());
+        assert!(harness.launched().is_empty());
+    }
+}
+
+#[test]
+fn continuity_recovery_modal_preserves_lines_and_cancels_without_starting() {
+    let mut harness = workspace_harness();
+    deliver_workspace_scan(&mut harness, false);
+    harness.press(&["w", "l"]);
+    for (width, height) in [(220, 50), (80, 24), (40, 16)] {
+        let view = harness.rendered(width, height);
+        assert!(view.contains("Enter restore shells"), "{view}");
+        assert!(view.contains("Esc cancel"), "{view}");
+        assert!(!view.contains("\\n"), "{view}");
+        let lines: Vec<_> = view.lines().collect();
+        let top = lines
+            .iter()
+            .position(|line| line.contains("╭ Restore shell layout "))
+            .unwrap();
+        assert!(top > 0 && top < lines.len() - 1, "{view}");
+        let left = lines[top].chars().position(|ch| ch == '╭').unwrap();
+        assert!(left > 0, "{view}");
+        harness
+            .picker
+            .key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        harness.rendered(width, height);
+        harness
+            .picker
+            .key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+    }
+    harness.press(&["esc"]);
+    assert!(harness.picker.workspace_ui.panel.is_none());
+    assert!(harness.picker.workspace_ui.progress().is_none());
+    assert!(harness.rendered(80, 24).contains("Resume work"));
+    assert!(harness.launched().is_empty());
+}
+
+#[test]
+fn continuity_recorded_conversations_keep_exact_restart_and_no_shell_layout_shortcut() {
+    let computer = worker("box", "box");
+    let mut saved = saved_workspace_fixture();
+    saved.record.windows[0].panes[0].omp = Some(crate::workspaces::Omp {
+        session_id: "specific-conversation".into(),
+        session_file: "/history/specific.jsonl".into(),
+        profile: "captured".into(),
+        cwd: "/projects/exact".into(),
+    });
+    saved.record.windows[0].panes[0].active = false;
+    saved.record.windows[0].panes.push(crate::workspaces::Pane {
+        id: "%4".into(),
+        directory: "/projects/unrecorded".into(),
+        active: true,
+        omp: None,
+    });
+    let mut harness = Harness::with_state(
+        vec![computer.clone()],
+        vec![ready(&computer, vec![])],
+        State {
+            remember_workspaces: true,
+            workspaces: vec![saved.clone()],
+            ..Default::default()
+        },
+    );
+    deliver_workspace_scan(&mut harness, false);
+    harness.press(&["w"]);
+    let rows = harness.rendered(110, 30);
+    assert!(rows.contains("Conversations recorded"), "{rows}");
+    assert!(rows.contains("Enter resume conversation(s)"), "{rows}");
+    assert!(!rows.contains("choose conversation"), "{rows}");
+    assert!(!rows.contains("l restore shell layout"), "{rows}");
+    harness.press(&["l"]);
+    assert!(harness.picker.workspace_ui.panel.is_none());
+    harness.press(&["enter"]);
+    let review = harness.rendered(110, 30);
+    assert!(review.contains("specific-conversation"), "{review}");
+    assert!(review.contains("/history/specific.jsonl"), "{review}");
+    assert!(review.contains("Profile: captured"), "{review}");
+    assert!(harness.picker.workspace_ui.progress().is_none());
+    let Some(Command::Workspace {
+        action: Action::Restart(record),
+        ..
+    }) = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    else {
+        panic!("exact recorded conversations must remain exact");
+    };
+    assert_eq!(record, saved.record);
+}
+
+#[test]
+fn continuity_chooser_result_opens_only_returned_exact_runtime() {
+    let mut harness = workspace_harness();
+    deliver_workspace_scan(&mut harness, false);
+    harness.press(&["w", "enter", "enter"]);
+    let Some(Command::Workspace {
+        epoch,
+        worker,
+        action,
+        ..
+    }) = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+    else {
+        panic!("confirmed chooser");
+    };
+    assert!(matches!(action, Action::ChooseOmp { .. }));
+    let mut record = saved_workspace_fixture().record;
+    record.lineage = Some(Box::new(crate::workspaces::Lineage {
+        previous: record.session.clone(),
+        restored_at: NOW + 1,
+    }));
+    record.session = Identity::from_session(&session("$12", "work"));
+    record.updated += 1;
+    let restored = record.session.clone();
+    let Some(Command::OpenWorkspace { identity, .. }) = harness.picker.update(Message::Workspace {
+        epoch,
+        worker,
+        action,
+        result: Ok(Reply {
+            snapshot: Snapshot {
+                records: vec![record],
+                live: vec![restored.clone()],
+                recording: true,
+                pending_restarts: vec![],
+            },
+            restored: Some(restored.clone()),
+            recorder_path: None,
+            detail: "Opened OMP conversation chooser".into(),
+        }),
+    }) else {
+        panic!("chooser must attach its returned exact runtime");
+    };
+    assert_eq!(identity, restored);
     assert!(harness.launched().is_empty());
 }

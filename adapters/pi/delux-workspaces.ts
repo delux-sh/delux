@@ -202,5 +202,11 @@ export function installWorkspaceRecorder(host: Host, options: Options = {}): voi
 }
 
 export default function deluxWorkspaces(host: Host): void {
+	// Explicit --extension and profile discovery can load different copies.
+	// Register once per OMP process, not once per module path.
+	const key = Symbol.for("delux.workspaceRecorder");
+	const registered = globalThis as typeof globalThis & { [key: symbol]: boolean | undefined };
+	if (registered[key]) return;
+	registered[key] = true;
 	installWorkspaceRecorder(host);
 }

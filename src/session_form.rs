@@ -162,6 +162,10 @@ pub struct SessionForm {
 }
 
 impl SessionForm {
+    pub(crate) fn starts_omp(&self) -> bool {
+        matches!(self.launcher.mode, LaunchMode::Omp | LaunchMode::ResumeOmp)
+    }
+
     pub(crate) fn submitted_origin(&self, submitted: i64) -> crate::continuity::Origin {
         crate::continuity::Origin {
             mode: mode_label(self.launcher.mode).into(),
