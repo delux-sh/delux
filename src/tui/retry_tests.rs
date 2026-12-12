@@ -353,6 +353,163 @@ fn hiding_cancels_inflight_checks_and_discards_late_results_without_losing_other
 }
 
 #[test]
+fn hiding_during_discovery_preserves_new_computers_and_unrelated_probes() {
+    let hidden = remote("hidden", "Hidden", "hidden");
+    let kept = remote("kept", "Kept", "kept");
+    let added = remote("added", "Added", "added");
+    let mut harness = Harness::new(
+        vec![hidden.clone(), kept.clone()],
+        vec![ready(&hidden, vec![]), ready(&kept, vec![])],
+    );
+    let interrupted = harness
+        .picker
+        .retry_computers(vec![hidden.clone()])
+        .unwrap();
+    let Command::Scan { cancel, .. } = interrupted else {
+        panic!()
+    };
+    let Command::Discover {
+        generation,
+        cancel: discovery_cancel,
+    } = harness.picker.rescan(false)
+    else {
+        panic!()
+    };
+    assert!(cancel.is_cancelled());
+    harness.picker.select_added = added.destination.clone();
+    harness.picker.selection = Selection::Computer(hidden.key.clone());
+    harness.picker.rebuild();
+    harness.press(&["h"]);
+    assert!(!discovery_cancel.is_cancelled());
+    let command = harness
+        .picker
+        .update(Message::Discovered {
+            generation,
+            result: Ok(discovery(
+                vec![hidden.clone(), kept.clone(), added.clone()],
+                String::new(),
+            )),
+        })
+        .expect("discovery survives hiding");
+    assert_eq!(scan_keys(&command), ["kept", "added"]);
+    assert_eq!(harness.picker.selection, Selection::Computer(added.key));
+    assert!(!harness.picker.can_probe(&hidden));
+    assert!(harness.picker.computer_used(&kept));
+}
+
+#[test]
+fn hiding_an_unrelated_computer_does_not_cancel_inventory() {
+    let hidden = remote("hidden", "Hidden", "hidden");
+    let kept = remote("kept", "Kept", "kept");
+    let mut harness = Harness::new(
+        vec![hidden.clone(), kept.clone()],
+        vec![ready(&hidden, vec![]), ready(&kept, vec![])],
+    );
+    let command = harness.picker.retry_computers(vec![kept]).unwrap();
+    let Command::Scan {
+        cancel, generation, ..
+    } = &command
+    else {
+        panic!()
+    };
+    harness.picker.selection = Selection::Computer(hidden.key);
+    harness.picker.rebuild();
+    harness.press(&["h"]);
+    assert!(!cancel.is_cancelled());
+    assert_eq!(harness.picker.generation, *generation);
+    harness.drive(Some(command));
+    assert!(!harness.picker.scanning);
+    assert_eq!(harness.picker.entries[0].status(), Status::Ready);
+}
+
+#[test]
+fn cancelled_transient_retry_survives_automatic_rediscovery() {
+    let worker = remote("box", "Box", "box");
+    let mut harness = Harness::new(
+        vec![worker.clone()],
+        vec![failed(&worker, Status::Unreachable, "Connection reset")],
+    );
+    let now = Instant::now() + Duration::from_secs(600);
+    let Command::Scan { cancel, .. } = harness.picker.probe_tick(now).unwrap() else {
+        panic!()
+    };
+    let Command::Discover { generation, .. } = harness.picker.rescan(false) else {
+        panic!()
+    };
+    assert!(cancel.is_cancelled());
+    assert!(
+        harness
+            .picker
+            .update(Message::Discovered {
+                generation,
+                result: Ok(discovery(vec![worker], String::new())),
+            })
+            .is_none()
+    );
+    let command = harness
+        .picker
+        .probe_tick(now)
+        .expect("interrupted retry resumes");
+    assert_eq!(scan_keys(&command), ["box"]);
+    harness.picker.update(Message::Inventory {
+        generation,
+        inventory: None,
+    });
+    assert_eq!(harness.picker.entries[0].status(), Status::ProbeFailed);
+    assert!(
+        harness
+            .picker
+            .probe_tick(now + Duration::from_secs(600))
+            .is_none()
+    );
+}
+
+#[test]
+fn interrupted_unfamiliar_check_becomes_openable_after_targeted_restore() {
+    let unknown = remote("unknown", "Unknown", "unknown");
+    let restored = remote("restored", "Restored", "restored");
+    let mut harness = Harness::with_state(
+        vec![unknown.clone(), restored.clone()],
+        vec![],
+        State::default(),
+    );
+    let Command::Scan { cancel, .. } = harness.picker.activate().unwrap() else {
+        panic!()
+    };
+    let Command::Discover { generation, .. } = harness.picker.refresh_restored_computer(&restored)
+    else {
+        panic!()
+    };
+    assert!(cancel.is_cancelled());
+    let command = harness
+        .picker
+        .update(Message::Discovered {
+            generation,
+            result: Ok(discovery(vec![unknown.clone(), restored], String::new())),
+        })
+        .unwrap();
+    assert_eq!(scan_keys(&command), ["restored"]);
+    assert_eq!(
+        harness
+            .picker
+            .entries
+            .iter()
+            .find(|entry| entry.worker == unknown)
+            .unwrap()
+            .status(),
+        Status::NotChecked
+    );
+    harness.drive(Some(command));
+    harness.picker.selection = Selection::Computer(unknown.key);
+    harness.picker.rebuild();
+    let command = harness
+        .picker
+        .activate()
+        .expect("interrupted check remains openable");
+    assert_eq!(scan_keys(&command), ["unknown"]);
+}
+
+#[test]
 fn restore_checks_one_target_and_respects_current_config_exclusions() {
     let restored = remote("restored", "Restored", "restored");
     let unrelated = remote("unrelated", "Unrelated", "unrelated");

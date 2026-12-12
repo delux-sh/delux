@@ -138,6 +138,7 @@ struct Row {
     entry: usize,
     session: usize,
     shortcut: Option<u8>,
+    nested: bool,
 }
 
 impl Row {
@@ -147,6 +148,7 @@ impl Row {
             entry,
             session,
             shortcut: None,
+            nested: false,
         }
     }
 }
@@ -678,6 +680,7 @@ impl Picker {
         self.generation += 1;
         self.status_pending.clear();
         self.status_inflight = None;
+        self.pending.clear();
         self.scanning = true;
         self.reorder_on_scan = reorder;
         Command::Discover {
@@ -959,14 +962,16 @@ impl Picker {
                     return None;
                 }
                 let Some(inventory) = inventory else {
-                    for entry in &mut self.entries {
-                        if self.pending.contains(&entry.worker.key) {
-                            entry.inventory = Some(Inventory {
-                                worker: entry.worker.clone(),
+                    for index in 0..self.entries.len() {
+                        if self.pending.contains(&self.entries[index].worker.key) {
+                            let inventory = Inventory {
+                                worker: self.entries[index].worker.clone(),
                                 sessions: Vec::new(),
                                 status: Status::ProbeFailed,
                                 detail: "No inventory received from the completed check.".into(),
-                            });
+                            };
+                            self.record_probe_result(&inventory);
+                            self.entries[index].inventory = Some(inventory);
                         }
                     }
                     self.scanning = false;
@@ -2032,7 +2037,10 @@ impl Picker {
                                 .iter()
                                 .enumerate()
                                 .filter(|(_, session)| organized(session))
-                                .map(|(j, _)| Row::new(RowKind::Session, i, j)),
+                                .map(|(j, _)| Row {
+                                    nested: true,
+                                    ..Row::new(RowKind::Session, i, j)
+                                }),
                         );
                     }
                 }

@@ -104,8 +104,17 @@ impl Picker {
         });
         self.pending = workers.iter().map(|worker| worker.key.clone()).collect();
         for entry in &mut self.entries {
-            if self.pending.contains(&entry.worker.key) && entry.status() == Status::NotChecked {
-                entry.inventory = None;
+            if self.pending.contains(&entry.worker.key) {
+                if entry.status() == Status::NotChecked {
+                    entry.inventory = None;
+                }
+            } else if entry.inventory.is_none() {
+                entry.inventory = Some(Inventory {
+                    worker: entry.worker.clone(),
+                    sessions: Vec::new(),
+                    status: Status::NotChecked,
+                    detail: "Check interrupted. Open this computer to check it.".into(),
+                });
             }
         }
     }
@@ -191,11 +200,6 @@ impl Picker {
         if workers.is_empty() {
             return None;
         }
-        for worker in &workers {
-            if let Some(retry) = self.probe_policy.failures.get_mut(&worker.key) {
-                retry.due = None;
-            }
-        }
         let cancel = self.cancel.child();
         self.scan_cancel = Some(cancel.clone());
         self.scanning = true;
@@ -218,18 +222,24 @@ impl Picker {
         self.probe_policy
             .requested
             .retain(|queued| queued.key != worker.key);
-        // A scan is one cancellation scope. Preserve other unfinished requests,
-        // but invalidate its responses before cancelling the hidden destination.
-        for entry in &self.entries {
-            if entry.worker.key != worker.key
-                && self.pending.contains(&entry.worker.key)
-                && !self.computer_hidden(&entry.worker)
-            {
-                self.probe_policy.requested.push(entry.worker.clone());
+        self.workspace_ui.cancel_checks_for(worker);
+        if self.pending.contains(&worker.key) {
+            // Inventory shares one cancellation scope; discovery does not contact
+            // computers and will apply the hidden preference when it completes.
+            for entry in &self.entries {
+                if entry.worker.key != worker.key
+                    && self.pending.contains(&entry.worker.key)
+                    && !self.computer_hidden(&entry.worker)
+                {
+                    self.probe_policy.requested.push(entry.worker.clone());
+                }
             }
-        }
-        if let Some(cancel) = self.scan_cancel.take() {
-            cancel.cancel();
+            if let Some(cancel) = self.scan_cancel.take() {
+                cancel.cancel();
+            }
+            self.generation += 1;
+            self.scanning = false;
+            self.pending.clear();
         }
         if let Some((_, cancel)) = self.preview_inflight.take() {
             cancel.cancel();
@@ -237,9 +247,6 @@ impl Picker {
         if let Some(cancel) = self.status_cancel.take() {
             cancel.cancel();
         }
-        self.generation += 1;
-        self.scanning = false;
-        self.pending.clear();
         self.status_inflight = None;
         self.status_pending.clear();
         self.preview_target = None;

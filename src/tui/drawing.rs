@@ -1178,8 +1178,8 @@ impl Picker {
         let details = |session: &Session| format!("{:>4}", short_age(now, session.output));
         // Pad session names within each computer, and pins as their own group.
         let group = |row: Row| match row.kind {
-            RowKind::Pinned => usize::MAX,
-            _ => row.entry,
+            RowKind::Pinned => (usize::MAX, false),
+            _ => (row.entry, row.nested),
         };
         // Pinned rows share the room with their computer, taking at most half.
         let pinned_room = content_width.saturating_sub(12);
@@ -1198,7 +1198,7 @@ impl Picker {
         let name_of = |row: Row| {
             let width = match row.kind {
                 RowKind::Pinned => pinned_name_width,
-                RowKind::Session => name_width,
+                RowKind::Session => name_width.saturating_sub(if row.nested { 2 } else { 0 }),
                 _ => return None,
             };
             self.session(row).map(|session| {
@@ -1210,7 +1210,7 @@ impl Picker {
                 }
             })
         };
-        let mut widths: HashMap<usize, usize> = HashMap::new();
+        let mut widths: HashMap<(usize, bool), usize> = HashMap::new();
         for row in self.rows.iter().copied() {
             if let Some(name) = name_of(row) {
                 let current = widths.entry(group(row)).or_default();
@@ -1349,7 +1349,11 @@ impl Picker {
                         let pinned = session.is_some_and(|session| {
                             self.state.is_pinned(&entry.worker.key, &session.name)
                         });
-                        let mut spans = vec![
+                        let mut spans = Vec::with_capacity(if row.nested { 5 } else { 4 });
+                        if row.nested {
+                            spans.push(Span::raw("  "));
+                        }
+                        spans.extend([
                             marker(row),
                             Span::styled(
                                 if self.row_marked(row) {
@@ -1362,7 +1366,7 @@ impl Picker {
                                 heading,
                             ),
                             Span::styled(padded(row), text),
-                        ];
+                        ]);
                         if let Some(session) = session {
                             spans.push(Span::styled(format!("  {}", details(session)), secondary));
                         }

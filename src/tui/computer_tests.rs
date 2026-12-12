@@ -492,6 +492,146 @@ fn hidden_manager_blocks_paste_mouse_and_repeat_restore_and_has_contextual_help(
 }
 
 #[test]
+fn clearing_accepted_other_search_restores_disclosure_selection() {
+    let unknown = remote("unknown", "Unfamiliar", "unknown");
+    for check in [false, true] {
+        let mut harness = Harness::with_state(
+            vec![unknown.clone()],
+            vec![ready(&unknown, vec![session("$1", "work")])],
+            State::default(),
+        );
+        harness.press(&["/", "Unfamiliar", "enter"]);
+        if check {
+            harness.press(&["enter"]);
+        }
+        harness.press(&["esc"]);
+        assert_eq!(harness.picker.selection, Selection::OtherComputers);
+        assert!(harness.picker.current_row().unwrap().kind == RowKind::OtherHeader);
+        assert!(!harness.picker.computer_ui.other_expanded);
+        assert!(harness.picker.pending.is_empty());
+    }
+}
+
+#[test]
+fn hidden_manager_control_c_closes_without_quitting_or_changing_preferences() {
+    let mut harness = Harness::new(vec![], vec![]);
+    harness.press(&["H"]);
+    assert!(harness.picker.computer_ui.manager.is_some());
+    let state = harness.picker.state.clone();
+    harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(harness.picker.computer_ui.manager.is_none());
+    assert!(!harness.picker.quit);
+    assert_eq!(harness.picker.state, state);
+}
+
+#[test]
+fn hiding_cancels_only_that_computers_background_recovery_checks() {
+    use crate::workspaces::{Action, Reply, Snapshot};
+
+    for mode in 0..3 {
+        for hide_target in [false, true] {
+            let target = remote("box", "Box", "box");
+            let other = remote("other", "Other", "other");
+            let mut saved = saved_workspace_fixture();
+            saved.host = WorkspaceHost::from_worker(&target);
+            let mut state = used_state(&[target.clone(), other.clone()]);
+            state.remember_workspaces = mode == 0;
+            if mode == 1 {
+                state.workspaces.push(saved.clone());
+            } else if mode == 2 {
+                state.workspace_recorders.push(saved.host.clone());
+            }
+            let mut harness = Harness::with_state(
+                vec![target.clone(), other.clone()],
+                vec![
+                    ready(&target, vec![]),
+                    failed(&other, Status::AuthRequired, "Sign in required"),
+                ],
+                state,
+            );
+            let Command::Workspace {
+                epoch,
+                worker,
+                action,
+                cancel,
+            } = harness.picker.workspace_tick(Instant::now()).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(worker, target);
+            assert!(matches!(
+                (mode, &action),
+                (0, Action::Scan) | (1, Action::Inspect) | (2, Action::Disable)
+            ));
+            harness.picker.selection =
+                Selection::Computer(if hide_target { &target } else { &other }.key.clone());
+            harness.picker.rebuild();
+            harness.press(&["h"]);
+            assert_eq!(cancel.is_cancelled(), hide_target);
+            let after_hide = harness.picker.state.clone();
+            let writes = harness.effects.borrow().states.len();
+            saved.record.name = "late-result".into();
+            harness.picker.update(Message::Workspace {
+                epoch,
+                worker,
+                action,
+                result: Ok(Reply {
+                    snapshot: Snapshot {
+                        records: vec![saved.record],
+                        live: vec![],
+                        recording: mode == 0,
+                        pending_restarts: vec![],
+                    },
+                    restored: None,
+                    recorder_path: None,
+                    detail: String::new(),
+                }),
+            });
+            if hide_target {
+                assert_eq!(harness.picker.state, after_hide);
+                assert_eq!(harness.effects.borrow().states.len(), writes);
+            } else {
+                assert!(harness.effects.borrow().states.len() > writes);
+                if mode == 2 {
+                    assert!(harness.picker.state.workspace_recorders.is_empty());
+                } else {
+                    assert_eq!(
+                        harness.picker.state.workspaces[0].record.name,
+                        "late-result"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn hiding_waits_for_an_explicit_recovery_mutation() {
+    let target = remote("box", "Box", "box");
+    let mut harness = Harness::new(vec![target.clone()], vec![ready(&target, vec![])]);
+    harness.picker.workspace_ui.panel = Some(super::super::workspaces::Panel::Confirm {
+        worker: target.clone(),
+        action: crate::workspaces::Action::Forget("a".repeat(64)),
+        description: "Forget saved record".into(),
+    });
+    let command = harness
+        .picker
+        .key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    let Command::Workspace { cancel, .. } = command.unwrap() else {
+        panic!()
+    };
+    harness.press(&["esc"]);
+    harness.picker.selection = Selection::Computer(target.key.clone());
+    harness.picker.rebuild();
+    harness.press(&["h"]);
+    assert!(!cancel.is_cancelled());
+    assert!(!harness.picker.computer_hidden(&target));
+    assert!(harness.picker.notice.contains("recovery operation"));
+}
+
+#[test]
 fn mouse_expands_other_and_opens_hidden_manager_without_entry_lookup() {
     let unknown = remote("unknown", "Unknown", "unknown.example");
     let hidden = remote("hidden", "Hidden", "hidden.example");

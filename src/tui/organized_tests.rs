@@ -141,6 +141,67 @@ fn organized_defaults_collapsed_and_counts_the_group_pin_union_once() {
 }
 
 #[test]
+fn organized_children_are_indented_but_filtered_results_stay_flat() {
+    for width in [140, 70] {
+        let (mut harness, computer, _) = mixed_fixture();
+        let index = disclosure_index(&harness, &computer.key, 3);
+        select_row(&mut harness, index);
+        harness.press(&["enter"]);
+        for filtered in [false, true] {
+            if filtered {
+                harness.press(&["/", "Studio"]);
+            }
+            let buffer = harness.buffer(width, 60);
+            let column = |index: usize, name: &str| {
+                let area = harness.picker.list_area;
+                let y = area.y + (index - harness.picker.list_state.offset()) as u16;
+                let text: String = (area.left()..area.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                text[..text.find(name).expect("session label is visible")]
+                    .chars()
+                    .count()
+            };
+            let ordinary = harness
+                .picker
+                .rows
+                .iter()
+                .position(|row| {
+                    row.kind == RowKind::Session
+                        && harness.picker.session(*row).unwrap().name == "ordinary"
+                })
+                .unwrap();
+            let ordinary_column = column(ordinary, "ordinary");
+            for name in ["group-only", "pin-only", "both"] {
+                let child = harness
+                    .picker
+                    .rows
+                    .iter()
+                    .position(|row| {
+                        row.kind == RowKind::Session
+                            && harness.picker.session(*row).unwrap().name == name
+                    })
+                    .unwrap();
+                let child_column = column(child, name);
+                assert_eq!(child_column, ordinary_column + if filtered { 0 } else { 2 });
+                if !filtered {
+                    assert!(child_column > column(index, "Grouped / pinned"));
+                }
+            }
+            if filtered {
+                assert!(
+                    !harness
+                        .picker
+                        .rows
+                        .iter()
+                        .any(|row| matches!(row.kind, RowKind::OrganizedSessions(_)))
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn organized_expansion_is_independent_for_same_named_sessions_on_two_computers() {
     let left = worker("left", "Studio");
     let right = remote("right", "Buildbox", "user@buildbox");

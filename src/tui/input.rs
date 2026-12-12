@@ -164,11 +164,13 @@ impl Picker {
                 KeyCode::Esc => {
                     self.filtering = false;
                     self.filter.clear();
+                    self.restore_other_selection();
                     self.rebuild();
                     return None;
                 }
                 KeyCode::Backspace => {
                     if self.filter.pop().is_some() {
+                        self.restore_other_selection();
                         self.rebuild();
                     }
                     return None;
@@ -259,6 +261,7 @@ impl Picker {
             KeyCode::Esc => {
                 if !self.filter.is_empty() {
                     self.filter.clear();
+                    self.restore_other_selection();
                     self.rebuild();
                 } else if !self.marked.is_empty() {
                     self.marked.clear();

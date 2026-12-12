@@ -37,6 +37,27 @@ impl Picker {
         self.retry_computers(workers)
     }
 
+    pub(super) fn restore_other_selection(&mut self) {
+        if !self.filter.is_empty() || self.computer_ui.other_expanded {
+            return;
+        }
+        let selected_computer = match &self.selection {
+            Selection::Computer(worker)
+            | Selection::Session { worker, .. }
+            | Selection::SessionHistory(worker)
+            | Selection::OrganizedSessions(worker)
+            | Selection::CreateSession(worker) => Some(worker),
+            _ => None,
+        };
+        if selected_computer.is_some_and(|worker| {
+            self.entries
+                .iter()
+                .any(|entry| entry.worker.key == *worker && !self.computer_used(&entry.worker))
+        }) {
+            self.selection = Selection::OtherComputers;
+        }
+    }
+
     pub(super) fn open_hidden_computers(&mut self) {
         self.computer_ui.manager = Some(0);
         self.notice.clear();
@@ -45,6 +66,9 @@ impl Picker {
     fn hide_refusal(&self, worker: &Worker) -> Option<&'static str> {
         if worker.destination.is_none() {
             return Some("The local computer cannot be hidden.");
+        }
+        if self.workspace_ui.blocks_hiding(worker) {
+            return Some("Wait for the recovery operation to finish before hiding this computer.");
         }
         let matches =
             |other: &Worker| worker.key == other.key && worker.destination == other.destination;
@@ -101,6 +125,10 @@ impl Picker {
     }
 
     pub(super) fn hidden_computers_key(&mut self, key: KeyEvent) -> Option<Command> {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.computer_ui.manager = None;
+            return None;
+        }
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
