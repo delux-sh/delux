@@ -144,6 +144,7 @@ struct Replies {
     display: RenderedScreen,
     captured_frame: bool,
     resize_redraw: Option<ResizeRedraw>,
+    attached: bool,
 }
 
 impl Replies {
@@ -198,6 +199,12 @@ impl Replies {
 }
 
 impl vt100::Callbacks for Replies {
+    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        if params == [b"777".as_slice(), b"delux-attached".as_slice()] {
+            self.attached = true;
+        }
+    }
+
     fn unhandled_escape(
         &mut self,
         _: &mut vt100::Screen,
@@ -380,6 +387,11 @@ impl EmbeddedTerminal {
 
     pub(crate) fn captured_output(&self) -> &[u8] {
         self.output.as_ref().map_or(&[], |output| &output.bytes)
+    }
+
+    /// Only the post-attach tmux command emits this receipt, never SSH prompts.
+    pub(crate) fn take_attachment(&mut self) -> bool {
+        std::mem::take(&mut self.parser.callbacks_mut().attached)
     }
 
     pub(crate) fn contents(&self) -> String {
@@ -958,6 +970,29 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn attachment_receipt_ignores_preauth_output_and_survives_split_reads() {
+        let mut parser = vt100::Parser::new_with_callbacks(
+            3.try_into().unwrap(),
+            80.try_into().unwrap(),
+            0,
+            Replies::default(),
+        );
+        parser.process(b"Authenticated to box\r\nPassword: \x1b[?1049h\x1b[2J");
+        parser.process(b"\x1b]777;delux-attached-not-really\x07");
+        assert!(!parser.callbacks().attached);
+        for byte in b"\x1b]777;delux-attached" {
+            parser.process(&[*byte]);
+            assert!(!parser.callbacks().attached);
+        }
+        parser.process(b"\x07");
+        assert!(parser.callbacks().attached);
+        assert!(!parser.screen().contents().contains("delux-attached"));
+        assert!(std::mem::take(&mut parser.callbacks_mut().attached));
+        parser.process(b"\x1b[?1049lConnection reset by peer");
+        assert!(!parser.callbacks().attached);
     }
 
     #[test]

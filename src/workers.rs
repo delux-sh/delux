@@ -123,6 +123,20 @@ impl DiscoveryScope {
         })
     }
 
+    pub(crate) fn explicitly_added(&self, worker: &Worker) -> bool {
+        self.selected.as_ref().is_some_and(|selected| {
+            selected
+                .iter()
+                .any(|entry| entry.key == worker.key && entry.destination == worker.destination)
+        }) || std::iter::once(&worker.key)
+            .chain(self.aliases_for(worker))
+            .any(|key| {
+                self.hosts
+                    .get(key)
+                    .is_some_and(|destination| worker.destination.as_ref() == Some(destination))
+            })
+    }
+
     pub fn aliases_for(&self, worker: &Worker) -> &[String] {
         worker
             .destination

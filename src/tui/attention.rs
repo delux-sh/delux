@@ -271,6 +271,8 @@ impl Picker {
                 }
                 Selection::None => true,
                 Selection::Session { .. }
+                | Selection::OtherComputers
+                | Selection::ManageHidden
                 | Selection::Group(_)
                 | Selection::Grouped { .. }
                 | Selection::Pinned(_)

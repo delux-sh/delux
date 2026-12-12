@@ -30,6 +30,8 @@ pub struct State {
     #[serde(skip)]
     pub groups: Catalog,
     #[serde(skip)]
+    pub computers: ComputerPreferences,
+    #[serde(skip)]
     pub storage_errors: Vec<String>,
 }
 
@@ -80,6 +82,30 @@ impl WorkspaceHost {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComputerPreferences {
+    pub used: Vec<WorkspaceHost>,
+    pub hidden: Vec<WorkspaceHost>,
+}
+
+impl ComputerPreferences {
+    fn validate(&self) -> Result<(), String> {
+        for host in self.used.iter().chain(&self.hidden) {
+            if host.key.is_empty() || host.key.len() > 1024 || host.name.len() > 1024 {
+                return Err("Invalid saved computer".into());
+            }
+            if let Some(destination) = &host.destination {
+                crate::workers::validate_destination(destination)?;
+            }
+        }
+        if self.hidden.iter().any(|host| host.destination.is_none()) {
+            return Err("The local computer cannot be hidden".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedWorkspace {
@@ -90,6 +116,9 @@ pub struct SavedWorkspace {
 #[derive(Clone, Copy)]
 pub(crate) enum StateChange<'a> {
     Groups(GroupChange<'a>),
+    UseComputer(&'a WorkspaceHost),
+    HideComputer(&'a WorkspaceHost),
+    RestoreComputer(&'a WorkspaceHost),
     TogglePin {
         worker: &'a str,
         session: &'a str,
@@ -148,6 +177,10 @@ pub(crate) fn load_picker_state(path: &str) -> Result<State, String> {
         Ok(groups) => state.groups = groups,
         Err(error) => state.storage_errors.push(error),
     }
+    match read_computers(&format!("{path}.computers.json")) {
+        Ok(computers) => state.computers = computers,
+        Err(error) => state.storage_errors.push(error),
+    }
     Ok(state)
 }
 
@@ -158,6 +191,7 @@ fn read_state(path: &str) -> Result<State, String> {
         .ok_or_else(|| "State path is not valid UTF-8".to_owned())?;
     let mut state = read_legacy_state(path)?;
     state.groups = read_groups(&format!("{path}.groups.json"))?;
+    state.computers = read_computers(&format!("{path}.computers.json"))?;
     Ok(state)
 }
 
@@ -175,6 +209,22 @@ fn read_groups(path: &str) -> Result<Catalog, String> {
         .validate()
         .map_err(|error| format!("{target}: invalid group catalog: {error}"))?;
     Ok(catalog)
+}
+
+fn read_computers(path: &str) -> Result<ComputerPreferences, String> {
+    let target = write_target(Path::new(path))?;
+    let target = target
+        .to_str()
+        .ok_or_else(|| "Computer preferences path is not valid UTF-8".to_owned())?;
+    let Some(raw) = read_utf8(target, "Computer preferences")? else {
+        return Ok(ComputerPreferences::default());
+    };
+    let computers: ComputerPreferences = serde_json::from_str(&raw)
+        .map_err(|error| format!("{target}: invalid computer preferences: {error}"))?;
+    computers
+        .validate()
+        .map_err(|error| format!("{target}: invalid computer preferences: {error}"))?;
+    Ok(computers)
 }
 
 fn read_legacy_state(path: &str) -> Result<State, String> {
@@ -289,6 +339,25 @@ pub(crate) fn update_state(path: &str, change: StateChange<'_>) -> Result<State,
             Ok((state, raw))
         });
     }
+    if matches!(
+        change,
+        StateChange::UseComputer(_)
+            | StateChange::HideComputer(_)
+            | StateChange::RestoreComputer(_)
+    ) {
+        let target = write_target(Path::new(path))?;
+        let target = target.to_str().ok_or("State path is not valid UTF-8")?;
+        return locked_update(&format!("{target}.computers.json"), |catalog_target| {
+            let mut state = load_picker_state(target)?;
+            state.computers = read_computers(catalog_target)?;
+            state.apply(change)?;
+            state.computers.validate()?;
+            let mut raw = serde_json::to_vec_pretty(&state.computers)
+                .map_err(|error| format!("Serialize computer preferences: {error}"))?;
+            raw.push(b'\n');
+            Ok((state, raw))
+        });
+    }
     locked_update(path, |target| {
         let mut state = read_preferences(target)?;
         let has_legacy_records = !state.workspaces.is_empty();
@@ -307,6 +376,10 @@ pub(crate) fn update_state(path: &str, change: StateChange<'_>) -> Result<State,
         }
         match read_groups(&format!("{target}.groups.json")) {
             Ok(groups) => state.groups = groups,
+            Err(error) => state.storage_errors.push(error),
+        }
+        match read_computers(&format!("{target}.computers.json")) {
+            Ok(computers) => state.computers = computers,
             Err(error) => state.storage_errors.push(error),
         }
         if let StateChange::SetLauncher(launcher) = change {
@@ -459,6 +532,29 @@ impl State {
     pub(crate) fn apply(&mut self, change: StateChange<'_>) -> Result<(), String> {
         match change {
             StateChange::Groups(change) => self.groups.apply(change)?,
+            StateChange::UseComputer(host) | StateChange::HideComputer(host) => {
+                let entries = if matches!(change, StateChange::HideComputer(_)) {
+                    if host.destination.is_none() {
+                        return Err("The local computer cannot be hidden".into());
+                    }
+                    &mut self.computers.hidden
+                } else {
+                    &mut self.computers.used
+                };
+                if let Some(saved) = entries
+                    .iter_mut()
+                    .find(|saved| saved.key == host.key && saved.destination == host.destination)
+                {
+                    saved.clone_from(host);
+                } else {
+                    entries.push(host.clone());
+                }
+            }
+            StateChange::RestoreComputer(host) => {
+                self.computers
+                    .hidden
+                    .retain(|saved| saved.key != host.key || saved.destination != host.destination);
+            }
             StateChange::TogglePin { worker, session } => {
                 self.toggle_pin(worker, session);
             }
@@ -560,6 +656,159 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::process::{Command, Stdio};
 
+    #[test]
+    fn computer_preferences_keep_exact_routes_and_organization_on_restart() {
+        let dir = TempDir::new();
+        let path = dir.path().join("state.json");
+        let path = path.to_str().unwrap();
+        let host = WorkspaceHost {
+            key: "box".into(),
+            name: "Box".into(),
+            destination: Some("alice@box".into()),
+        };
+        let alternate = WorkspaceHost {
+            destination: Some("bob@box".into()),
+            ..host.clone()
+        };
+        assert_eq!(
+            load_state(path).unwrap().computers,
+            ComputerPreferences::default()
+        );
+        update_state(
+            path,
+            StateChange::TogglePin {
+                worker: "box",
+                session: "work",
+            },
+        )
+        .unwrap();
+        update_state(path, StateChange::RememberWorkspaceHost(&host)).unwrap();
+        update_state(path, StateChange::Groups(GroupChange::SetEnabled(true))).unwrap();
+        update_state(
+            path,
+            StateChange::MergeWorkspaces {
+                host: &host,
+                records: &[workspace_record(1)],
+            },
+        )
+        .unwrap();
+        update_state(
+            path,
+            StateChange::Groups(GroupChange::Create {
+                name: "Project",
+                sessions: &[SessionKey {
+                    worker: "box".into(),
+                    session: "work".into(),
+                }],
+            }),
+        )
+        .unwrap();
+        let before = load_state(path).unwrap();
+        let preferences = std::fs::read(path).unwrap();
+        update_state(path, StateChange::UseComputer(&host)).unwrap();
+        update_state(path, StateChange::HideComputer(&host)).unwrap();
+        update_state(path, StateChange::HideComputer(&alternate)).unwrap();
+        let hidden = load_state(path).unwrap();
+        assert_eq!(hidden.computers.used, vec![host.clone()]);
+        assert_eq!(
+            hidden.computers.hidden,
+            vec![host.clone(), alternate.clone()]
+        );
+        assert_eq!(hidden.pins, before.pins);
+        assert_eq!(hidden.groups, before.groups);
+        assert_eq!(hidden.workspace_recorders, before.workspace_recorders);
+        assert_eq!(std::fs::read(path).unwrap(), preferences);
+        update_state(path, StateChange::RestoreComputer(&alternate)).unwrap();
+        let restored = load_state(path).unwrap();
+        assert_eq!(restored.computers.used, vec![host.clone()]);
+        assert_eq!(restored.computers.hidden, vec![host.clone()]);
+        let renamed = WorkspaceHost {
+            name: "Renamed".into(),
+            ..host.clone()
+        };
+        update_state(path, StateChange::UseComputer(&renamed)).unwrap();
+        update_state(path, StateChange::RestoreComputer(&renamed)).unwrap();
+        let restored = load_state(path).unwrap();
+        assert_eq!(restored.computers.used, vec![renamed]);
+        assert!(restored.computers.hidden.is_empty());
+        update_state(
+            path,
+            StateChange::TogglePin {
+                worker: "other",
+                session: "new",
+            },
+        )
+        .unwrap();
+        assert_eq!(load_state(path).unwrap().computers, restored.computers);
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(raw.get("computers").is_none());
+        assert_eq!(load_state(path).unwrap().workspaces, before.workspaces);
+    }
+
+    #[test]
+    fn computer_preferences_reject_hiding_local_without_writing() {
+        let dir = TempDir::new();
+        let path = dir.path().join("state.json");
+        let path = path.to_str().unwrap();
+        let local = WorkspaceHost::from_worker(&crate::workers::local_worker());
+        assert!(
+            State::default()
+                .apply(StateChange::HideComputer(&local))
+                .is_err()
+        );
+        assert!(update_state(path, StateChange::HideComputer(&local)).is_err());
+        assert!(!Path::new(&format!("{path}.computers.json")).exists());
+        assert!(load_state(path).unwrap().computers.hidden.is_empty());
+    }
+
+    #[test]
+    fn malformed_computer_preferences_are_preserved_and_isolated() {
+        let dir = TempDir::new();
+        let path = dir.path().join("state.json");
+        let path = path.to_str().unwrap();
+        let catalog = format!("{path}.computers.json");
+        let host = WorkspaceHost {
+            key: "box".into(),
+            name: "Box".into(),
+            destination: Some("user@box".into()),
+        };
+        for raw in [
+            "{broken",
+            r#"{"used":[]}"#,
+            r#"{"used":[],"hidden":[{"key":"local","name":"Local","destination":null}]}"#,
+            r#"{"used":[{"key":"box","name":"Box","destination":"-option"}],"hidden":[]}"#,
+        ] {
+            std::fs::write(&catalog, raw).unwrap();
+            assert!(load_state(path).is_err());
+            let loaded = load_picker_state(path).unwrap();
+            assert!(
+                loaded
+                    .storage_errors
+                    .iter()
+                    .any(|error| error.contains(&catalog))
+            );
+            for change in [
+                StateChange::UseComputer(&host),
+                StateChange::HideComputer(&host),
+                StateChange::RestoreComputer(&host),
+            ] {
+                assert!(update_state(path, change).is_err());
+                assert_eq!(std::fs::read_to_string(&catalog).unwrap(), raw);
+            }
+            update_state(path, StateChange::SetLauncher(&Launcher::default())).unwrap();
+            update_state(path, StateChange::Groups(GroupChange::SetEnabled(true))).unwrap();
+            assert_eq!(std::fs::read_to_string(&catalog).unwrap(), raw);
+        }
+        std::fs::remove_file(&catalog).unwrap();
+        std::fs::write(path, "{broken preferences").unwrap();
+        let saved = update_state(path, StateChange::UseComputer(&host)).unwrap();
+        assert_eq!(saved.computers.used, vec![host.clone()]);
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "{broken preferences"
+        );
+        assert_eq!(load_picker_state(path).unwrap().computers.used, vec![host]);
+    }
     #[test]
     fn legacy_state_defaults_to_shell_without_rewriting_history() {
         let dir = TempDir::new();
@@ -1021,6 +1270,13 @@ mod tests {
             if worker == "0" {
                 update_state(path.to_str().unwrap(), StateChange::SetLauncher(&launcher)).unwrap();
             }
+            let host = WorkspaceHost {
+                key: format!("{worker}-{index}"),
+                name: worker.clone(),
+                destination: Some(format!("user@host-{worker}")),
+            };
+            update_state(path.to_str().unwrap(), StateChange::UseComputer(&host)).unwrap();
+            update_state(path.to_str().unwrap(), StateChange::HideComputer(&host)).unwrap();
         }
     }
 
@@ -1075,6 +1331,17 @@ mod tests {
         assert_eq!(state.pins.len(), 33);
         assert!(state.is_pinned("original", "main"));
         assert!(state.recent.is_empty());
+        for worker in 0..4 {
+            for index in 0..8 {
+                let host = WorkspaceHost {
+                    key: format!("{worker}-{index}"),
+                    name: worker.to_string(),
+                    destination: Some(format!("user@host-{worker}")),
+                };
+                assert!(state.computers.used.contains(&host));
+                assert!(state.computers.hidden.contains(&host));
+            }
+        }
         assert_eq!(
             state.launcher,
             Some(Launcher {

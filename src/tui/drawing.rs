@@ -54,6 +54,12 @@ impl Picker {
         self.shell_area = Rect::default();
         self.shell_action_area = Rect::default();
         self.shell_close_area = Rect::default();
+        if self.computer_ui.manager.is_some() {
+            self.preview_visible = false;
+            self.list_height = 0;
+            self.render_hidden_computers(frame, area);
+            return;
+        }
         if self.continuity.panel.is_some() {
             self.preview_visible = false;
             self.list_height = 0;
@@ -624,15 +630,17 @@ impl Picker {
             ));
         }
         if self.scanning {
-            let probed = self.entries.len().saturating_sub(self.pending.len());
-            spans.push(Span::styled(
+            let progress = if self.pending.is_empty() {
+                format!(" · {} discovering", SPINNER[self.frame])
+            } else {
                 format!(
-                    " · {} probing {probed}/{}",
+                    " · {} checking {} computer{}",
                     SPINNER[self.frame],
-                    self.entries.len()
-                ),
-                theme::muted(),
-            ));
+                    self.pending.len(),
+                    if self.pending.len() == 1 { "" } else { "s" }
+                )
+            };
+            spans.push(Span::styled(progress, theme::muted()));
         }
         let waiting = self.attention_count(AgentState::Waiting);
         if waiting > 0 {
@@ -705,6 +713,21 @@ impl Picker {
                 ("enter", "done"),
                 ("esc", "clear"),
             ]
+        } else if self
+            .current_row()
+            .is_some_and(|row| row.kind == RowKind::OtherHeader)
+        {
+            &[
+                ("enter", "collapse/expand"),
+                ("/", "filter"),
+                ("H", "hidden computers"),
+                ("r", "refresh"),
+            ]
+        } else if self
+            .current_row()
+            .is_some_and(|row| row.kind == RowKind::ManageHidden)
+        {
+            &[("enter/H", "manage hidden"), ("↑↓", "move"), ("q", "quit")]
         } else if self.current_row().is_none() {
             &[
                 ("↑↓", "select"),
@@ -789,7 +812,17 @@ impl Picker {
             .is_some_and(|row| row.kind == RowKind::Computer)
         {
             &[
-                ("enter", "connect"),
+                (
+                    "enter",
+                    self.current_row()
+                        .and_then(|row| self.row_entry(row))
+                        .map_or("retry", |entry| match entry.status() {
+                            Status::Ready => "new session",
+                            Status::AuthRequired | Status::HostTrust => "sign in",
+                            Status::Scanning => "checking",
+                            _ => "retry",
+                        }),
+                ),
                 ("q", "quit"),
                 ("/", "filter"),
                 ("a", "add"),
@@ -880,6 +913,12 @@ impl Picker {
                 self.row_entry(row).is_some() || matches!(row.kind, RowKind::Cached(_, _))
             }))
         .then_some(("i", "details"));
+        let hide_hint = (browsing
+            && self
+                .current_row()
+                .is_some_and(|row| self.row_entry(row).is_some()))
+        .then_some(("h", "hide computer"));
+        let hidden_hint = browsing.then_some(("H", "hidden computers"));
         let diagnostics_hint = browsing.then_some(("d", "diagnostics"));
         // Hints are priority ordered. Never leave a partial key or description.
         // The open/connect action stays ahead of the digit shortcuts on narrow footers.
@@ -901,6 +940,8 @@ impl Picker {
                         | RowKind::SessionHistory(_)
                         | RowKind::OrganizedSessions(_)
                         | RowKind::Reconnect { .. }
+                        | RowKind::OtherHeader
+                        | RowKind::ManageHidden
                 )
             });
         let help_hint = ("f1", "help");
@@ -920,6 +961,8 @@ impl Picker {
             .chain(workspace_hint.iter())
             .chain(groups_hint.iter())
             .chain(late_primary.iter())
+            .chain(hide_hint.iter())
+            .chain(hidden_hint.iter())
             .chain(group_creation_hint.iter())
             .chain(mark_hint.iter())
             .chain(shortcut_hint.iter())
@@ -972,20 +1015,11 @@ impl Picker {
                 signal: Signal::Standby,
             };
         };
-        if let Some(screen) = self.group_screen(row) {
+        if let Some(screen) = self.computer_controls_screen(row) {
             return screen;
         }
-        if let RowKind::OrganizedSessions(count) = row.kind {
-            return Screen {
-                label: format!("Grouped / pinned ({count})"),
-                detail: display(&self.entries[row.entry].worker.name, 160),
-                lines: vec![
-                    Line::raw("Live sessions already listed in Groups or Pinned sessions."),
-                    Line::raw("Enter or click: expand/collapse this computer's copies."),
-                    Line::raw("Search reveals matching sessions without changing this disclosure."),
-                ],
-                signal: Signal::Standby,
-            };
+        if let Some(screen) = self.group_screen(row) {
+            return screen;
         }
         let entry = &self.entries[row.entry];
         if let Some(session) = self.session(row) {
@@ -1068,6 +1102,14 @@ impl Picker {
             lines.push(Line::raw(""));
         }
         let signal = match status {
+            Status::NotChecked => {
+                lines.push(Line::raw("This discovered computer has not been checked."));
+                lines.push(Line::styled(
+                    "Enter to check; h to hide and stop checks.",
+                    theme::muted(),
+                ));
+                Signal::Standby
+            }
             Status::Scanning => Signal::Tuning,
             Status::Ready => {
                 lines.push(Line::raw("No tmux sessions on this computer yet."));
@@ -1099,6 +1141,13 @@ impl Picker {
                 Signal::Lost
             }
         };
+        if entry.worker.destination.is_some() {
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                "h: hide and stop checks (sessions are kept). H: Manage hidden computers.",
+                theme::muted(),
+            ));
+        }
         Screen {
             label,
             detail: String::new(),
@@ -1207,6 +1256,7 @@ impl Picker {
                                 &format!(
                                     "  {} Grouped / pinned ({count})",
                                     if self
+                                        .computer_ui
                                         .organized_expanded
                                         .contains(&self.entries[row.entry].worker.key,)
                                     {
@@ -1223,6 +1273,22 @@ impl Picker {
                                 self.tint.text()
                             },
                         ));
+                    }
+                    RowKind::OtherHeader => {
+                        return ListItem::new(Line::styled(
+                            format!(
+                                "{} Other computers",
+                                if self.computer_ui.other_expanded || !self.filter.is_empty() {
+                                    "▾"
+                                } else {
+                                    "▸"
+                                }
+                            ),
+                            secondary,
+                        ));
+                    }
+                    RowKind::ManageHidden => {
+                        return ListItem::new(Line::styled("Manage hidden computers", secondary));
                     }
                     RowKind::NeedsInputHeader => {
                         return ListItem::new(Line::styled("Needs input", secondary));
@@ -1257,7 +1323,9 @@ impl Picker {
                     RowKind::PinnedHeader => vec![Span::styled("Pinned sessions", secondary)],
                     RowKind::Separator => Vec::new(),
                     RowKind::ComputersHeader => vec![Span::styled("Computers", secondary)],
-                    RowKind::OtherHeader => vec![Span::styled("Other computers", secondary)],
+                    RowKind::OtherHeader | RowKind::ManageHidden => {
+                        unreachable!("computer controls render without an entry")
+                    }
                     RowKind::ComputerHeading => vec![Span::styled(
                         fit_name(&entry.worker.name, content_width),
                         secondary,
@@ -1338,6 +1406,7 @@ impl Picker {
                             "offline"
                         } else {
                             match status {
+                                Status::NotChecked => "not checked",
                                 Status::Scanning => "probing…",
                                 Status::Ready => "no sessions",
                                 Status::AuthRequired => "Sign in",
@@ -1534,8 +1603,7 @@ fn access_hint(status: Status, remote: bool) -> &'static str {
         Status::HostTrust if remote => {
             "Press enter to connect interactively and verify the host key."
         }
-        _ if remote => "Press enter to try connecting interactively, or r to rescan.",
-        _ => "Press r to rescan.",
+        _ => "Press Enter to retry this computer, or r to refresh.",
     }
 }
 

@@ -2,7 +2,7 @@ use super::*;
 
 fn mixed_fixture() -> (Harness, Worker, GroupId) {
     let computer = worker("studio", "Studio");
-    let mut state = State::default();
+    let mut state = computers::used_state(std::slice::from_ref(&computer));
     state.groups.apply(GroupChange::SetEnabled(true)).unwrap();
     state
         .groups
@@ -145,16 +145,14 @@ fn organized_expansion_is_independent_for_same_named_sessions_on_two_computers()
     let left = worker("left", "Studio");
     let right = remote("right", "Buildbox", "user@buildbox");
     let workers = vec![left.clone(), right.clone()];
-    let state = State {
-        pins: workers
-            .iter()
-            .map(|computer| Pin {
-                worker: computer.key.clone(),
-                session: "alpha".into(),
-            })
-            .collect(),
-        ..State::default()
-    };
+    let mut state = computers::used_state(&workers);
+    state.pins = workers
+        .iter()
+        .map(|computer| Pin {
+            worker: computer.key.clone(),
+            session: "alpha".into(),
+        })
+        .collect();
     let mut harness = Harness::with_state(
         workers,
         vec![
@@ -191,7 +189,7 @@ fn organized_expansion_is_independent_for_same_named_sessions_on_two_computers()
 fn organized_all_or_zero_live_members_keep_new_session_reachable() {
     for (live, pinned) in [(true, true), (true, false), (false, true)] {
         let computer = worker("studio", "Studio");
-        let mut state = State::default();
+        let mut state = computers::used_state(std::slice::from_ref(&computer));
         if pinned {
             state.pins.push(Pin {
                 worker: computer.key.clone(),
@@ -256,7 +254,7 @@ fn organized_filter_matches_sessions_groups_and_computers_without_changing_expan
         if expanded {
             harness.press(&["enter"]);
         }
-        let expansion = harness.picker.organized_expanded.clone();
+        let expansion = harness.picker.computer_ui.organized_expanded.clone();
         let writes = harness.effects.borrow().states.len();
         for (query, expected) in [
             ("group-only", vec!["group-only"]),
@@ -271,10 +269,10 @@ fn organized_filter_matches_sessions_groups_and_computers_without_changing_expan
             for name in expected {
                 assert!(view.contains(name), "{query}: {view}");
             }
-            assert_eq!(harness.picker.organized_expanded, expansion);
+            assert_eq!(harness.picker.computer_ui.organized_expanded, expansion);
             assert!(harness.picker.state.groups.collapsed.contains(&group));
             harness.press(&["esc"]);
-            assert_eq!(harness.picker.organized_expanded, expansion);
+            assert_eq!(harness.picker.computer_ui.organized_expanded, expansion);
             assert_eq!(
                 harness.picker.selection,
                 Selection::OrganizedSessions(computer.key.clone())
@@ -373,6 +371,7 @@ fn organized_enter_and_single_click_only_toggle_local_visibility() {
         assert_eq!(harness.picker.generation, generation);
         assert_eq!(harness.picker.pending, pending);
         assert!(!harness.picker.scanning);
+        assert!(harness.picker.probe_tick(Instant::now()).is_none());
         assert_eq!(harness.effects.borrow().states.len(), writes);
         assert!(harness.effects.borrow().previews.is_empty());
         assert!(harness.launched().is_empty());
@@ -385,21 +384,19 @@ fn organized_refresh_and_reorder_keep_collapsed_disclosure_identity_and_update_c
     let left = worker("left", "Studio");
     let right = worker("right", "Buildbox");
     let workers = vec![left.clone(), right.clone()];
-    let state = State {
-        pins: [
-            ("left", "one"),
-            ("left", "two"),
-            ("left", "later"),
-            ("right", "one"),
-        ]
-        .into_iter()
-        .map(|(worker, session)| Pin {
-            worker: worker.into(),
-            session: session.into(),
-        })
-        .collect(),
-        ..State::default()
-    };
+    let mut state = computers::used_state(&workers);
+    state.pins = [
+        ("left", "one"),
+        ("left", "two"),
+        ("left", "later"),
+        ("right", "one"),
+    ]
+    .into_iter()
+    .map(|(worker, session)| Pin {
+        worker: worker.into(),
+        session: session.into(),
+    })
+    .collect();
     let mut harness = Harness::with_state(
         workers,
         vec![
@@ -465,7 +462,7 @@ fn organized_pinning_the_selected_session_keeps_its_computer_copy_selected() {
             &computer,
             vec![session("$1", "alpha"), session("$2", "ordinary")],
         )],
-        State::default(),
+        computers::used_state(std::slice::from_ref(&computer)),
     );
     let index = harness
         .picker
@@ -626,7 +623,7 @@ fn organized_cached_selection_reveals_only_the_same_returning_lifetime() {
 fn organized_returning_sessions_keep_selected_computer_reachable() {
     for name in ["group-only", "pin-only"] {
         let computer = worker("studio", "Studio");
-        let mut state = State::default();
+        let mut state = computers::used_state(std::slice::from_ref(&computer));
         if name == "group-only" {
             state.groups.apply(GroupChange::SetEnabled(true)).unwrap();
             state

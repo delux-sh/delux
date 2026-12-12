@@ -47,7 +47,13 @@ impl Picker {
         if active.session.is_none() && active.started.elapsed() >= Duration::from_secs(120) {
             return self.finish_terminal(Err("Probe timed out after 120s".into()));
         }
-        match active.terminal.poll() {
+        let result = active.terminal.poll();
+        let attached = (active.session.is_some() && active.terminal.take_attachment())
+            .then(|| active.worker.clone());
+        if let Some(worker) = attached {
+            self.mark_computer_used(&worker);
+        }
+        match result {
             Ok(None) => None,
             Ok(Some(code)) => self.finish_terminal(Ok(code)),
             Err(error) => self.finish_terminal(Err(error.to_string())),
@@ -482,6 +488,12 @@ fn execute_command(
                         picker.active = None;
                         guard.suspend().map_err(|error| error.to_string())?;
                         let result = attach(&picker.cancel, &choice.worker, session);
+                        if matches!(
+                            result,
+                            Ok(AttachOutcome::Switched | AttachOutcome::Exited(0))
+                        ) {
+                            picker.mark_computer_used(&choice.worker);
+                        }
                         let next = picker.update(Message::Attached(result));
                         if !picker.quit {
                             guard.resume().map_err(|error| error.to_string())?;
@@ -632,10 +644,12 @@ pub fn run_picker(cancel: &Cancel, opts: &Options) -> Result<i32, String> {
     execute_command(initial, &mut picker, &sender, &mut terminal, &guard)?;
     let mut tick = Instant::now();
     loop {
+        // Read the final attachment receipt even when quitting an active client.
+        let command = picker.poll_terminal();
         if cancel.is_cancelled() {
             return Ok(exit_codes::INTERRUPTED);
         }
-        if let Some(command) = picker.poll_terminal() {
+        if let Some(command) = command {
             execute_command(command, &mut picker, &sender, &mut terminal, &guard)?;
         }
         while let Ok(message) = receiver.try_recv() {

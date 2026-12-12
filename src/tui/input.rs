@@ -32,6 +32,9 @@ impl Picker {
             return None;
         }
         self.show_scroll_hint = false;
+        if self.computer_ui.manager.is_some() {
+            return self.hidden_computers_key(key);
+        }
         if self.continuity.panel.is_some() {
             return self.continuity_key(key);
         }
@@ -267,6 +270,8 @@ impl Picker {
             KeyCode::Char('x') => self.start_ending(),
             KeyCode::Char('R') => self.start_renaming(),
             KeyCode::Char('u') => return self.start_user_input(false),
+            KeyCode::Char('h') if key.kind == KeyEventKind::Press => self.hide_computer(),
+            KeyCode::Char('H') => self.open_hidden_computers(),
             KeyCode::Char('a') => {
                 if let Some(reason) = self.services.add_computer_unavailable {
                     self.notice = reason.into();
@@ -281,7 +286,7 @@ impl Picker {
             }
             KeyCode::Char('r') => {
                 self.notice.clear();
-                return Some(self.rescan(true));
+                return Some(self.refresh_computers());
             }
             KeyCode::Char('q') => self.quit(),
             KeyCode::Enter => return self.activate(),
@@ -575,7 +580,10 @@ impl Picker {
             return None;
         }
         self.show_scroll_hint = false;
-        if self.group_dialog.is_some() || self.continuity.panel.is_some() || self.renaming.is_some()
+        if self.computer_ui.manager.is_some()
+            || self.group_dialog.is_some()
+            || self.continuity.panel.is_some()
+            || self.renaming.is_some()
         {
             return None;
         }
@@ -673,6 +681,8 @@ impl Picker {
                             | RowKind::SessionHistory(_)
                             | RowKind::OrganizedSessions(_)
                             | RowKind::GroupHeader(_)
+                            | RowKind::OtherHeader
+                            | RowKind::ManageHidden
                     ) || (browse_focused && self.cursor == Some(index));
                     self.cursor = Some(index);
                     self.remember();
@@ -735,6 +745,7 @@ impl Picker {
             || self.add_input.is_some()
             || self.filtering
             || self.group_dialog.is_some()
+            || self.computer_ui.manager.is_some()
         {
             return None;
         }
@@ -757,7 +768,7 @@ impl Picker {
     }
 
     pub(super) fn paste(&mut self, text: &str) -> Option<Command> {
-        if self.help.is_some() {
+        if self.help.is_some() || self.computer_ui.manager.is_some() {
             return None;
         }
         if self.group_dialog.is_some() {

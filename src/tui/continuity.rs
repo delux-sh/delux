@@ -243,7 +243,7 @@ impl Picker {
     }
 
     pub(super) fn host_in_scope(&self, worker: &Worker) -> bool {
-        if !self.continuity.scope_initialized {
+        if self.computer_hidden(worker) || !self.continuity.scope_initialized {
             return false;
         }
         let fresh = self.continuity.scope.aliases_for(worker);
@@ -262,6 +262,7 @@ impl Picker {
 
     pub(super) fn can_probe(&self, worker: &Worker) -> bool {
         self.continuity.scope_valid
+            && !self.computer_hidden(worker)
             && self
                 .continuity
                 .probe_targets

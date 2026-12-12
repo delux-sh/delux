@@ -20,6 +20,7 @@ enum Context {
     SshUser,
     AddComputer,
     NewSession,
+    HiddenComputers,
     EndSession,
     RenameSession,
     Groups,
@@ -51,6 +52,7 @@ impl Context {
             Self::SshUser => "SSH username",
             Self::AddComputer => "Add computer",
             Self::NewSession => "New session",
+            Self::HiddenComputers => "Manage hidden computers",
             Self::EndSession => "End session confirmation",
             Self::RenameSession => "Rename session",
             Self::Groups => "Groups",
@@ -72,6 +74,9 @@ impl Context {
     }
 
     fn capture(picker: &Picker) -> Self {
+        if picker.computer_ui.manager.is_some() {
+            return Self::HiddenComputers;
+        }
         if let Some(panel) = &picker.continuity.panel {
             return match panel {
                 continuity::Panel::Resume => Self::Resume,
@@ -222,7 +227,7 @@ const SECTIONS: &[Section] = &[
             ),
             (
                 "Enter",
-                "Activate the selected row: open a live session, reconnect a computer, create, expand history, or review cached work. Saved-session summaries do not promise sessions are still running.",
+                "Activate the selected row: open a live session, retry a computer, create, expand Other computers, grouped/pinned copies or history, manage hidden computers, or review cached work. Saved-session summaries do not promise sessions are still running.",
             ),
             (
                 "1-9",
@@ -248,8 +253,15 @@ const SECTIONS: &[Section] = &[
                 "a",
                 "Add an SSH computer, when the current discovery options allow it.",
             ),
+            (
+                "h / H",
+                "h hides the selected computer and stops its checks without terminating sessions or deleting saved work. Local computers and computers with an active session or companion shell cannot be hidden. H opens Manage hidden computers.",
+            ),
             ("u", "Edit the selected remote computer's SSH username."),
-            ("r", "Rescan and reorder the list."),
+            (
+                "r",
+                "Rediscover and retry visible computers within the configured scope.",
+            ),
             ("p", "Cycle the selector tint."),
             (
                 "w / i / d",
@@ -259,6 +271,36 @@ const SECTIONS: &[Section] = &[
             (
                 "q / Ctrl-C",
                 "Quit the picker. Ctrl-C sets an interrupted exit status. Sessions are not ended.",
+            ),
+        ],
+    },
+    Section {
+        title: "Other and hidden computers",
+        scope: "Other computers holds unfamiliar discovered computers, collapsed by default. Computers holds local, explicitly added and previously attached computers even when unavailable.",
+        shortcuts: &[
+            (
+                "Enter on Other computers",
+                "Expand or collapse. Expanding checks computers that are not ready. Unfamiliar computers are not checked automatically.",
+            ),
+            (
+                "/",
+                "Filtering reveals matching Other computers without checking them or marking them used.",
+            ),
+            (
+                "Enter on a computer",
+                "Create a session on a ready computer, retry an unavailable computer, or open interactive sign-in for authentication and host trust.",
+            ),
+            (
+                "Automatic retries",
+                "Previously used computers retry transient timeouts and connection resets after 5 seconds, then 30 seconds, then 120 seconds. Authentication, host trust and missing tools require your action.",
+            ),
+            (
+                "H / Manage hidden computers",
+                "Review hidden identities. Hidden computers receive no checks; pins, groups and saved work are preserved.",
+            ),
+            (
+                "Up/Down / Enter / Esc",
+                "In Manage hidden computers: choose, restore, or close. Restore rediscovers within configured scope and does not override ignored computers.",
             ),
         ],
     },
