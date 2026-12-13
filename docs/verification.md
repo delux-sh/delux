@@ -1,5 +1,19 @@
 # Verification record
 
+## CLI 0.7.0 release
+
+The candidate includes familiar-computer visibility and hide/restore controls, transient connection retries, grouped/pinned disclosure and group-scoped session creation, and explicit saved OMP conversation recovery. The release notes warn that downgrading to 0.6.1 requires a backup of the older continuity catalog.
+
+- Release preparation is tracked in [PR #56](https://github.com/delux-sh/delux/pull/56). Formatting and Clippy with warnings denied passed after the package and lockfile changed to 0.7.0.
+- Nonpublishing [Release run 49063622931](https://github.com/delux-sh/delux/actions/runs/49063622931), at `ddc5e461e94223d6f0506b5df6cb688893005567`, passed macOS/Linux CI, the minimum Rust check, archive generation, and all four native package gates: macOS Apple Silicon and Intel, and Linux ARM64 and x86_64. Each installed the generated formula with dependencies, ran `brew test` and `brew audit --strict`, compared the installed binary with its archive, and exercised the isolated picker. Publication was skipped.
+- All four downloaded archives passed SHA-256 verification. Each contained the binary, README, GPL license, dependency notices (including vt100), and Rust and musl notices. The staged release notes matched `docs/releases/0.7.0.md`.
+- The packaged Apple Silicon binary reported `delux 0.7.0 (ddc5e461e)`. Isolated checks passed for empty and populated read-only CLI inventory, terminal attach/input/focus/detach with session preservation, and real OMP conversation selection and exact recovery. The OMP journey selected an older conversation explicitly and verified that subsequent recovery retained that identity. All fixture cleanup checks passed.
+- Protected main requires macOS/Linux tests, the minimum Rust check, and author sign-off, including for admins. Active rules prevent release-tag updates/deletion and restrict creation. The release environment requires reviewer approval and admits only `v*` tags. These safeguards were inspected without changing them.
+
+Additional packaged-binary feature checks used private local tmux and OMP fixtures on macOS Apple Silicon. Separate-machine SSH, live Tailscale discovery, physical reboot, and iOS were not exercised by this release validation. No uncommitted iPhone/iPad work was included.
+
+The validated artifact commit is recorded above; the subsequent commit adds only this verification record. No release tag, public release, Homebrew tap update, installed user binary, or user session was changed during 0.7.0 preparation and validation. Merge, exact-version/commit tagging approval, release-environment approval, and separate tap publication remain required before distribution.
+
 ## CLI 0.6.1 release
 
 Shift-R renames the exact listed tmux session and moves its pin and group membership. Selection is a full-width bar without a caret gutter, giving side-by-side sidebar names two more columns.
